@@ -110,7 +110,8 @@ ODOR_S = 10.0
 
 NAMES = {"isoamylacetate": "IAA", "hexanol": "Hexanol", "linalool": "Linalool",
          "benzaldehyde": "Benzaldehyde", "ethylbutyrate": "Ethyl Butyrate", "citral": "Citral",
-         "3-octonol": "3-Octanol", "paraffinoil": "Paraffin Oil"}
+         "3-octonol": "3-Octanol", "3-octanol": "3-Octanol",
+         "paraffinoil": "Paraffin Oil"}
 ORDER = ["IAA", "Hexanol", "Linalool", "Benzaldehyde", "Ethyl Butyrate", "Citral",
          "3-Octanol", "Paraffin Oil"]
 COLORS = {"pre": "#222222", 1: "#1b9e77", 2: "#d95f02"}

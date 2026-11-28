@@ -100,7 +100,7 @@ def test_parse_map_rejects_malformed_entry():
 def test_format_uses_display_names_in_odor_order():
     text = format_odor_vial_map(parse_odor_vial_conc_map(USER_MAP))
     assert text == ("IsoamylAcetate=1, Benzaldehyde=0.1, Citral=1, "
-                    "EthylButyrate=1, Hexanol=0.1, Linalool=1, 3-Octonol=0.1")
+                    "EthylButyrate=1, Hexanol=0.1, Linalool=1, 3-Octanol=0.1")
 
 
 def test_format_empty_map_is_na():

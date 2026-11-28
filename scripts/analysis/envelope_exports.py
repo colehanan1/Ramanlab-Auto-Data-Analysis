@@ -29,6 +29,7 @@ from typing import Iterable, Iterator, List, Optional, Sequence
 import numpy as np
 import pandas as pd
 from fbpipe.utils.tables import read_table
+from fbpipe.odor_constants import canon_rig_odor_token
 from scipy.signal import hilbert
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -352,7 +353,7 @@ def _build_odor_map(fly_dir: Path) -> dict[str, str]:
             if m:
                 key = f"{m.group(1).lower()}_{m.group(2)}"
                 if key not in odor_map:
-                    odor_map[key] = m.group(3)
+                    odor_map[key] = canon_rig_odor_token(m.group(3))
         if odor_map:
             break
     return odor_map

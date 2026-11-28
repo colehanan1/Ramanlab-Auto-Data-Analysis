@@ -425,6 +425,22 @@ _BASE_ODORS: dict[str, tuple[str, str]] = {
 
 # Pattern: {odor}-{training|control}[-{hours}[-{conc}]]
 # Examples: hex-control, hex-control-24, hex-control-24-0.005, eb-training-36-10
+# The rigs labelled valve O "3-Octonol" (a typo) in every trial file name until
+# 2026-11-24 and write "3-Octanol" since. The analysis keys the odor as
+# "3-octonol" throughout (palettes, display maps, NAMES tables), so every reader
+# of a RAW recording file name maps the new spelling back onto that key;
+# otherwise new trials become a second, different odor.
+_OCTANOL_RE = re.compile(r"(3[-_ ]?oct)(a)(nol)", re.IGNORECASE)
+
+
+def canon_rig_odor_token(token: str) -> str:
+    """``"3-Octanol-0.1"`` -> ``"3-Octonol-0.1"`` (case kept); others unchanged."""
+    return _OCTANOL_RE.sub(
+        lambda m: m.group(1) + ("O" if m.group(2) == "A" else "o") + m.group(3),
+        str(token),
+    )
+
+
 _DATASET_FOLDER_RE = re.compile(
     r"^([a-z0-9]+)[-_ ](training|control)(?:[-_ ](.+))?$",
     re.IGNORECASE,

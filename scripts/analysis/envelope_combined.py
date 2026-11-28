@@ -57,6 +57,7 @@ from fbpipe.utils.trial_metadata import (
     load_trial_metadata,
 )
 from fbpipe.utils.fly_type import UNKNOWN_FLY_TYPE, fly_type_for_dir
+from fbpipe.odor_constants import canon_rig_odor_token
 from fbpipe.utils.rig_anchor import resolve_anchor
 from fbpipe.utils.tables import (
     read_table,
@@ -1463,7 +1464,7 @@ def _build_odor_map(fly_dir: Path) -> dict[str, str]:
             if m:
                 key = f"{m.group(1).lower()}_{m.group(2)}"
                 if key not in odor_map:
-                    odor_map[key] = m.group(3)
+                    odor_map[key] = canon_rig_odor_token(m.group(3))
         if odor_map:
             break  # found in this directory, no need to check others
     return odor_map

@@ -34,6 +34,8 @@ from typing import Optional, Sequence
 import numpy as np
 import pandas as pd
 
+from fbpipe.odor_constants import canon_rig_odor_token
+
 LOGGER = logging.getLogger(__name__)
 
 # Cycle-name format: "<trial_type>_<index>[_<Odor>]"  e.g. "testing_3_Hexanol"
@@ -607,7 +609,8 @@ def _parse_cycle_name(cycle: str) -> tuple[Optional[str], Optional[int], Optiona
     m = _CYCLE_RE.match(cycle.strip())
     if not m:
         return None, None, None
-    return m.group("type").lower(), int(m.group("index")), m.group("odor")
+    odor = m.group("odor")
+    return m.group("type").lower(), int(m.group("index")), (canon_rig_odor_token(odor) if odor else odor)
 
 
 def _odor_from_filename(path: Path) -> Optional[str]:
@@ -617,7 +620,7 @@ def _odor_from_filename(path: Path) -> Optional[str]:
         path.name,
         re.IGNORECASE,
     )
-    return m.group("odor") if m else None
+    return canon_rig_odor_token(m.group("odor")) if m else None
 
 
 # ---------------------------------------------------------------------------

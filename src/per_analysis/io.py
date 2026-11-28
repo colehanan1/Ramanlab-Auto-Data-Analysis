@@ -48,7 +48,8 @@ LIGHT_TOKEN = "lightonly"
 #: spelling "octonol".
 NAMES = {"isoamylacetate": "IAA", "hexanol": "Hexanol", "linalool": "Linalool",
          "benzaldehyde": "Benzaldehyde", "ethylbutyrate": "Ethyl Butyrate", "citral": "Citral",
-         "3-octonol": "3-Octanol", "paraffinoil": "Paraffin Oil"}
+         "3-octonol": "3-Octanol", "3-octanol": "3-Octanol",
+         "paraffinoil": "Paraffin Oil"}
 
 #: phase (label prefix) -> block, per experiment.
 BLOCKS = {"exp1": {"pretest": "pre", "training": "exposure", "testing": "post"},
