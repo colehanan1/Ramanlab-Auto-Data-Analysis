@@ -151,3 +151,15 @@ def test_testing_paraffin_rejects_non_bool():
     with pytest.raises(ValueError):
         expand_config({"format": "v2", "experiment": {
             "trained_odor": "OFM_A", "testing_paraffin": "yes"}})
+
+
+# ── push folders: new protocol never pools with the October Odor10s data ──
+@pytest.mark.parametrize("mode", ["Training", "Control"])
+def test_push_folder_is_new_odor10sp_cohort(mode):
+    from experiment_scheduler import get_push_folder
+    cohort = _load()["experiment"]["cohort"]
+    assert cohort == "Odor10sP"
+    got = get_push_folder("OFM_A", mode, "h:/base", starvation_hours=24,
+                          odor_vial_conc="1", cohort=cohort)
+    assert got == f"h:/base/IAA-Odor10sP-{mode}-24-1/"
+    assert "IAA-Odor10s-" not in got

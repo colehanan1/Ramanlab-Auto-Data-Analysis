@@ -37,6 +37,8 @@ from scripts.analysis.envelope_visuals import (
     _display_odor,
     _extract_odor_from_label,
     _is_light_only_label,
+    is_trained_odor,
+    presentation_tick_label,
     _is_testing_11_label,
     _normalise_fly_columns,
     _safe_dirname,
@@ -277,7 +279,7 @@ def _load_scores(
             # its two presentations would silently merge into one column with
             # n = 2 x flies. Matches the `is_trained` convention used elsewhere
             # in this module.
-            return od.casefold().startswith(trained.casefold())
+            return is_trained_odor(od, trained)
 
         df["odor_col"] = df.apply(
             lambda r: f"{r['odor_display']} {int(r['occurrence'])}" if _should_number(r) else r["odor_display"],
@@ -460,10 +462,8 @@ def _compute_training_vs_control_summary(df: pd.DataFrame) -> pd.DataFrame:
 
         merged["training_dataset"] = train_ds
         merged["control_dataset"] = ctrl_ds
-        merged["is_trained"] = (
-            merged["odor"].astype(str).str.casefold()
-            .str.startswith(_trained_label(train_ds).casefold())
-        )
+        _trained = _trained_label(train_ds)
+        merged["is_trained"] = merged["odor"].map(lambda o: is_trained_odor(o, _trained))
 
         for col in (
             "sem_score_train",
@@ -636,8 +636,7 @@ def _plot_bar_charts(
         x = np.arange(len(sub))
         trained = _trained_label(odor)
         if is_v2:
-            is_trained = sub["odor_col"].str.casefold().str.startswith(
-                trained.casefold())
+            is_trained = sub["odor_col"].map(lambda o: is_trained_odor(o, trained))
         else:
             is_trained = pd.Series([False] * len(sub), index=sub.index)
         # Legacy panels are keyed on trial number, not odor, so there is no
@@ -832,10 +831,11 @@ def plot_score_train_vs_control(
     # by odor, where one legend number would be wrong.
     ax.set_xticks(x)
     if train_has_n and ctrl_has_n:
-        tick_labels = [str(odor) for odor in rows["odor"]]
+        tick_labels = [presentation_tick_label(odor, tr)
+                       for odor, tr in zip(rows["odor"], rows["is_trained"])]
     else:
-        tick_labels = [f"{odor}\n(n={nt}/{nc})"
-                       for odor, nt, nc in zip(rows["odor"], n_train, n_ctrl)]
+        tick_labels = [f"{presentation_tick_label(odor, tr)}\n(n={nt}/{nc})"
+                       for odor, tr, nt, nc in zip(rows["odor"], rows["is_trained"], n_train, n_ctrl)]
     ax.set_xticklabels(tick_labels, rotation=35, ha="right")
     for tick, odor, is_trained in zip(
         ax.get_xticklabels(), rows["odor"], rows["is_trained"]
@@ -1028,7 +1028,7 @@ def _plot_score_pair(
         n_max = max(len(train_flies), len(ctrl_flies))
         cmap, norm = _score_cmap()
         trained = _trained_label(train_ds)
-        is_trained = [str(c).casefold().startswith(trained.casefold()) for c in columns]
+        is_trained = [is_trained_odor(c, trained) for c in columns]
 
         with plt.rc_context(_RC_CONTEXT):
             fig = plt.figure(figsize=(max(9, len(columns) * 1.5 + 3),

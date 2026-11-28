@@ -620,6 +620,38 @@ def _is_discriminate_odor_trial(*, trial_label: str, trial_type: str) -> bool:
     return _trial_num(trial_label) in TRAINING_DISCRIMINATE_ODOR_TRIALS
 
 
+def _odor_key(name: object) -> str:
+    """Case-, space- and punctuation-free odor key: ``"Isoamyl Acetate"`` and
+    the pins-file label ``"isoamylacetate-1"`` both start with ``isoamylacetate``."""
+    return re.sub(r"[^a-z0-9]", "", str(name).casefold())
+
+
+def is_trained_odor(odor: object, trained: str) -> bool:
+    """Is ``odor`` (a display name, a pins-file label, or either plus a trailing
+    presentation number) the trained odor ``trained`` (``_trained_label``)?
+
+    startswith, not == : a per-dataset odor_remap may append text to the trained
+    odor's display name ("Ethyl Butyrate" -> "Ethyl Butyrate (1%)"), and a
+    pins-file label drops the space and adds the concentration ("Isoamyl
+    Acetate" -> "isoamylacetate-1"). Exact equality then silently fails, the
+    odor is never numbered, and its presentations merge into one bar/column.
+    """
+    key = _odor_key(trained)
+    return bool(key) and _odor_key(odor).startswith(key)
+
+
+_ORDINALS = {1: "1st", 2: "2nd", 3: "3rd"}
+
+
+def presentation_tick_label(odor: object, is_trained: bool) -> str:
+    """``"<odor> 2"`` (the trained odor's 2nd presentation) -> ``"<odor> (2nd)"``."""
+    m = re.match(r"^(.*\S)\s+(\d+)$", str(odor))
+    if not (is_trained and m):
+        return str(odor)
+    n = int(m.group(2))
+    return f"{m.group(1)} ({_ORDINALS.get(n, f'{n}th')})"
+
+
 def _trained_label(dataset_canon: str) -> str:
     dataset_key = _odor_dataset_key(dataset_canon)
     result = PRIMARY_ODOR_LABEL.get(dataset_key)
@@ -1672,6 +1704,13 @@ def _is_testing_9_label(label: object) -> bool:
     return "testing" in str(label).lower() and _trial_num(label) == 9
 
 
+# A pins-file odor label: ``<odor>-<concentration>`` (``isoamylacetate-1``,
+# ``3-octonol-0.1``, ``paraffinoil-100``) -- written by ~/odor_pins.txt since
+# 2026-10-06. Only real odor deliveries carry one; every v2 light-only probe is
+# labelled ``lightonly`` (or bare ``testing_9`` before that).
+_ODOR_CONC_SUFFIX = re.compile(r"^testing_\d+_[a-z0-9-]*[a-z][a-z0-9]*-\d+(?:\.\d+)?$")
+
+
 def _is_light_only_label(label: object) -> bool:
     """Return True for light-only trials: testing_11 (legacy) or testing_9 (v2).
 
@@ -1685,6 +1724,11 @@ def _is_light_only_label(label: object) -> bool:
         return False
     if "lightonly" in text:
         return True
+    # An odor-concentration label is an odor trial whatever its number: the
+    # IAA-Odor10sP protocol (2026-11-24) delivers IAA again as testing_9 and
+    # runs its probe as testing_10_lightonly.
+    if _ODOR_CONC_SUFFIX.match(text.strip()):
+        return False
     if _ACTIVE_PROTOCOL == "v2":
         return _is_testing_9_label(label)
     return _is_testing_11_label(label)

@@ -52,6 +52,8 @@ from scripts.analysis.envelope_visuals import (
     _extract_odor_from_label,
     _fly_sort_key,
     _is_light_only_label,
+    is_trained_odor,
+    presentation_tick_label,
     _is_testing_11_label,
     _matrix_title,
     _normalise_fly_columns,
@@ -353,16 +355,8 @@ def _load_rates_from_binary_csv(
         max_occ = w.groupby("odor")["occurrence"].max()
         dup_odors = set(max_occ[max_occ > 1].index)
         # Only number the trained odor; non-trained duplicates get aggregated.
-        # startswith, not == : a per-dataset odor_remap may append text to the
-        # trained odor's display name (e.g. "Ethyl Butyrate" -> "Ethyl
-        # Butyrate (1%)"). Exact equality against the bare `highlight` then
-        # silently fails, the odor is never numbered, and its two
-        # presentations merge into one row. Matches the `is_trained`
-        # convention a few lines below (str.startswith).
-        trained_dup_odors = {
-            o for o in dup_odors
-            if o.casefold().startswith(highlight.casefold())
-        }
+        # Matching rule: see envelope_visuals.is_trained_odor.
+        trained_dup_odors = {o for o in dup_odors if is_trained_odor(o, highlight)}
         w["odor_label"] = w.apply(
             lambda r: f"{r['odor']} {r['occurrence']}" if r["odor"] in trained_dup_odors else r["odor"],
             axis=1,
@@ -378,7 +372,7 @@ def _load_rates_from_binary_csv(
             (stats["num_reactions"] / stats["num_trials"]) * 100.0,
             0.0,
         )
-        stats["is_trained"] = stats["odor"].str.casefold().str.startswith(highlight.casefold())
+        stats["is_trained"] = stats["odor"].map(lambda o: is_trained_odor(o, highlight))
         stats = stats.sort_values("odor", key=lambda s: s.str.casefold()).reset_index(drop=True)
     else:
         stats = (
@@ -496,7 +490,10 @@ def plot_training_vs_control_bars(
     )
 
     ax.set_xticks(x)
-    ax.set_xticklabels([str(odor) for odor in merged["odor"]], rotation=35, ha="right")
+    ax.set_xticklabels(
+        [presentation_tick_label(o, t) for o, t in zip(merged["odor"], merged["is_trained"])],
+        rotation=35, ha="right",
+    )
     for tick, odor, is_trained in zip(
         ax.get_xticklabels(), merged["odor"], merged["is_trained"]
     ):
@@ -664,18 +661,11 @@ def _build_during_matrix(
             disp = row["_odor_display"]
             odor_occurrence_count[disp] = odor_occurrence_count.get(disp, 0) + 1
         duplicated_odors = {o for o, c in odor_occurrence_count.items() if c > n_fly_pairs}
-        # Only number the trained odor in columns
+        # Only number the trained odor in columns (matching rule: see
+        # envelope_visuals.is_trained_odor; both presentations otherwise collapse into one
+        # matrix column).
         highlight = _trained_label(remap_from)
-        # startswith, not == : a per-dataset odor_remap may append text to the
-        # trained odor's display name (e.g. "Ethyl Butyrate" -> "Ethyl
-        # Butyrate (1%)"). Exact equality against the bare `highlight` then
-        # silently fails, the odor is never numbered, and both its
-        # presentations collapse into one matrix column. Matches the
-        # `is_trained` convention used in _load_rates_from_binary_csv.
-        trained_dup_odors = {
-            o for o in duplicated_odors
-            if o.casefold().startswith(highlight.casefold())
-        }
+        trained_dup_odors = {o for o in duplicated_odors if is_trained_odor(o, highlight)}
 
         if columns is not None:
             odor_columns = list(columns)

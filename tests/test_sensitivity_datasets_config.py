@@ -73,6 +73,11 @@ OTHER_LIVE = [
     # The 2026-11-12 no-fly end-to-end test of the same protocol.
     "IAA-PairFirstTest-Control-1-1",
     "IAA-PairSecondTest-Control-1-1",
+    # NEW 10 s IAA protocol (cohort Odor10sP, PiCode config_v2_A_10s.yaml via
+    # iaa_10s_next.py): light t=3, paraffin click, 10/15/10 probe as
+    # testing_10_LightOnly. First batches landed 2026-11-24.
+    "IAA-Odor10sP-Training-24-1",
+    "IAA-Odor10sP-Control-24-1",
 ]
 
 # Every per-cohort figure list a sensitivity cohort must appear in. The
