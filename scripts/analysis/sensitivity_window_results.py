@@ -1354,9 +1354,11 @@ def control_subtracted_name(cohort: str) -> str:
 
 
 def plot_control_subtracted(table: pd.DataFrame, cohort: str, colours: Mapping[str, str],
-                            title: str, path: Path) -> None:
+                            title: str, path: Path,
+                            panels: Sequence[tuple] = CONTROL_PANELS) -> None:
     """One cohort, every odor: its change, the control's change (tinted) and the
-    difference (solid, ±1 SEM, the tested quantity), in % responding and mean score."""
+    difference (solid, ±1 SEM, the tested quantity), one axes per ``panels`` row (by
+    default % responding and mean score; ``PEAKZ_CONTROL_PANELS``: peak-z ratio)."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -1369,9 +1371,10 @@ def plot_control_subtracted(table: pd.DataFrame, cohort: str, colours: Mapping[s
     by = rows.set_index("odor")
     own, ctrl = colours.get(cohort, INK), colours.get(control, INK_2)
     step = 0.27
-    fig, axes = plt.subplots(2, 1, figsize=(max(8.0, 1.25 * len(odors) + 2.0), 8.6),
-                             gridspec_kw={"hspace": 0.32})
-    for ax, (col, sem_col, p_col, ylab, fmt) in zip(axes, CONTROL_PANELS):
+    fig, axes = plt.subplots(len(panels), 1,
+                             figsize=(max(8.0, 1.25 * len(odors) + 2.0), 8.6),
+                             gridspec_kw={"hspace": 0.32}, squeeze=False)
+    for ax, (col, sem_col, p_col, ylab, fmt) in zip(axes[:, 0], panels):
         for i in range(len(odors)):
             if i % 2:
                 ax.axvspan(i - 0.5, i + 0.5, color="#f4f3f0", zorder=0, lw=0)
@@ -1598,6 +1601,93 @@ def peakz_change_table(out: Path, cohorts: Sequence[str],
                 })
             rows.append(row)
     return pd.DataFrame(rows)
+
+
+def _peakz_fly_changes(out: Path, cohort: str, measures: Sequence[tuple[str, str]]
+                       ) -> dict[str, dict[str, np.ndarray]]:
+    """odor -> measure name -> each fly's own post - pre, from the cohort's
+    ``peakz_per_fly_change.csv`` (as ``peakz_change_table``: a fly missing a phase of
+    any measure is left out). Empty without the table or its columns."""
+    path = out / cohort / PEAKZ_DIR / "peakz_per_fly_change.csv"
+    if not path.is_file():
+        return {}
+    t = pd.read_csv(path)
+    if not {f"{stem}_{ph}" for _, stem in measures for ph in ("pre", "post")} <= set(t.columns):
+        return {}
+    res = {}
+    for odor, g in t.groupby("odor", sort=True):
+        vals = {(name, phase): pd.to_numeric(g[f"{stem}_{phase}"], errors="coerce")
+                .to_numpy(float) for name, stem in measures for phase in ("pre", "post")}
+        ok = np.logical_and.reduce([np.isfinite(v) for v in vals.values()])
+        if ok.any():
+            res[odor] = {name: vals[(name, "post")][ok] - vals[(name, "pre")][ok]
+                         for name, _ in measures}
+    return res
+
+
+def peakz_control_subtracted_table(out: Path, cohorts: Sequence[str], control: str | None,
+                                   measures: Sequence[tuple[str, str]] = PEAKZ_RATIOS
+                                   ) -> pd.DataFrame:
+    """Per cohort (not the control) x odor: its mean per-fly post - pre of the peak-z
+    ``measures`` minus the control cohort's on the same odor (user 2026-11-30: the
+    peak-z ratio change figure as change minus control).
+
+    Columns follow ``control_subtracted_table`` so ``plot_control_subtracted`` draws it:
+    ``<name>_change``, ``<name>_change_control``, ``<name>_change_minus_control``,
+    ``sem_<name>_change_minus_control`` (SEMs over flies in quadrature: different flies)
+    and ``p_<name>_perm`` (``_perm_p``: flies shuffled between the two cohorts)."""
+    if not control:
+        return pd.DataFrame()
+    ctrl = _peakz_fly_changes(out, control, measures)
+    if not ctrl:
+        return pd.DataFrame()
+    rows = []
+    for cohort in cohorts:
+        if cohort == control:
+            continue
+        sensitized = trained_odor(cohort)
+        for odor, own in _peakz_fly_changes(out, cohort, measures).items():
+            if odor not in ctrl:
+                continue
+            k = ctrl[odor]
+            first = measures[0][0]
+            row = {"cohort": cohort, "odor": odor, "control": control,
+                   "sensitized_odor": odor == sensitized,
+                   "n_flies": int(own[first].size), "n_flies_control": int(k[first].size)}
+            for name, _ in measures:
+                a, b = own[name], k[name]
+                row.update({
+                    f"{name}_change": float(a.mean()),
+                    f"{name}_change_control": float(b.mean()),
+                    f"{name}_change_minus_control": float(a.mean() - b.mean()),
+                    f"sem_{name}_change_minus_control": float(np.hypot(
+                        _sem(pd.Series(a)), _sem(pd.Series(b)))),
+                    f"p_{name}_perm": _perm_p(a, b),
+                })
+            rows.append(row)
+    out_t = pd.DataFrame(rows)
+    if not out_t.empty:
+        num = out_t.select_dtypes("float").columns
+        out_t[num] = out_t[num].round(4)
+    return out_t
+
+
+#: Panels of the peak-z ratio control-subtracted figure, as ``CONTROL_PANELS``.
+PEAKZ_CONTROL_PANELS = (
+    ("signed_ratio_change", "sem_signed_ratio_change_minus_control", "p_signed_ratio_perm",
+     "Change in signed peak-z ratio\n(during / |before|, post − pre)", "{:+.2f}"),
+    ("unsigned_ratio_change", "sem_unsigned_ratio_change_minus_control",
+     "p_unsigned_ratio_perm",
+     "Change in unsigned peak-z ratio\n(|during| / |before|, post − pre)", "{:+.2f}"))
+
+
+def peakz_control_subtracted_name(cohort: str) -> str:
+    return f"change_minus_control_peakz_ratio_{cohort}_window.png"
+
+
+def peakz_control_subtracted_title(cohort: str, control: str, window: str) -> str:
+    return (f"{cohort}: peak-z ratio (during / before) change minus {control}'s, "
+            f"every odor: flies started {window}")
 
 
 ALL_FLIES = "All flies"
@@ -1844,6 +1934,17 @@ def write_cross_cohort(out: Path, long: pd.DataFrame, cohorts: Sequence[str], *,
                               f"during / before, every odor: flies started {window}", png,
                               panels=PEAKZ_PANELS, note=PEAKZ_NOTE)
             written.append(png)
+        pz_minus = peakz_control_subtracted_table(out, list(cohorts), control)
+        if not pz_minus.empty:
+            pz_minus.to_csv(staging / "change_minus_control_peakz_ratio_window.csv",
+                            index=False)
+            for cohort in [c for c in cohorts if c in set(pz_minus["cohort"])]:
+                png = staging / peakz_control_subtracted_name(cohort)
+                plot_control_subtracted(
+                    pz_minus, cohort, cohort_colours(cohorts),
+                    peakz_control_subtracted_title(cohort, control, window),
+                    png, panels=PEAKZ_CONTROL_PANELS)
+                written.append(png)
         during = peakz_change_table(out, list(cohorts), measures=PEAKZ_DURING)
         if not during.empty:
             during.to_csv(staging / "cross_cohort_peakz_during_change_window.csv", index=False)

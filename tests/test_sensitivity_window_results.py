@@ -1810,6 +1810,83 @@ def test_cross_cohort_draws_the_peakz_ratio_change(tmp_path, monkeypatch):
         assert sum(b.get_linewidth() > 0 for b in bars) == 2  # each cohort's sensitized odor
 
 
+def _peakz_minus_control_data(out):
+    """Hex: Hexanol signed +3/+1 (unsigned +1/+1), Citral -1/-1; Paraffin: Hexanol
+    signed +1/0 (unsigned 0/0), Citral 0/0, plus an odor Hex never met."""
+    _peakz_csv(out, HEX, [
+        ("b1", 1, "Hexanol", -1.0, 2.0, 1.0, 2.0),
+        ("b1", 2, "Hexanol", 0.5, 1.5, 0.5, 1.5),
+        ("b1", 1, "Citral", 1.0, 0.0, 1.0, 1.0),
+        ("b1", 2, "Citral", 2.0, 1.0, 2.0, 2.0),
+    ])
+    _peakz_csv(out, PARA, [
+        ("p1", 1, "Hexanol", 0.0, 1.0, 1.0, 1.0),
+        ("p1", 2, "Hexanol", 1.0, 1.0, 1.0, 1.0),
+        ("p1", 3, "Hexanol", 1.0, np.nan, 1.0, np.nan),       # no post: left out
+        ("p1", 1, "Citral", 1.0, 1.0, 1.0, 1.0),
+        ("p1", 2, "Citral", 2.0, 2.0, 2.0, 2.0),
+        ("p1", 1, "Paraffin Oil", 0.0, 1.0, 0.0, 1.0),
+    ])
+
+
+def test_peakz_minus_control_is_each_flys_change_minus_the_controls(tmp_path):
+    """User 2026-11-30: the peak-z ratio change figure, but each cohort's change minus
+    the control's, as on change_minus_control_<cohort>_window."""
+    _peakz_minus_control_data(tmp_path)
+    t = swr.peakz_control_subtracted_table(tmp_path, [HEX, PARA], PARA)
+    assert set(t["cohort"]) == {HEX} and set(t["control"]) == {PARA}
+    assert set(t["odor"]) == {"Hexanol", "Citral"}          # Paraffin Oil: Hex never met it
+    by = t.set_index("odor")
+    hexanol, citral = by.loc["Hexanol"], by.loc["Citral"]
+    assert (hexanol["n_flies"], hexanol["n_flies_control"]) == (2, 2)
+    assert hexanol["signed_ratio_change"] == pytest.approx(2.0)
+    assert hexanol["signed_ratio_change_control"] == pytest.approx(0.5)
+    assert hexanol["signed_ratio_change_minus_control"] == pytest.approx(1.5)
+    # SEMs over flies (1.0 and 0.5) in quadrature
+    assert hexanol["sem_signed_ratio_change_minus_control"] == pytest.approx(
+        np.hypot(1.0, 0.5), abs=1e-4)                       # the table rounds to 4 places
+    assert hexanol["unsigned_ratio_change_minus_control"] == pytest.approx(1.0)
+    assert citral["signed_ratio_change_minus_control"] == pytest.approx(-1.0)
+    assert bool(hexanol["sensitized_odor"]) and not bool(citral["sensitized_odor"])
+    # the same fly-shuffle permutation test as the score figure
+    assert hexanol["p_signed_ratio_perm"] == pytest.approx(
+        swr._perm_p(np.array([3.0, 1.0]), np.array([1.0, 0.0])), abs=1e-4)
+    assert swr.peakz_control_subtracted_table(tmp_path, [HEX, PARA], None).empty
+    assert swr.peakz_control_subtracted_table(tmp_path, [HEX], "Nope-Control").empty
+
+
+def test_cross_cohort_draws_the_peakz_minus_control_figure_per_cohort(tmp_path, monkeypatch):
+    from matplotlib.container import BarContainer
+    from matplotlib.figure import Figure
+
+    figs = []
+    real_savefig = Figure.savefig
+
+    def keep(self, *a, **k):
+        figs.append((Path(a[0]).name if a else "", self))
+        return real_savefig(self, *a, **k)
+
+    monkeypatch.setattr(Figure, "savefig", keep)
+    _peakz_minus_control_data(tmp_path)
+    written = swr.write_cross_cohort(tmp_path, _controlled_long(), [HEX, PARA],
+                                     window="09:40-16:20", control=PARA)
+    name = f"change_minus_control_peakz_ratio_{HEX}_window.png"
+    assert name in [p.name for p in written]
+    assert not any(p.name.startswith("change_minus_control_peakz_ratio_" + PARA)
+                   for p in written)
+    t = pd.read_csv(tmp_path / "Cross-Cohort" / "change_minus_control_peakz_ratio_window.csv")
+    assert set(t["cohort"]) == {HEX}
+    fig = dict(figs)[name]
+    assert len(fig.axes) == 2                                 # signed and unsigned ratio
+    for ax in fig.axes:
+        bars = [b for c in ax.containers if isinstance(c, BarContainer) for b in c]
+        assert len(bars) == 3 * len(t)                        # own, control, difference
+        diffs = bars[2::3]
+        assert sum(b.get_linewidth() > 0 for b in diffs) == 1  # the sensitized odor only
+    swr.write_cross_cohort(tmp_path, _controlled_long(), [HEX, PARA], window="09:40-16:20")
+    assert not list((tmp_path / "Cross-Cohort").glob("change_minus_control_peakz*"))
+
+
 def test_cross_cohort_skips_the_peakz_figure_without_peakz_tables(tmp_path):
     written = swr.write_cross_cohort(tmp_path, _long_two_cohorts(),
                                      ["IAA-Sensitivity-1-1", "Hex-Sensitivity-1-0.1"],
