@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -48,15 +49,19 @@ def sample_video(
         cap.release()
         raise ValueError(f"Could not read a valid fps from {video_path}")
 
+    # grab() decodes; retrieve() (the BGR conversion) runs only on sampled
+    # frames. cv2.mean gives the same per-channel means as numpy's .mean()
+    # (to ~1e-14) at a fraction of the cost: on a 1080x1080 trial video the
+    # numpy means were ~75 % of the step's time.
     samples: list[FrameSample] = []
     frame_idx = 0
-    while True:
-        ok, frame = cap.read()
-        if not ok:
-            break
+    while cap.grab():
         if frame_idx % stride == 0:
+            ok, frame = cap.retrieve()
+            if not ok:
+                break
             crop = frame[roi[1]:roi[3], roi[0]:roi[2]] if roi is not None else frame
-            b_mean, g_mean, r_mean = crop[..., 0].mean(), crop[..., 1].mean(), crop[..., 2].mean()
+            b_mean, g_mean, r_mean, _ = cv2.mean(crop)
             samples.append(FrameSample(t=frame_idx / fps, redness=r_mean - (g_mean + b_mean) / 2.0))
         frame_idx += 1
     cap.release()
@@ -543,6 +548,23 @@ def plot_leak_timeseries(samples: list[FrameSample], result: dict,
     plt.close(fig)
 
 
+def _leak_cache_matches(cached_key: Optional[dict], key: dict) -> bool:
+    """A cached leak result is reusable when everything but the stride matches
+    and it was sampled at least as finely as now: the 2026-12-07 move from
+    stride 2 to 4 must not re-decode every live trial."""
+    if not isinstance(cached_key, dict):
+        return False
+    try:
+        finer_or_same = int(cached_key.get("stride", 0)) <= int(key["stride"])
+    except (TypeError, ValueError):
+        return False
+    rest = lambda k: {f: v for f, v in k.items() if f != "stride"}  # noqa: E731
+    return finer_or_same and int(cached_key.get("stride", 0)) >= 1 and rest(cached_key) == rest(key)
+
+
+_PLOT_LOCK = threading.Lock()  # pyplot is not thread-safe; trials run on a thread pool
+
+
 def check_trial_light_leak(
     trial_dir: Path,
     allowed_windows: list[tuple[float, Optional[float]]],
@@ -586,7 +608,7 @@ def check_trial_light_leak(
     if not force and cache_path.exists():
         try:
             cached = json.loads(cache_path.read_text(encoding="utf-8"))
-            if any(cached.get("_cache_key") == _key(c) for c in candidates):
+            if any(_leak_cache_matches(cached.get("_cache_key"), _key(c)) for c in candidates):
                 return {**cached["row"], **(extra_columns or {}), "from_cache": True}
         except (json.JSONDecodeError, OSError, KeyError):
             pass
@@ -630,8 +652,9 @@ def check_trial_light_leak(
     if result["leaked"] and plots_dir is not None:
         try:
             plots_dir.mkdir(parents=True, exist_ok=True)
-            plot_leak_timeseries(samples, result, allowed_windows,
-                                 plots_dir / f"{trial_dir.name}_leak_timeseries.png")
+            with _PLOT_LOCK:
+                plot_leak_timeseries(samples, result, allowed_windows,
+                                     plots_dir / f"{trial_dir.name}_leak_timeseries.png")
             row["diagnostic_plots_dir"] = str(plots_dir)
         except Exception as exc:  # pragma: no cover - plotting is best-effort
             LOGGER.warning("Failed to write leak plot for %s: %s", trial_dir, exc)

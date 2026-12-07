@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import os
 import re
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
 
@@ -46,7 +47,13 @@ TRIAL_DIR_RE = re.compile(r"(pretest|training|testing)_(\d+)$", re.IGNORECASE)
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_CSV_PATH = REPO_ROOT / "logs" / "light_leak_flags.csv"
 DEFAULT_PLOTS_DIR = REPO_ROOT / "figures" / "light_leak_check"
-DEFAULT_STRIDE = 2
+# Every 4th frame = 10 Hz at 40 fps. The detector works in seconds (0.5 s
+# smoothing, 0.5 s minimum leak), so 10 Hz loses nothing; stride-2 cache
+# entries stay valid (see light_stimulus._leak_cache_matches).
+DEFAULT_STRIDE = 4
+# Trials of a batch are decoded on threads (OpenCV releases the GIL while
+# decoding). Override with LIGHT_LEAK_WORKERS; 1 = the old serial behaviour.
+LEAK_WORKERS = max(1, int(os.getenv("LIGHT_LEAK_WORKERS", "0")) or min(8, os.cpu_count() or 1))
 
 
 def _process_fly_dir(fly_dir: Path, cfg: Settings) -> list[dict]:
@@ -55,6 +62,7 @@ def _process_fly_dir(fly_dir: Path, cfg: Settings) -> list[dict]:
     known_datasets = getattr(cfg, "datasets", ())
 
     rows: list[dict] = []
+    jobs: list[tuple] = []  # (row slot, trial_dir, allowed windows, extra columns)
     try:
         trial_dirs = sorted(p for p in fly_dir.iterdir() if p.is_dir())
     except OSError as exc:
@@ -96,8 +104,12 @@ def _process_fly_dir(fly_dir: Path, cfg: Settings) -> list[dict]:
 
         on_s, last_s = parse_light_span_seconds(sensors_csv)
         allowed = [(on_s, last_s)] if on_s is not None else []
+        jobs.append((len(rows), trial_dir, allowed, extra))
+        rows.append(None)  # placeholder keeps trial order
 
-        row = check_trial_light_leak(
+    def _check(job):
+        _, trial_dir, allowed, extra = job
+        return check_trial_light_leak(
             trial_dir,
             allowed,
             stride=DEFAULT_STRIDE,
@@ -105,7 +117,15 @@ def _process_fly_dir(fly_dir: Path, cfg: Settings) -> list[dict]:
             plots_dir=DEFAULT_PLOTS_DIR,
             extra_columns=extra,
         )
-        rows.append(row)
+
+    workers = min(LEAK_WORKERS, len(jobs)) or 1
+    if workers > 1:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(_check, jobs))
+    else:
+        results = [_check(j) for j in jobs]
+    for (slot, trial_dir, _, _), row in zip(jobs, results):
+        rows[slot] = row
         if row["status"] == "checked" and row["leaked"]:
             print(f"[LIGHT-LEAK] {trial_dir.name}: LIGHT WHERE NONE COMMANDED "
                   f"(peak {row['leak_peak_dev']:+.1f}, intervals {row['leak_intervals']})")
