@@ -503,6 +503,38 @@ def mean_vs_median_ylim(
     return _shared_ylim_from_means(traces, fps=fps)
 
 
+def resolve_odor_window(
+    df: pd.DataFrame,
+    datasets: Sequence[Optional[str]],
+    odor_on_s: float,
+    odor_off_s: float,
+    *,
+    tol_s: float = 1.0,
+) -> tuple[float, float]:
+    """The odor window to draw for this pair: its own trials' median, rounded to
+    0.1 s, when that disagrees with the passed window by more than ``tol_s``.
+
+    The pipeline passes one window (30-60 s) to every pair, but the 10 s
+    protocols present odor at ~30-40 s and RandomPanel-Training at ~15-25 s.
+    Within ``tol_s`` the passed values are returned untouched, so a 30 s
+    cohort's figure is byte-identical to before. Light-only trials carry their
+    own (light) window and are left out.
+    """
+    cols = ("trial_odor_on_s", "trial_odor_off_s")
+    if not all(c in df.columns for c in cols) or "dataset" not in df.columns:
+        return odor_on_s, odor_off_s
+    rows = df[df["dataset"].isin([d for d in datasets if d])]
+    if "trial_label" in rows.columns:
+        rows = rows[~rows["trial_label"].astype(str).str.contains("light", case=False)]
+    on = pd.to_numeric(rows["trial_odor_on_s"], errors="coerce").median()
+    off = pd.to_numeric(rows["trial_odor_off_s"], errors="coerce").median()
+    if not (np.isfinite(on) and np.isfinite(off)) or off <= on:
+        return odor_on_s, odor_off_s
+    if abs(on - odor_on_s) <= tol_s and abs(off - odor_off_s) <= tol_s:
+        return odor_on_s, odor_off_s
+    return round(float(on), 1), round(float(off), 1)
+
+
 def _finish_two_arm_axes(
     fig, ax, *, odor_on_s: float, odor_off_s: float,
     ylim: tuple[float, float] | None, ylabel: str, title: str,
@@ -760,6 +792,19 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 "Excluding %d flagged flies (%d in this pair)", len(dropped), len(in_scope)
             )
             wide_df = wide_df.loc[~flagged].copy()
+
+    # Draw (and baseline against) the pair's own recorded odor window when it is
+    # not the passed one -- the 10 s protocols, RandomPanel-Training.
+    on_s, off_s = resolve_odor_window(
+        wide_df, [args.train_dataset, args.control_dataset],
+        args.odor_on_s, args.odor_off_s,
+    )
+    if (on_s, off_s) != (args.odor_on_s, args.odor_off_s):
+        LOGGER.info(
+            "Odor window %.1f-%.1f s from the recorded trials (passed %.1f-%.1f s)",
+            on_s, off_s, args.odor_on_s, args.odor_off_s,
+        )
+        args.odor_on_s, args.odor_off_s = on_s, off_s
 
     # Snapshot before the batch filter: --batch selects a STARVATION batch of
     # the cohort under test, and the naive panels have their own unrelated batch
