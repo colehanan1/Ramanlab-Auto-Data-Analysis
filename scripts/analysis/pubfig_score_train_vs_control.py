@@ -314,6 +314,16 @@ def strip_vial_concentrations(
     )
 
     out = df.copy()
+    # Decide light-only on the label as recorded, before the concentration is
+    # stripped: IAA-Odor10sP gives IAA again as testing_9_isoamylacetate-1, and
+    # once stripped that reads as the old v2 "testing_9 = light trial" and the
+    # second exposure vanishes. _load_scores honours this column.
+    from scripts.analysis.envelope_visuals import _is_light_only_label
+    from scripts.analysis.score_summary import _normalise_trial_label
+
+    out[ss.LIGHT_ONLY_COLUMN] = (
+        out["trial_label"].astype(str).map(_normalise_trial_label).map(_is_light_only_label)
+    )
     concs = out["trial_label"].map(label_concentration)
     has_conc = concs.notna()
     out.loc[has_conc, "trial_label"] = (

@@ -572,3 +572,53 @@ def test_cli_sem_up_flag(tmp_path):
         argv += ["--fly", spec]
     pub.main(argv)
     assert (out_dir / "up.png").exists()
+
+
+# ---------------------------------------------------------------------------
+# IAA-Odor10sP (2026-11-24): IAA again as testing_9, light probe testing_10
+# ---------------------------------------------------------------------------
+
+ODOR10SP_TRAIN, ODOR10SP_CTRL = "IAA-Odor10sP-Training-24-1", "IAA-Odor10sP-Control-24-1"
+
+
+def _odor10sp_predictions(tmp_path: Path) -> Path:
+    """Training flies score 4 on the 1st IAA and 2 on the 2nd; controls 0.
+
+    Stripping the vial concentration turns ``testing_9_isoamylacetate-1`` into
+    ``testing_9_isoamylacetate``, which the old v2 "testing_9 is the light
+    trial" rule then dropped -- the 2nd IAA exposure vanished from the figure.
+    """
+    rows = []
+    for dataset in (ODOR10SP_TRAIN, ODOR10SP_CTRL):
+        for n in (1, 2):
+            for trial, trained_score in (
+                ("testing_1_isoamylacetate-1", 4.0),
+                ("testing_2_hexanol-0.1", 0.0),
+                ("testing_9_isoamylacetate-1", 2.0),
+                ("testing_10_lightonly", 5.0),
+            ):
+                rows.append(
+                    {"dataset": dataset, "fly": "december_04_batch_1", "fly_number": n,
+                     "trial_label": trial,
+                     "score": trained_score if dataset == ODOR10SP_TRAIN else 0.0,
+                     "trial_type": "testing", "fly_type": "GR5a-Old"}
+                )
+    out = tmp_path / "model_predictions.csv"
+    pd.DataFrame(rows).to_csv(out, index=False)
+    return out
+
+
+@pytest.mark.parametrize(
+    "source", [pub.rows_from_score_summary, pub.rows_from_percent_responding],
+    ids=["mean-score", "percent-responding"],
+)
+def test_odor10sp_second_iaa_exposure_is_its_own_bar(tmp_path, source):
+    by_odor = _by_odor(source(_odor10sp_predictions(tmp_path), ODOR10SP_TRAIN, config=None))
+    assert sorted(by_odor) == [
+        "Hexanol (0.1%)", "Isoamyl Acetate (1%) 1", "Isoamyl Acetate (1%) 2",
+    ], "the light-only trial leaked in, or the 2nd IAA exposure was dropped"
+    first, second = by_odor["Isoamyl Acetate (1%) 1"], by_odor["Isoamyl Acetate (1%) 2"]
+    assert first.is_trained and second.is_trained
+    assert first.n_train == second.n_train == 2
+    if source is pub.rows_from_score_summary:
+        assert (first.mean_train, second.mean_train) == (4.0, 2.0)
