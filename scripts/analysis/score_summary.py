@@ -157,6 +157,10 @@ def _normalise_trial_label(label: str) -> str:
     return m.group(1) if m else str(label)
 
 
+# Optional per-row light-only decision, see _load_scores.
+LIGHT_ONLY_COLUMN = "_light_only"
+
+
 def _load_scores(
     csv_path: "Path | pd.DataFrame",
     *,
@@ -212,8 +216,13 @@ def _load_scores(
     df["trial"] = df["trial_label"].astype(str).apply(_normalise_trial_label)
     df["trial_num"] = df["trial"].apply(_trial_num)
 
-    # Drop light-only trials (testing_11 legacy, testing_9 v2)
-    light_mask = df["trial"].apply(_is_light_only_label)
+    # Drop light-only trials (testing_11 legacy, testing_9 v2). A caller that
+    # rewrote trial labels (pubfig's vial-concentration stripping) passes the
+    # decision made on the original label instead.
+    if LIGHT_ONLY_COLUMN in df.columns:
+        light_mask = df[LIGHT_ONLY_COLUMN].astype(bool)
+    else:
+        light_mask = df["trial"].apply(_is_light_only_label)
     df = df.loc[~light_mask].copy()
 
     # Also drop trials where the rig recording filename had a non-parseable
