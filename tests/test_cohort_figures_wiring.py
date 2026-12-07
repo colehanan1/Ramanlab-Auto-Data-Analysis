@@ -408,3 +408,93 @@ def test_the_training_auc_sidecar_drops_datasets_no_longer_configured(tmp_path, 
     held = [d for d in DATASETS if d != "Hex-Control-24-0.1"] + list(meta)
     _, third = _auc_night(tmp_path, monkeypatch, frozen=held)
     assert "Gone-Training-24-1" not in third
+
+
+# ── full-trial graded rasters + per-fly trace figures (user 2026-11-30) ──
+# Two hand-run sets for the 10 s IAA cohort, wired into the same step so they
+# rebuild with it: graded rasters over the whole trial (30 s before odor onset
+# to 40 s after), and every fly's test trace + the mean / median per odor.
+
+ODOR10SP = ["IAA-Odor10sP-Control-24-1", "IAA-Odor10sP-Training-24-1"]
+
+
+def extras_block(**over):
+    block = dict(cfg_block()["cohort_figures"])
+    block["graded_full_trial"] = {
+        "out_dir": "/tmp/fig/Graded-PER-Rasters-Full-Trial",
+        "pre_s": 30, "post_s": 40,
+        "datasets": ["IAA-Odor10sP-Control-24-1"],
+        "trained_datasets": ["IAA-Odor10sP-Training-24-1"],
+    }
+    block["fly_traces"] = {
+        "out_dir": "/tmp/fig/Odor10sP-Fly-Traces",
+        "datasets": list(ODOR10SP),
+        "stats": ["mean", "median"],
+    }
+    block.update(over)
+    return {"cohort_figures": block}
+
+
+def full_trial_cmds(cmds):
+    return [c for c in cmds if "/tmp/fig/Graded-PER-Rasters-Full-Trial" in c]
+
+
+def trace_cmds(cmds):
+    return [c for c in cmds if any(str(p).endswith("odor10sp_fly_traces.py") for p in c)]
+
+
+def test_full_trial_rasters_are_graded_over_the_whole_trial():
+    cmds = full_trial_cmds(commands(extras_block()))
+    assert len(cmds) == 2                      # control arm, trained arm
+    for c in cmds:
+        assert flag_values(c, "--mode") == ["graded"]
+        assert flag_values(c, "--pre-s") == ["30.0"]
+        assert flag_values(c, "--post-s") == ["40.0"]
+        assert flag_values(c, "--config") == ["/tmp/config_new.yaml"]
+    assert sorted(d for c in cmds for d in flag_values(c, "--dataset")) == sorted(ODOR10SP)
+
+
+def test_fly_traces_run_once_per_stat_over_every_dataset():
+    cmds = trace_cmds(commands(extras_block()))
+    assert sorted(flag_values(c, "--stat")[0] for c in cmds) == ["mean", "median"]
+    for c in cmds:
+        assert flag_values(c, "--dataset") == ODOR10SP
+        assert flag_values(c, "--out-dir") == ["/tmp/fig/Odor10sP-Fly-Traces"]
+        assert flag_values(c, "--wide") == ["/tmp/csv/wide.parquet"]
+
+
+def test_extras_leave_the_original_six_untouched():
+    base = commands(trained_block())
+    with_extras = commands(dict(extras_block(trained_raster_datasets=trained_block()
+                                             ["cohort_figures"]["trained_raster_datasets"])))
+    assert [c for c in with_extras if c in base] == base
+    assert len(with_extras) == len(base) + 4
+
+
+def test_frozen_datasets_are_dropped_from_the_extras(monkeypatch):
+    monkeypatch.setattr(rw, "_figure_frozen_datasets", lambda s: ["IAA-Odor10sP-Training-24-1"])
+    cmds = commands(extras_block())
+    assert len(full_trial_cmds(cmds)) == 1
+    for c in trace_cmds(cmds):
+        assert flag_values(c, "--dataset") == ["IAA-Odor10sP-Control-24-1"]
+
+
+def test_extras_change_the_cache_key():
+    a = rw._cohort_figures_expected(cfg_block(), _Settings(), config_path=None)
+    b = rw._cohort_figures_expected(extras_block(), _Settings(), config_path=None)
+    assert a["commands"] != b["commands"]
+
+
+def test_config_new_wires_the_odor10sp_extras():
+    import yaml
+    path = Path(rw.REPO_ROOT) / "config" / "config_new.yaml"
+    if not path.is_file():
+        pytest.skip("config_new.yaml not present")
+    block = yaml.safe_load(path.read_text())["analysis"]["cohort_figures"]
+    full = block["graded_full_trial"]
+    assert full["out_dir"].endswith("New-Opto-Fly-Figures/Graded-PER-Rasters-Full-Trial")
+    assert set(full["datasets"]) | set(full["trained_datasets"]) == set(ODOR10SP)
+    traces = block["fly_traces"]
+    assert traces["out_dir"].endswith("New-Opto-Fly-Figures/Odor10sP-Fly-Traces")
+    assert set(traces["datasets"]) == set(ODOR10SP)
+    assert set(traces["stats"]) == {"mean", "median"}

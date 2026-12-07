@@ -214,3 +214,15 @@ def test_other_live_cohorts_are_listed_and_unfrozen(cfg, name):
     assert name in cfg["datasets"]
     assert not _freeze(cfg, name).get("data")
     assert not _freeze(cfg, name).get("figures")
+
+
+# The 10 s IAA protocol (Odor10sP) gets both PER raster sets, Graded and
+# Binarized (user 2026-11-30): its control arm as a cohort_figures dataset,
+# its trained arm as a trained_raster_datasets entry.
+@pytest.mark.parametrize("name, key", [
+    ("IAA-Odor10sP-Control-24-1", "datasets"),
+    ("IAA-Odor10sP-Training-24-1", "trained_raster_datasets"),
+])
+def test_odor10sp_arms_get_the_per_rasters(cfg, name, key):
+    block = cfg["analysis"]["cohort_figures"]
+    assert name in (block.get(key) or [])

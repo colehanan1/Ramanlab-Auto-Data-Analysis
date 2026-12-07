@@ -4010,6 +4010,10 @@ def _main_locked(args: argparse.Namespace, config_path: Path, data: dict, settin
     if scores_csv.exists():
         _run_b2b_pair_figures(analysis_cfg, settings, config_path=config_path)
 
+    # One folder per training/control pair reaching every figure above, as links
+    # (analysis.dataset_figure_links, user 2026-11-30). Never stops the run.
+    _run_dataset_figure_links(analysis_cfg)
+
     # Data and figures are done: record every dataset rebuilt tonight as frozen
     # (with the inputs seen when the run started). A run that died before this
     # point left them ``thawing``, and the next run rebuilds them.
@@ -4487,6 +4491,107 @@ def _cohort_figure_commands(
             for dataset in trained:
                 cmd += ["--dataset", dataset]
             cmd += ["--out-dir", out_dir]
+            cmds.append(cmd)
+
+    cmds += _cohort_figure_extra_commands(
+        cfg, settings, python_exec=python_exec, config_path=config_path,
+        frozen=frozen, training_wide=training_wide, testing_wide=testing_wide,
+        pretest_wide=pretest_wide, predictions_csv=predictions_csv,
+    )
+    return cmds
+
+
+def _run_dataset_figure_links(analysis_cfg: Mapping[str, Any] | None) -> None:
+    """Link every pipeline figure of each configured group of datasets into one
+    folder (``analysis.dataset_figure_links``: a list of ``{out_dir, names, root?}``;
+    ``root`` defaults to the New-Opto-Fly-Figures tree). Logs and carries on on
+    any failure: these links are a convenience, never a reason to stop a run."""
+    groups = (analysis_cfg or {}).get("dataset_figure_links") if isinstance(analysis_cfg, Mapping) else None
+    if not groups:
+        return
+    from scripts.analysis import link_dataset_figures as ldf
+
+    for group in groups:
+        try:
+            if not isinstance(group, Mapping):
+                raise ValueError(f"not a mapping: {group!r}")
+            out_dir = str(group.get("out_dir") or "")
+            names = [str(n) for n in (group.get("names") or []) if str(n).strip()]
+            if not out_dir or not names:
+                raise ValueError("needs out_dir and names")
+            root = Path(str(group.get("root") or ldf.DEFAULT_ROOT))
+            n = ldf.link_figures(root, names, Path(out_dir))
+            print(f"[analysis] dataset_figure_links: {n} links in {out_dir}")
+        except Exception as exc:  # noqa: BLE001 -- convenience step, never fatal
+            LOGGER.warning("[analysis] dataset_figure_links skipped a group: %s", exc)
+
+
+def _cohort_figure_extra_commands(
+    cfg: Mapping[str, Any],
+    settings: Any,
+    *,
+    python_exec: str,
+    config_path: Path | None,
+    frozen: set,
+    training_wide: str,
+    testing_wide: str,
+    pretest_wide: str,
+    predictions_csv: str,
+) -> list[list[str]]:
+    """Optional sets under ``cohort_figures`` (user 2026-11-30), each skipped
+    when its block or out_dir is absent:
+
+    * ``graded_full_trial`` -- graded rasters over the whole trial
+      (``pre_s`` before odor onset to ``post_s`` after), one command for
+      ``datasets`` and one for ``trained_datasets``, sorted like the main sets;
+    * ``fly_traces`` -- odor10sp_fly_traces.py, every fly's test trace + the
+      mean or median per odor, one command per entry of ``stats``.
+    """
+    def live(names) -> list[str]:
+        return [str(d).strip() for d in (names or [])
+                if str(d).strip() and str(d).strip() not in frozen]
+
+    cmds: list[list[str]] = []
+    py = str(Path(python_exec).expanduser())
+
+    full = cfg.get("graded_full_trial") or {}
+    out_dir = str(full.get("out_dir", "") or "")
+    if out_dir:
+        arms = (
+            (live(full.get("datasets")), str(cfg.get("sort_by") or "ratio")),
+            (live(full.get("trained_datasets")),
+             str(cfg.get("trained_sort_by") or cfg.get("sort_by") or "ratio")),
+        )
+        for names, sort_by in arms:
+            if not names:
+                continue
+            cmd = [py, str(REPO_ROOT / "scripts" / "analysis" / "binarized_per_rasters.py"),
+                   "--training-wide-csv", training_wide, "--wide-csv", testing_wide,
+                   "--mode", "graded", "--sort-by", sort_by,
+                   "--pre-s", str(float(full.get("pre_s", 30.0))),
+                   "--post-s", str(float(full.get("post_s", 40.0)))]
+            if pretest_wide:
+                cmd += ["--pretest-wide-csv", pretest_wide]
+            if predictions_csv:
+                cmd += ["--predictions-csv", predictions_csv]
+            if config_path is not None:
+                cmd += ["--config", str(config_path)]
+            for d in names:
+                cmd += ["--dataset", d]
+            cmds.append(cmd + ["--out-dir", out_dir])
+
+    traces = cfg.get("fly_traces") or {}
+    out_dir = str(traces.get("out_dir", "") or "")
+    names = live(traces.get("datasets"))
+    if out_dir and names:
+        flagged = str(getattr(settings, "flagged_flies_csv", "") or "")
+        for stat in traces.get("stats") or ["mean"]:
+            cmd = [py, str(REPO_ROOT / "scripts" / "analysis" / "odor10sp_fly_traces.py"),
+                   "--wide", testing_wide, "--out-dir", out_dir, "--stat", str(stat)]
+            if flagged:
+                cmd += ["--flagged-csv", flagged]
+            for d in names:
+                cmd += ["--dataset", d]
             cmds.append(cmd)
     return cmds
 
