@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import numpy as np
@@ -608,3 +609,164 @@ def test_score_july_cmd_refuses_a_roster_mismatch_before_scoring(tmp_path, capsy
     out = capsys.readouterr().out
     assert "missing 3Oct-Training-24-0.1/july_20_batch_2/fly2" in out
     assert "extra 3Oct-Training-24-0.1/july_20_batch_2/fly1" in out
+
+
+# --- Task 8: CLI analyze ---
+FAST = ps.Params(n_boot=30, n_perm=99, n_perm_mdd=99, n_sims=20, n_perm_sim=49, seed=0)
+N_DISTINCT = {"day_window": 2, "all_hours": 144}         # the fixture's distinct within-date assignments (Task 3)
+
+
+def _other(view):
+    return next(v for v in sv.VIEWS if v != view)
+
+
+def _analyzed(tmp_path, **kw):
+    _build(tmp_path, **kw)
+    lay = make_layer(with_out_of_window=kw.get("with_out_of_window", True), with_3oct=kw.get("with_3oct", False),
+                     oct3_per_only=kw.get("oct3_per_only", False))
+    meas = pd.read_parquet(tmp_path / "data" / "T_trial_measures.parquet")
+    return ps.analyze(meas, lay["traces"], out_dir=tmp_path / "out", cache_dir=tmp_path / "cells", params=FAST,
+                      workers=1)
+
+
+def test_analyze_writes_every_t1_t3_table_and_the_primary_family(tmp_path):
+    r = _analyzed(tmp_path)
+    for f in ("T1_levels", "T1_sessions", "T1_trend_tests", "T1_primary", "T1_calibration", "T3_placement",
+              "T3_odor_set"):
+        assert (tmp_path / "out" / f"{f}.csv").exists(), f
+    t = r["T1_trend_tests"]
+    assert len(t) == 2 * 3 * 2 * len(sv.MEASURES)                       # views x sets x (date, none) x measures
+    assert t["exploratory"].all() and t[["rho_lo", "rho_hi"]].notna().all().all()   # D2: every p exploratory
+    view, k = sv.PRIMARY_VIEW, N_DISTINCT[sv.PRIMARY_VIEW]                 # read, never typed: the user may flip it
+    p = t[t["primary"]]
+    assert p["set"].tolist() == list(sv.SETS) and set(p["family"]) == {"primary"}
+    assert set(zip(p["measure"], p["view"], p["stratified"].astype(bool))) == {(sv.PRIMARY_MEASURE, view, True)}
+    assert np.allclose(p["p_holm"], fs.holm(p["p"].to_numpy()))       # Holm across the three sets (D1)
+    assert set(zip(p["n_distinct"], p["p_min"], p["exact"].astype(bool))) == {(k, 1 / k, True)}
+    for v in sv.VIEWS:
+        assert set(t.loc[t["stratified"] & (t["view"] == v), "n_distinct"]) == {N_DISTINCT[v]}
+    pr = r["T1_primary"]
+    assert pr["role"].tolist() == ["primary"] * 3 + ["other_view_check"] * 3
+    assert pr["view"].tolist() == [view] * 3 + [_other(view)] * 3 and pr["set"].tolist() == list(sv.SETS) * 2
+    assert pr["set_label"].tolist() == [cd.SENSITIVITY_SET_LABELS[s] for s in sv.SETS] * 2
+    assert set(r["T1_calibration"]["scenario"]) == set(ps.SCENARIOS)
+    assert not (tmp_path / "out" / "T2_tests.csv").exists()
+    pl = r["T3_placement"]
+    assert set(pl["name"]) >= {"odor10sp", "odor10sp_control", "sensitivity_pre", "sensitivity_post",
+                               "sensitivity_pooled"}
+    assert (pl["view"] == "all_hours").all() and set(pl["odor"]) == set(SERIES_ODORS) | {"all"}
+
+
+def test_add_holm_adjusts_within_each_family():
+    t = pd.DataFrame(dict(family=["primary"] * 3 + ["T1|date|day_window|pre"] * 2,
+                          p=[0.03, 0.01, 0.04, 0.01, 0.04]))
+    assert np.allclose(ps.add_holm(t)["p_holm"], [0.06, 0.03, 0.06, 0.02, 0.04])
+
+
+def test_analyze_resumes_from_cached_cells(tmp_path, monkeypatch):
+    first = _analyzed(tmp_path)
+
+    def boom(*a, **k):
+        raise AssertionError("recomputed a cached cell")
+    for name in ("stratified_trend_test", "trend_ci", "level_table", "calibrate", "placement_table"):
+        monkeypatch.setattr(ps.sv, name, boom)
+    meas = pd.read_parquet(tmp_path / "data" / "T_trial_measures.parquet")
+    second = ps.analyze(meas, make_layer()["traces"], out_dir=tmp_path / "out", cache_dir=tmp_path / "cells",
+                        params=FAST, workers=1)
+    pd.testing.assert_frame_equal(first["T1_trend_tests"], second["T1_trend_tests"])
+    pd.testing.assert_frame_equal(first["T3_placement"], second["T3_placement"])
+
+
+def test_cache_is_reset_when_parameters_change(tmp_path):
+    ps.ensure_cache(tmp_path, ps.Params(n_boot=10))
+    (tmp_path / "x.json").write_text("{}")
+    ps.ensure_cache(tmp_path, ps.Params(n_boot=10))
+    assert (tmp_path / "x.json").exists()
+    ps.ensure_cache(tmp_path, ps.Params(n_boot=20))
+    assert not (tmp_path / "x.json").exists() and (tmp_path / "_params.json").exists()
+
+
+def test_analyze_with_3oct_writes_t2_tables_with_batch_tests(tmp_path):
+    r = _analyzed(tmp_path, with_3oct=True)
+    t2 = r["T2_tests"]
+    fams = {"T2_measures"} | {f"T2_windows|{s}|{o}" for s in sv.T2_SIGNALS for o in sv.T2_TEST_SETS}
+    assert set(t2["family"]) == fams and set(t2["part"]) == {"abdomen", "per"}
+    assert len(t2) == len(sv.MEASURES) + len(sv.T2_SIGNALS) * len(sv.T2_TEST_SETS) * len(sv.T2_WINDOWS)
+    assert (t2["n_batches_trained"] == 11).all() and (t2["n_batches_control"] == 10).all()
+    assert (t2["n_distinct"] == 352_716).all() and (t2["mdd"] > 0).all()
+    c = r["T2_curves"]
+    assert c["odor_set"].nunique() == 9 and set(c["group"]) == {"trained", "control"}
+    allp = c[(c["signal"] == "per_eu") & (c["odor_set"] == "all")].groupby("group")[["n_flies", "n_batches"]].first()
+    assert allp.to_dict("index") == {"control": {"n_flies": 20, "n_batches": 10},
+                                     "trained": {"n_flies": 23, "n_batches": 11}}
+    assert set(c.loc[c["signal"] == "per_eu", "stat"]) == {"mean"}
+    assert set(c.loc[c["signal"] != "per_eu", "stat"]) == {"median"}
+    assert "3oct_july" in set(r["T3_placement"]["name"])
+    odor_set = r["T3_odor_set"].set_index("odor")
+    assert int(odor_set["used"].sum()) == 7 and odor_set.loc["isoamylacetate-1", "in_3oct_july"]   # acv = IAA
+
+
+def test_analyze_skips_all_hours_when_unavailable(tmp_path, monkeypatch):
+    monkeypatch.setattr(ps.sv, "PRIMARY_VIEW", "all_hours")             # the recommended view, absent from this layer
+    r = _analyzed(tmp_path, with_out_of_window=False, allow_day_window_only=True)
+    assert set(r["T1_trend_tests"]["view"]) == {"day_window"}
+    pr = r["T1_primary"]
+    assert pr["role"].tolist() == ["primary"] * 3 and set(pr["view"]) == {"day_window"}   # falls back, never empty
+    assert (r["T3_placement"]["view"] == "day_window").all()
+    meta = json.loads((tmp_path / "out" / "T_run_meta.json").read_text())
+    assert meta["views"]["all_hours"] is False
+    assert (meta["primary"]["view"], meta["primary"]["requested_view"]) == ("day_window", "all_hours")
+
+
+def test_primary_view_is_one_switch_and_is_not_cached(tmp_path, monkeypatch):
+    _analyzed(tmp_path)
+
+    def boom(*a, **k):
+        raise AssertionError("recomputed a cached cell")
+    for name in ("stratified_trend_test", "trend_ci", "level_table", "calibrate", "placement_table"):
+        monkeypatch.setattr(ps.sv, name, boom)
+    old = sv.PRIMARY_VIEW
+    new = _other(old)                                                     # whichever view the default is not
+    monkeypatch.setattr(ps.sv, "PRIMARY_VIEW", new)
+    meas = pd.read_parquet(tmp_path / "data" / "T_trial_measures.parquet")
+    r = ps.analyze(meas, make_layer()["traces"], out_dir=tmp_path / "out", cache_dir=tmp_path / "cells",
+                   params=FAST, workers=1)                                # same cache: nothing recomputed
+    t = r["T1_trend_tests"].set_index("test_id")
+    p = t[t["primary"]]
+    assert set(p["view"]) == {new} and set(p["n_distinct"]) == {N_DISTINCT[new]} and set(p["family"]) == {"primary"}
+    assert t.loc[f"trend|{old}|pre|{sv.PRIMARY_MEASURE}|date", "family"] == f"T1|date|{old}|pre"
+    pr = r["T1_primary"]
+    assert pr.loc[pr["role"] == "primary", "view"].unique().tolist() == [new]
+    assert pr.loc[pr["role"] == "other_view_check", "view"].unique().tolist() == [old]
+    meta = json.loads((tmp_path / "out" / "T_run_meta.json").read_text())
+    assert meta["primary"]["view"] == new == meta["primary"]["requested_view"]
+    assert meta["primary"]["confirmatory"] is False
+
+
+def test_per_only_3oct_flies_keep_per_rows_and_drop_from_abdomen_rows(tmp_path):
+    r = _analyzed(tmp_path, with_3oct=True, oct3_per_only=True)
+    t2 = r["T2_tests"]
+    ab, per = t2[t2["part"] == "abdomen"], t2[t2["part"] == "per"]
+    assert len(ab) == 5 + 2 * 2 * 5 and len(per) == 6 + 1 * 2 * 5        # measures + signals x test sets x windows
+    assert (ab["n_batches_control"] == 9).all() and (ab["n_distinct"] == 167_960).all()
+    assert (per["n_batches_control"] == 10).all() and (per["n_distinct"] == 352_716).all()
+    assert (t2["n_batches_trained"] == 11).all()
+    first = ab[ab["test_set"] == "3-octonol-0.1 #1"]
+    assert len(first) == 10 and (first["n_trials_control"] == 19).all() and not first["powered"].any()
+    assert first[["p", "mdd", "p_holm"]].isna().all().all()                  # greyed: no test, no MDD
+    ro = pd.read_csv(tmp_path / "out" / "T2_roster.csv").set_index("group")
+    assert ro.loc["control", "per_only_flies"] == "3Oct-Control-24-0.1/july_26_batch_1/fly1"
+    assert ro.loc["control", ["n_flies", "n_flies_abdomen", "n_batches_abdomen"]].tolist() == [20, 19, 9]
+
+
+def test_cmd_analyze_needs_build_first_and_runs_in_a_pool(tmp_path, monkeypatch):
+    _layer_loaders(monkeypatch, tmp_path)
+    assert ps.main(["analyze"]) == 2                                      # no T_trial_measures.parquet yet
+    assert ps.main(["build"]) == 0
+    monkeypatch.setattr(ps.sv, "calibrate", lambda **k: dict(beta=0, confound=0, date_sd=1, n_sims=1, n_perm=1,
+                                                             reject_stratified=0, reject_unstratified=0))
+    assert ps.main(["analyze", "--workers", "2", "--n-boot", "20", "--n-perm", "49"]) == 0
+    t = pd.read_csv(tmp_path / "out" / "T1_trend_tests.csv")
+    assert len(t) == 2 * 3 * 2 * len(sv.MEASURES)
+    meta = json.loads((tmp_path / "out" / "T_run_meta.json").read_text())
+    assert meta["params"]["n_boot"] == 20 and len(meta["params"]["data_meta"]) == 40
