@@ -126,13 +126,19 @@ def _median_ci(vals, flies, n_boot, seed):
 
 
 def run_replicate(data: dict, *, lag_frames: float, seed: int, n_boot: int = N_BOOT_SIM,
-                  seg=ll.SEGMENTS["span"]) -> list[dict]:
-    """One simulated cohort at a known shift; one result dict per gated statistic (frames)."""
+                  seg=ll.SEGMENTS["span"], sample_seed: int | None = None,
+                  n_flies: int | None = None) -> list[dict]:
+    """One simulated cohort at a known shift; one result dict per gated statistic (frames).
+
+    ``sample_seed`` (default ``seed``) picks the flies, so the CLI can reuse the same flies across shifts
+    while the noise seed changes; ``n_flies`` (default ``N_FLIES_REP``) is the cohort size.
+    """
     L = float(lag_frames)
     fps = cd.FPS
     flies_all = np.asarray(data["flies"]).astype(str)
     pool = pd.DataFrame({"row": np.arange(len(flies_all)), "fly_id": flies_all})
-    rows = sample_rows(pool, N_FLIES_REP, MAX_TRIALS_PER_FLY, seed)
+    rows = sample_rows(pool, N_FLIES_REP if n_flies is None else int(n_flies), MAX_TRIALS_PER_FLY,
+                       seed if sample_seed is None else sample_seed)
     local = {int(r): i for i, r in enumerate(rows)}
     flies = flies_all[rows]
     rng = np.random.default_rng(seed + 10_000)
