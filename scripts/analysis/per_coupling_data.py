@@ -11,7 +11,8 @@ Real-data runs go through the slot and memory wrapper (3 global slots, MemoryMax
 ``build [--cohorts odor10sp sensitivity ...] [--workers N]`` builds the four ``_data/coupling_*`` files
 (default cohorts: odor10sp sensitivity; a later one-cohort build keeps the others); ``check`` writes
 ``coupling_checks.csv`` (+ ``coupling_day_window.csv``) and exits 1 when a gating check fails; ``qc`` writes
-``coupling_qc_counts.csv``, ``coupling_sensitivity_sets.csv`` and ``coupling_qc.png``; ``all`` runs the three.
+``coupling_qc_counts.csv``, ``coupling_qc_totals.csv``, ``coupling_sensitivity_sets.csv`` and ``coupling_qc.png``;
+``all`` runs the three.
 """
 from __future__ import annotations
 
@@ -141,9 +142,12 @@ def cmd_qc(a=None) -> None:
     trials = cd.load_trials(_built())
     counts = qc.qc_counts(trials)
     counts.to_csv(out_dir / "coupling_qc_counts.csv", index=False)
+    totals = qc.qc_totals(trials)
+    totals.to_csv(out_dir / "coupling_qc_totals.csv", index=False)
     if (trials["cohort"] == "sensitivity").any():
         qc.set_counts(trials).to_csv(out_dir / "coupling_sensitivity_sets.csv", index=False)
-    png = qc.plot_qc(counts, out_dir / "coupling_qc.png")
+    window = _meta().get("day_window")
+    png = qc.plot_qc(counts, out_dir / "coupling_qc.png", totals=totals, day_window=tuple(window) if window else None)
     print(f"[qc] {qc.qc_title(counts)}\n[qc] wrote {png}")
 
 

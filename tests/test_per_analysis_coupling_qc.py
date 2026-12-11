@@ -248,6 +248,96 @@ def test_plot_qc_writes_a_200_dpi_png(tmp_path):
     assert out.exists() and round(Image.open(out).info["dpi"][0]) == 200
 
 
+def _plot_trials():
+    """Three cohorts as on the real build: Odor10sP has no pre-test; the series holds two of its levels."""
+    rows = []
+
+    def add(cohort, phase, odor, label, flies, per_fly, starve_h):
+        rows.extend(dict(cohort=cohort, phase=phase, odor=odor, odor_label=label, fly_id=f, has_abdomen=True,
+                         score=1, starve_h=starve_h) for f in flies for _ in range(per_fly))
+
+    for ph in ("pretest", "testing"):
+        add("sensitivity", ph, "isoamylacetate-1", "IAA", [f"s{i}" for i in range(205)], 1, 1.0)
+        add("sensitivity", ph, "paraffinoil-100", "Paraffin oil (solvent)", [f"s{i}" for i in range(106)], 1, 1.0)
+        for h, n in ((12.0, 22), (18.0, 14)):
+            add("iaa_starve_series", ph, "isoamylacetate-1", "IAA", [f"q{h:g}-{i}" for i in range(n)], 1, h)
+    add("odor10sp", "testing", "isoamylacetate-1", "IAA", [f"o{i}" for i in range(5)], 60, 24.0)   # long, underpowered
+    add("odor10sp", "testing", "hexanol-0.1", "Hexanol", [f"o{i}" for i in range(46)], 1, 24.0)
+    return pd.DataFrame(rows)
+
+
+def test_qc_totals_count_each_fly_once_per_panel_and_overall():
+    t = qc.qc_totals(_plot_trials()).set_index(["cohort", "phase"])
+    cols = ["n_trials", "n_flies", "n_trials_abdomen", "n_flies_abdomen"]
+    assert t.loc[("sensitivity", "pretest"), cols].tolist() == [311, 205, 311, 205]
+    assert t.loc[("odor10sp", "testing"), cols].tolist() == [346, 46, 346, 46]
+    assert t.loc[("iaa_starve_series", "testing"), "starve_h"] == "12, 18"
+    assert t.index[-1] == ("all", "all") and t.loc[("all", "all"), cols].tolist() == [1040, 287, 1040, 287]
+
+
+def test_plot_qc_keeps_labels_inside_panels_and_the_legend_off_the_data(tmp_path, monkeypatch):
+    """§18 rules 1, 3, 5 and 8 on the drawn figure: n trials and flies per panel and overall, every panel
+    names its odors, direct labels stay inside their panel, the legend covers no panel and no header text."""
+    shown = []
+    monkeypatch.setattr(qc.fs, "save", lambda fig, path: shown.append(fig) or path)
+    tr = _plot_trials()
+    qc.plot_qc(qc.qc_counts(tr), tmp_path / "qc.png", totals=qc.qc_totals(tr), day_window=("09:40", "16:20"))
+    fig = shown[0]
+    fig.canvas.draw()
+    r = fig.canvas.get_renderer()
+    header = [fig._suptitle.get_window_extent(r), *(t.get_window_extent(r) for t in fig.texts)]
+    subtitle = " ".join(t.get_text() for t in fig.texts)
+    assert "1040 trials" in subtitle and "287 flies" in subtitle and "09:40" in subtitle
+    legend = fig.legends[0].get_window_extent(r)
+    assert not any(legend.overlaps(b) for b in [*(ax.get_window_extent(r) for ax in fig.axes), *header])
+    n_lines = []
+    for ax in fig.axes:
+        box = ax.get_window_extent(r)
+        note = [a for a in ax.texts if getattr(a, "xycoords", None) == "axes fraction"]
+        if not ax.patches:                                             # Odor10sP has no pre-test panel
+            continue
+        assert len(note) == 1 and not note[0].get_window_extent(r).overlaps(ax._left_title.get_window_extent(r))
+        assert not any(legend.overlaps(t.get_window_extent(r)) for t in (ax._left_title, note[0]))
+        n_lines.append(note[0].get_text())
+        assert "IAA" in [t.get_text() for t in ax.get_yticklabels()]
+        lo, hi = sorted(ax.get_ylim())
+        assert all(lo < y < hi for y in ax.get_yticks())
+        for a in ax.texts:
+            if getattr(a, "xycoords", None) == "data":
+                assert a.get_window_extent(r).x1 <= box.x1 + 0.5, a.get_text()
+    assert len(n_lines) == 5 and all("trials" in s and "flies" in s for s in n_lines)
+    assert sum("12, 18 h" in s for s in n_lines) == 2 and sum("day window" in s for s in n_lines) == 4
+
+
+def test_plot_qc_says_pre_and_post_exposure_for_sensitivity_and_marks_absent_odors(tmp_path, monkeypatch):
+    """User wording (2026-10-28): *-Sensitivity-* panels are Pre-exposure / Post-exposure; a light-trained
+    cohort keeps post-training wording. An odor a cohort never ran says so instead of a blank row."""
+    shown = []
+    monkeypatch.setattr(qc.fs, "save", lambda fig, path: shown.append(fig) or path)
+    tr = _plot_trials()
+    qc.plot_qc(qc.qc_counts(tr), tmp_path / "qc.png", totals=qc.qc_totals(tr))
+    titles = [ax._left_title.get_text() for ax in shown[0].axes]
+    assert titles == ["Unstarved · Sensitivity (Nov) · Pre-exposure", "Unstarved · Sensitivity (Nov) · Post-exposure",
+                      "IAA-Sensitivity starvation series (Oct) · Pre-exposure",
+                      "IAA-Sensitivity starvation series (Oct) · Post-exposure",
+                      "Starved · Odor10sP (Dec) · pre-test", "Starved · Odor10sP (Dec) · post-training test"]
+    texts = [t.get_text() for ax in shown[0].axes for t in ax.texts]
+    assert "no pre-test in this cohort" in texts and texts.count("no trials") == 7
+
+
+def test_cli_qc_writes_counts_totals_sets_and_the_figure(monkeypatch, tmp_path):
+    from scripts.analysis import per_coupling_data as cli
+    monkeypatch.setattr(cli.cd, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(cli, "_meta", lambda: {"day_window": ["09:40", "16:20"],
+                                               "cohorts": {"odor10sp": {}, "sensitivity": {}, "iaa_starve_series": {}}})
+    monkeypatch.setattr(cli.cd, "load_trials", lambda cohorts: _plot_trials())
+    cli.main(["qc"])
+    names = {"coupling_qc_counts.csv", "coupling_qc_totals.csv", "coupling_sensitivity_sets.csv", "coupling_qc.png"}
+    assert names <= {p.name for p in tmp_path.iterdir()}
+    t = pd.read_csv(tmp_path / "coupling_qc_totals.csv")
+    assert t.iloc[-1][["cohort", "phase", "n_flies"]].tolist() == ["all", "all", 287]
+
+
 def test_cli_build_passes_cohorts_and_workers(monkeypatch):
     from scripts.analysis import per_coupling_data as cli
     seen = {}

@@ -5,6 +5,7 @@ Nothing here reads the raw data; the CLI (``scripts/analysis/per_coupling_data.p
 """
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import numpy as np
@@ -335,13 +336,56 @@ def set_counts(trials: pd.DataFrame) -> pd.DataFrame:
                                        "n_flies_abdomen", "underpowered"])
 
 
+def qc_totals(trials: pd.DataFrame) -> pd.DataFrame:
+    """One row per cohort × phase (first-seen order), then an ``all`` / ``all`` row: trials and flies, with and
+    without abdomen tracking (each fly counted once), and the starvation levels present (``starve_h``, h)."""
+    groups = [*trials.groupby(["cohort", "phase"], sort=False), (("all", "all"), trials)]
+    rows = []
+    for (cohort, phase), g in groups:
+        levels = sorted(pd.to_numeric(g["starve_h"], errors="coerce").dropna().unique()) if "starve_h" in g else []
+        rows.append(dict(cohort=cohort, phase=phase, **_cell_counts(g), starve_h=", ".join(f"{h:g}" for h in levels)))
+    return pd.DataFrame(rows, columns=["cohort", "phase", "n_trials", "n_flies", "n_trials_abdomen",
+                                       "n_flies_abdomen", "starve_h"])
+
+
 def qc_title(counts: pd.DataFrame) -> str:
     k = int((~counts["underpowered"].astype(bool)).sum())
     return (f"{k} of {len(counts)} cohort × phase × odor cells reach {FLY_FLOOR} flies and {TRIAL_FLOOR} "
             "trials with abdomen tracking")
 
 
-def plot_qc(counts: pd.DataFrame, path) -> Path:
+_SENSITIVITY_RE = re.compile(r"(?:^|[-_ ])sensitivity", re.IGNORECASE)        # as phase_terms.is_sensitivity
+_PHASE_WORDS = {True: {"pretest": "Pre-exposure", "testing": "Post-exposure"},
+                False: {"pretest": "pre-test", "testing": "post-training test"}}
+
+
+def _phase_label(cohort: str, phase: str) -> str:
+    """A phase's display name. *-Sensitivity-* cohorts say Pre-exposure / Post-exposure (the user's wording,
+    2026-10-28, written out from ``scripts/analysis/phase_terms.py``: src must not import scripts); light-trained
+    cohorts keep pre-test / post-training test. CSVs keep the phase codes."""
+    c = cd.COHORTS.get(cohort)
+    sens = c is not None and all(_SENSITIVITY_RE.search(d) for d in c.datasets)
+    return _PHASE_WORDS[sens].get(phase, phase)
+
+
+def _panel_note(cohort: str, t) -> str:
+    """A panel's n: ``"<t> trials, <f> flies"``, then ``day window`` and, for a cohort that spans several
+    starvation levels, the levels present (e.g. ``12, 18 h of 6–30 h``)."""
+    note = f"{int(t.n_trials)} trials, {int(t.n_flies)} flies"
+    c = cd.COHORTS.get(cohort)
+    if c is None:
+        return note
+    if c.day_window:
+        note += " · day window"
+    levels = sorted({cd.starve_h_of(d) for d in c.datasets})
+    if len(levels) > 1 and isinstance(t.starve_h, str) and t.starve_h:
+        note += f" · {t.starve_h} h of {levels[0]:g}–{levels[-1]:g} h"
+    return note
+
+
+def plot_qc(counts: pd.DataFrame, path, *, totals: pd.DataFrame | None = None, day_window=None) -> Path:
+    """Coverage per cohort × phase × odor (§8 acceptance 7). ``totals`` (``qc_totals``) adds each panel's n trials
+    and flies and the overall n to the subtitle; ``day_window`` = (start, end) of the first-pre-test window."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -350,24 +394,35 @@ def plot_qc(counts: pd.DataFrame, path) -> Path:
     cohorts = list(dict.fromkeys(counts["cohort"]))
     phases = list(dict.fromkeys(counts["phase"]))
     odors = _odor_order(counts["odor"].unique())
-    xmax = max(1.0, float(counts["n_trials"].max())) * 1.6
-    fig, axes = plt.subplots(len(cohorts), len(phases), figsize=(5.2 * len(phases) + 2.5, 0.55 * len(odors) * len(cohorts) + 3.4 * len(cohorts) / 2 + 2.4),
-                             squeeze=False, sharex=True)
+    tot = {} if totals is None else {(r.cohort, r.phase): r for r in totals.itertuples(index=False)}
+    fig, axes = plt.subplots(len(cohorts), len(phases), squeeze=False, sharex=True,
+                             figsize=(6.9 * len(phases) + 0.4, len(cohorts) * (0.42 * len(odors) + 0.95) + 2.6))
+    labels = []                                                       # (axes, bar end, direct label)
     for i, cohort in enumerate(cohorts):
         base = fs.GROUP.get(cohort, fs.CATEGORICAL[0])
+        name = cd.COHORTS[cohort].label if cohort in cd.COHORTS else cohort
         for j, phase in enumerate(phases):
             ax = axes[i, j]
+            fs.style_axes(ax)
+            ax.yaxis.grid(False)                                      # horizontal bars: grid along the counts
+            ax.xaxis.grid(True, color=fs.GRID, lw=0.6)
+            ax.set_title(f"{name} · {_phase_label(cohort, phase)}", loc="left", fontsize=10.5, color=fs.TEXT, fontweight="bold", pad=17)
+            if (cohort, phase) in tot:
+                ax.annotate(_panel_note(cohort, tot[(cohort, phase)]), (0, 1), xycoords="axes fraction",
+                            xytext=(0, 3), textcoords="offset points", ha="left", va="bottom",
+                            fontsize=fs.FONT_MIN, color=fs.TEXT2)
+            if i == len(cohorts) - 1:
+                ax.set_xlabel("trials", color=fs.TEXT2, fontsize=fs.FONT_MIN)
             cell = counts[(counts["cohort"] == cohort) & (counts["phase"] == phase)].set_index("odor")
-            ax.set_title(f"{cd.COHORTS[cohort].label if cohort in cd.COHORTS else cohort} · {phase}",
-                         loc="left", fontsize=10.5, color=fs.TEXT, fontweight="bold")
             if cell.empty:
-                ax.text(0.5, 0.5, "not in this cohort", ha="center", va="center", transform=ax.transAxes,
-                        color=fs.TEXT2, fontsize=fs.FONT_MIN)
+                ax.text(0.5, 0.5, f"no {_phase_label(cohort, phase)} in this cohort", ha="center", va="center",
+                        transform=ax.transAxes, color=fs.TEXT2, fontsize=fs.FONT_MIN)
                 ax.set_yticks([])
-                fs.style_axes(ax)
                 continue
             for y, odor in enumerate(odors):
-                if odor not in cell.index:
+                if odor not in cell.index:                            # an odor this cohort never ran
+                    ax.annotate("no trials", (0, y), xytext=(4, 0), textcoords="offset points", va="center",
+                                ha="left", fontsize=fs.FONT_MIN, color=fs.TEXT2).set_in_layout(False)
                     continue
                 r = cell.loc[odor]
                 low = bool(r["underpowered"])
@@ -376,22 +431,41 @@ def plot_qc(counts: pd.DataFrame, path) -> Path:
                 ax.barh(y, r["n_trials_abdomen"], color=col, height=0.7)
                 txt = (f"underpowered (n = {int(r['n_trials_abdomen'])} trials, {int(r['n_flies_abdomen'])} flies)"
                        if low else f"{int(r['n_trials_abdomen'])} trials (abdomen), {int(r['n_flies_abdomen'])} flies")
-                ax.text(r["n_trials"] + xmax * 0.01, y, txt, va="center", ha="left", fontsize=fs.FONT_MIN, color=fs.TEXT)
-            ax.set_yticks(range(len(odors)))
-            ax.set_yticklabels([cd.ODOR_LABELS.get(o, o) for o in odors] if j == 0 else [], fontsize=fs.FONT_MIN)
-            ax.invert_yaxis()
-            ax.set_xlim(0, xmax)
-            fs.style_axes(ax)
-            if i == len(cohorts) - 1:
-                ax.set_xlabel("trials", color=fs.TEXT2, fontsize=fs.FONT_MIN)
-    handles = [Patch(facecolor=fs.TEXT2, alpha=0.35, label="all trials"),
-               Patch(facecolor=fs.TEXT2, label="trials with abdomen tracking")]
-    axes[0, -1].legend(handles=handles, frameon=False, fontsize=fs.FONT_MIN, loc="lower right")
-    tot, tot_ab = int(counts["n_trials"].sum()), int(counts["n_trials_abdomen"].sum())
-    sub = (f"Bars: trials per cohort, phase and odor (light = all trials, solid = trials with abdomen tracking); grey = "
-           f"underpowered. Floor: at least {FLY_FLOOR} flies and {TRIAL_FLOOR} trials with abdomen tracking. "
-           f"Unflagged flies, no light-only or training trials; Sensitivity: day-window flies (09:40-16:20 first "
-           f"pre-test). n = {tot} trials, {tot_ab} with abdomen tracking.")
+                lab = ax.annotate(txt, (float(r["n_trials"]), y), xytext=(4, 0), textcoords="offset points",
+                                  va="center", ha="left", fontsize=fs.FONT_MIN, color=fs.TEXT)
+                lab.set_in_layout(False)                              # fitted inside the panel below
+                labels.append((ax, float(r["n_trials"]), lab))
+            ax.set_yticks(range(len(odors)), [cd.ODOR_LABELS.get(o, o) for o in odors], fontsize=fs.FONT_MIN)
+            ax.set_ylim(len(odors) - 0.5, -0.5)                       # first odor on top; every tick inside
+    handles = [Patch(facecolor=fs.TEXT, alpha=0.35, label="all trials (light)"),
+               Patch(facecolor=fs.TEXT, label="trials with abdomen tracking (solid)")]
+    if counts["underpowered"].astype(bool).any():
+        handles.append(Patch(facecolor=fs.NULL, label="underpowered (grey)"))
+    every = tot.get(("all", "all"))
+    n_txt = (f"n = {int(every.n_trials)} trials ({int(every.n_trials_abdomen)} with abdomen tracking) from "
+             f"{int(every.n_flies)} flies." if every is not None else
+             f"n = {int(counts['n_trials'].sum())} trials, {int(counts['n_trials_abdomen'].sum())} with abdomen "
+             "tracking.")
+    windowed = any(cd.COHORTS[c].day_window for c in cohorts if c in cd.COHORTS)
+    dw = (f'"day window" = flies whose first Pre-exposure trial started {day_window[0]}–{day_window[1]}. '
+          if day_window is not None and windowed else "")
+    sub = ("Bars: trials per cohort, phase and odor; colour = cohort, light = all trials, solid = trials with "
+           f"abdomen tracking, grey = underpowered (< {FLY_FLOOR} flies or < {TRIAL_FLOOR} trials with abdomen "
+           "tracking). Unflagged flies; light-only, training and exposure-block trials left out. " + dw + n_txt)
     fs.figure_header(fig, qc_title(counts), sub)
-    fig.tight_layout(rect=(0, 0, 1, 0.88))
+    h = fig.get_figheight()
+    y_leg = 0.945 - 0.55 / h                                          # just under the 3-line subtitle
+    fig.legend(handles=handles, loc="upper right", bbox_to_anchor=(0.995, y_leg), ncol=len(handles),
+               frameon=False, fontsize=fs.FONT_MIN)
+    fig.tight_layout(rect=(0, 0, 1, y_leg - 0.35 / h))
+    fig.canvas.draw()                                                 # widen the shared x-axis so labels fit
+    rend = fig.canvas.get_renderer()
+    gap = 4 * fig.dpi / 72 + 4
+    xmax = max(1.0, float(counts["n_trials"].max())) * 1.05
+    for ax, n, lab in labels:
+        aw = ax.get_window_extent(rend).width
+        w = lab.get_window_extent(rend).width + gap
+        if w < aw:
+            xmax = max(xmax, n * aw / (aw - w))
+    axes[0, 0].set_xlim(0, xmax)
     return fs.save(fig, path)
