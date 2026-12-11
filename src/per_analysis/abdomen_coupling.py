@@ -64,8 +64,11 @@ def match_geometry_fly(eye_xy: tuple[float, float], geometry_dir, fly_number, *,
 
 
 def load_abdomen(path, fps: float | None = None) -> dict | None:
-    """``{t, bend, angle, tip_disp}`` arrays from a geometry table, neighbour-abdomen frames NaN;
-    None when unreadable. With ``fps`` (the production trial's), ``t`` = ``frame / fps``: the same
+    """``{t, bend, angle, tip_disp, tip_x, tip_y, abd_x, abd_y, eye_x, eye_y, pro_x, pro_y}``
+    arrays from a geometry table, neighbour-abdomen frames NaN in bend, angle, tip_disp and the
+    tip and abdomen points (the eye and proboscis points keep their values; ``pro_*`` is the
+    abdomen model's proboscis, used only for the ventral side, never as PER); a missing column
+    gives an all-NaN array. None when unreadable. With ``fps`` (the production trial's), ``t`` = ``frame / fps``: the same
     clock as production event onsets and ``odor_on_s`` (frame counts at the nominal rate). The
     table's ``timestamp`` is the camera's real clock, which on some rigs runs ~2 % slow and would
     drift ~1 s from the production times by mid-trial."""
@@ -81,16 +84,44 @@ def load_abdomen(path, fps: float | None = None) -> dict | None:
     if "abdomen_angle_pct" in g:
         foreign = np.isfinite(bend) & ~np.isfinite(g["abdomen_angle_pct"].to_numpy(float))
         bend[foreign], ang[foreign], tip[foreign] = np.nan, np.nan, np.nan
+    else:
+        foreign = np.zeros(len(g), bool)
+
+    def col(name, mask=None):
+        a = g[name].to_numpy(float).copy() if name in g else np.full(len(g), np.nan)
+        if mask is not None:
+            a[mask] = np.nan
+        return a
     if fps and "frame" in g:
         t = g["frame"].to_numpy(float) / float(fps)
     else:
         t = g["timestamp"].to_numpy(float)
-    return dict(t=t, bend=bend, angle=ang, tip_disp=tip)
+    return dict(t=t, bend=bend, angle=ang, tip_disp=tip,
+                tip_x=col("tip_x", foreign), tip_y=col("tip_y", foreign),
+                abd_x=col("abdomen_x", foreign), abd_y=col("abdomen_y", foreign),
+                eye_x=col("eye_x"), eye_y=col("eye_y"),
+                pro_x=col("proboscis_x"), pro_y=col("proboscis_y"))
 
 
 def _smooth(x, fps, s=SMOOTH_S):
     k = max(1, int(round(s * fps))) | 1
     return pd.Series(np.asarray(x, float)).rolling(k, center=True, min_periods=1).median().to_numpy()
+
+
+def extension_runs(dist_px: np.ndarray, fps: float, rest: float, eye_px: float, *,
+                   ext_eu: float = EXT_EU, min_s: float = EXT_MIN_S, start_eu: float = EXT_START_EU,
+                   merge_s: float = EXT_MERGE_S) -> np.ndarray:
+    """Int ``(k, 2)`` ``[start, stop)`` frames of the accepted extensions (see
+    ``extension_events``); ``(0, 2)`` when ``eye_px`` or ``rest`` is invalid."""
+    if not (eye_px > 0) or not np.isfinite(rest):
+        return np.empty((0, 2), int)
+    sm = _smooth(dist_px, fps)
+    above = np.where(np.isfinite(sm), sm > rest + start_eu * eye_px, False)
+    high = np.where(np.isfinite(sm), sm >= rest + ext_eu * eye_px, False)
+    need = max(1, int(round(min_s * fps)))
+    runs = [(a, b) for a, b in _merged_runs(above, max(1, int(round(merge_s * fps))))
+            if a > 0 and high[a:b].sum() >= need]
+    return np.array(runs, int).reshape(-1, 2)
 
 
 def extension_events(dist_px: np.ndarray, fps: float, rest: float, eye_px: float, *,
@@ -99,14 +130,9 @@ def extension_events(dist_px: np.ndarray, fps: float, rest: float, eye_px: float
     """Onset times (s) of extensions: runs of the smoothed distance above rest + ``start_eu``
     (gaps < ``merge_s`` merged) holding >= ``min_s`` above rest + ``ext_eu``. A run already
     under way at frame 0 has no onset."""
-    if not (eye_px > 0) or not np.isfinite(rest):
-        return np.array([])
-    sm = _smooth(dist_px, fps)
-    above = np.where(np.isfinite(sm), sm > rest + start_eu * eye_px, False)
-    high = np.where(np.isfinite(sm), sm >= rest + ext_eu * eye_px, False)
-    need = max(1, int(round(min_s * fps)))
-    return np.array([a / fps for a, b in _merged_runs(above, max(1, int(round(merge_s * fps))))
-                     if a > 0 and high[a:b].sum() >= need])
+    runs = extension_runs(dist_px, fps, rest, eye_px, ext_eu=ext_eu, min_s=min_s,
+                          start_eu=start_eu, merge_s=merge_s)
+    return runs[:, 0] / fps
 
 
 def curl_onsets(t: np.ndarray, bend: np.ndarray, *, rise_deg: float = CURL_RISE_DEG,

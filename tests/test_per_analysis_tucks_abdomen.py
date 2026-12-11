@@ -175,3 +175,40 @@ def test_movement_rest_follows_a_level_shift_across_the_movement():
     t, b = _bend((10, -5, -5), (0.5, -5, -25), (0.5, -25, 30), (1, 30, 30), (0.5, 30, 0), (20, 0, 0))
     sp = movement_spans(t, b)
     assert len(sp) == 1 and 9.8 <= sp[0][0] <= 10.3 and sp[0][1] <= 12.8
+
+
+def test_load_abdomen_returns_points_nan_on_neighbour_frames(tmp_path):
+    from per_analysis.abdomen_coupling import load_abdomen
+    n = 6
+    pct = np.full(n, 10.0)
+    pct[3] = np.nan                                                  # frame 3: a neighbour's abdomen
+    p = tmp_path / "g.parquet"
+    pd.DataFrame(dict(frame=np.arange(n), timestamp=np.arange(n) / FPS, abdomen_bend_deg=np.full(n, 30.0),
+                      abdomen_angle_pct=pct, abdomen_tip_disp_px=np.full(n, 5.0), tip_x=np.full(n, 130.0),
+                      tip_y=np.full(n, 10.0), abdomen_x=np.full(n, 100.0), abdomen_y=np.zeros(n),
+                      eye_x=np.zeros(n), eye_y=np.zeros(n), proboscis_x=np.full(n, -20.0),
+                      proboscis_y=np.full(n, 30.0))).to_parquet(p)
+    a = load_abdomen(p, fps=FPS)
+    for k in ("tip_x", "tip_y", "abd_x", "abd_y"):
+        assert np.isnan(a[k][3]) and np.isfinite(a[k][2])
+    assert np.isfinite(a["eye_x"][3]) and np.isnan(a["bend"][3]) and np.isnan(a["tip_disp"][3])
+    assert a["pro_x"][3] == -20.0 and a["pro_y"][3] == 30.0
+
+
+def test_load_abdomen_without_point_columns_gives_nan_points(tmp_path):
+    from per_analysis.abdomen_coupling import load_abdomen
+    p = tmp_path / "g.parquet"
+    pd.DataFrame(dict(frame=np.arange(4), timestamp=np.arange(4) / FPS, abdomen_bend_deg=np.ones(4))).to_parquet(p)
+    a = load_abdomen(p, fps=FPS)
+    assert all(len(a[k]) == 4 and np.isnan(a[k]).all()
+               for k in ("tip_x", "tip_y", "abd_x", "abd_y", "eye_x", "eye_y", "pro_x", "pro_y"))
+
+
+def test_extension_runs_carry_the_extension_onsets():
+    from per_analysis.abdomen_coupling import extension_runs
+    d = np.full(800, 50.0)
+    d[200:240] = 70.0                                                # a 1 s extension
+    d[500:505] = 70.0                                                # a 0.125 s blip: too short
+    runs = extension_runs(d, FPS, 50.0, 40.0)
+    assert runs.shape == (1, 2) and runs[0, 1] > runs[0, 0]
+    assert np.allclose(runs[:, 0] / FPS, extension_events(d, FPS, 50.0, 40.0))

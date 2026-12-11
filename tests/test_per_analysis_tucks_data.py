@@ -100,3 +100,24 @@ def test_light_only_trials_are_dropped_from_every_analysis():
     idx = pd.DataFrame({"trial_label": ["testing_9_isoamylacetate-1", "testing_10_lightonly",
                                         "testing_17_LightOnly", "testing_3_citral-1"]})
     assert list(drop_light_only(idx)["trial_label"]) == ["testing_9_isoamylacetate-1", "testing_3_citral-1"]
+
+
+def test_include_frozen_keeps_frozen_rows(tmp_path):
+    wide = _wide([dict(fly_number=1, trial_label="testing_1_isoamylacetate-1", frozen=True),
+                  dict(fly_number=4, trial_label="testing_1_isoamylacetate-1")])
+    roster = td.roster_from_wide(wide, flagged_csv=_flags(tmp_path), include_frozen=True)
+    assert sorted(roster["fly_number"].astype(int)) == [1, 4]
+
+
+def test_load_roster_and_trial_index_pass_include_frozen(tmp_path, monkeypatch):
+    wide = _wide([dict(fly_number=1, trial_label="testing_1_isoamylacetate-1", frozen=True),
+                  dict(fly_number=4, trial_label="testing_1_isoamylacetate-1")])
+    monkeypatch.setattr(td, "load_wide", lambda phases, datasets: wide)
+    monkeypatch.setattr(td, "_first_ts", lambda *a, **k: None)
+    monkeypatch.setattr(td, "distances_path", lambda *a, **k: None)
+    monkeypatch.setattr(td, "FLAGGED_CSV", _flags(tmp_path))
+    assert list(td.load_roster(["D"])["fly_number"].astype(int)) == [4]
+    roster = td.load_roster(["D"], include_frozen=True)
+    assert sorted(roster["fly_number"].astype(int)) == [1, 4]
+    assert sorted(td.trial_index(roster, include_frozen=True)["fly_number"].astype(int)) == [1, 4]
+    assert list(td.trial_index(roster)["fly_number"].astype(int)) == [4]

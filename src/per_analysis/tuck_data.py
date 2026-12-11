@@ -44,10 +44,11 @@ def _drop_flagged(df: pd.DataFrame, flagged_csv: Path | None) -> pd.DataFrame:
     return df[[k not in excl for k in keys]]
 
 
-def index_from_wide(wide: pd.DataFrame, *, flagged_csv: Path | None = None) -> pd.DataFrame:
-    """One row per unflagged, unfrozen fly-trial. Orphan duplicates (same fly + phase +
-    trial number, from aborted sessions) keep the longest trace."""
-    df = wide[~wide["frozen"].fillna(False).astype(bool)].copy()
+def index_from_wide(wide: pd.DataFrame, *, flagged_csv: Path | None = None,
+                    include_frozen: bool = False) -> pd.DataFrame:
+    """One row per unflagged fly-trial, unfrozen unless ``include_frozen``. Orphan duplicates
+    (same fly + phase + trial number, from aborted sessions) keep the longest trace."""
+    df = (wide if include_frozen else wide[~wide["frozen"].fillna(False).astype(bool)]).copy()
     df = _drop_flagged(df, flagged_csv)
     parts = df["trial_label"].astype(str).str.extract(_LABEL)
     df["phase"] = parts["phase"]
@@ -63,8 +64,9 @@ def index_from_wide(wide: pd.DataFrame, *, flagged_csv: Path | None = None) -> p
     return df
 
 
-def roster_from_wide(wide: pd.DataFrame, *, flagged_csv: Path | None = None) -> pd.DataFrame:
-    idx = index_from_wide(wide, flagged_csv=flagged_csv)
+def roster_from_wide(wide: pd.DataFrame, *, flagged_csv: Path | None = None,
+                     include_frozen: bool = False) -> pd.DataFrame:
+    idx = index_from_wide(wide, flagged_csv=flagged_csv, include_frozen=include_frozen)
     return (idx[["dataset", "batch", "fly_number", "fly_id", "rig"]]
             .drop_duplicates("fly_id").reset_index(drop=True))
 
@@ -97,10 +99,12 @@ def load_wide(phases: Sequence[str], datasets: Sequence[str]) -> pd.DataFrame:
 
 
 def load_roster(datasets: Sequence[str], *, flagged_csv: Path | None = None,
-                window: tuple[str, str] | None = None, phases: Sequence[str] = ("testing",)) -> pd.DataFrame:
+                window: tuple[str, str] | None = None, phases: Sequence[str] = ("testing",),
+                include_frozen: bool = False) -> pd.DataFrame:
     """Unflagged flies with session start, first pre-test start, start hour and window flag;
     restricted to in-window flies when ``window`` is given."""
-    roster = roster_from_wide(load_wide(phases, datasets), flagged_csv=flagged_csv)
+    roster = roster_from_wide(load_wide(phases, datasets), flagged_csv=flagged_csv,
+                              include_frozen=include_frozen)
     starts = {}
     for d, b in roster[["dataset", "batch"]].drop_duplicates().itertuples(index=False):
         starts[(d, b)] = (_first_ts(d, b, _VIDEO_TS), _first_ts(d, b, _PRETEST_TS))
@@ -128,9 +132,10 @@ def drop_light_only(idx: pd.DataFrame) -> pd.DataFrame:
     return idx[~idx["trial_label"].astype(str).str.contains("lightonly", case=False)]
 
 
-def trial_index(roster: pd.DataFrame, phases: Sequence[str] = ("testing",)) -> pd.DataFrame:
+def trial_index(roster: pd.DataFrame, phases: Sequence[str] = ("testing",), *,
+                include_frozen: bool = False) -> pd.DataFrame:
     """Roster flies x their trials (from the wide parquets) with the distances parquet path."""
-    idx = index_from_wide(load_wide(phases, roster["dataset"].unique()))
+    idx = index_from_wide(load_wide(phases, roster["dataset"].unique()), include_frozen=include_frozen)
     idx = drop_light_only(idx[idx["fly_id"].isin(roster["fly_id"])])
     extra = [c for c in ("session_start", "first_pretest", "start_hour", "in_window") if c in roster]
     idx = idx.merge(roster[["fly_id", *extra]], on="fly_id", how="left")
