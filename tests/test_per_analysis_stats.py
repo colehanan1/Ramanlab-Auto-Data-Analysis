@@ -365,3 +365,32 @@ def test_direction_count_test_handles_missing_and_mc():
     changes.iloc[0, 0] = np.nan
     r = st.direction_count_test(changes, n_perm=3000, seed=0)
     assert not r["exact"] and 0 < r["p"] <= 1.0
+
+
+# --- within-fly phase-swap permutation test --------------------------------------------------
+
+def test_phase_swap_test_reports_pooled_difference_and_detects_a_shift():
+    from per_analysis.stats import phase_swap_test
+    flies = [f"f{i}" for i in range(20) for _ in range(2)]
+    phase = ["pre", "post"] * 20
+    vals = [0.0, 1.0] * 20
+    r = phase_swap_test(vals, phase, flies, a="pre", b="post", n_perm=4000, seed=1)
+    assert r["diff"] == pytest.approx(1.0)
+    assert r["p"] < 0.001
+
+
+def test_phase_swap_test_null_and_flies_seen_in_one_phase_only():
+    from per_analysis.stats import phase_swap_test
+    rng = np.random.default_rng(3)
+    flies = [f"f{i}" for i in range(30)]
+    phase = ["pre" if i % 2 else "post" for i in range(30)]  # each fly in one phase only
+    vals = rng.random(30)
+    r = phase_swap_test(vals, phase, flies, a="pre", b="post", n_perm=4000, seed=1)
+    assert r["p"] > 0.05
+    assert r["n_flies"] == 30
+
+
+def test_phase_swap_test_nan_when_a_phase_is_empty():
+    from per_analysis.stats import phase_swap_test
+    r = phase_swap_test([1.0, 0.0], ["pre", "pre"], ["f1", "f2"], a="pre", b="post")
+    assert np.isnan(r["p"])

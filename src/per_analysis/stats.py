@@ -451,6 +451,40 @@ def paired_comparisons(trials: pd.DataFrame, value: str, *, condition_col: str,
 # ═════════════════════════════════════════════════════════════════════════════
 # 4. multiplicity
 # ═════════════════════════════════════════════════════════════════════════════
+def phase_swap_test(values: Sequence[float], phase: Sequence, flies: Sequence, *, a, b,
+                    n_perm: int = 10000, seed: int = 0) -> dict:
+    """Two-sided permutation test of pooled mean(b) - mean(a), with the fly as the unit.
+
+    Each permutation independently swaps the a/b labels of *all* of one fly's
+    observations, which is exchangeable under "phase has no effect" even when a fly
+    has observations in only one phase (it then contributes to whichever side its
+    label lands on). Pooling (sum / count) keeps every trial's weight: never an
+    average of per-fly averages. Returns ``{diff, p, n_flies, n_a, n_b}``."""
+    df = pd.DataFrame({"v": np.asarray(values, float), "ph": list(phase), "f": list(flies)})
+    df = df[df["ph"].isin([a, b]) & np.isfinite(df["v"])]
+    n_a, n_b = int(df["ph"].eq(a).sum()), int(df["ph"].eq(b).sum())
+    out = {"diff": np.nan, "p": np.nan, "n_flies": int(df["f"].nunique()), "n_a": n_a, "n_b": n_b}
+    if not n_a or not n_b:
+        return out
+    g = df.assign(isb=df["ph"].eq(b)).groupby(["f", "isb"])["v"].agg(["sum", "count"]).unstack(fill_value=0)
+    sa, sb = g[("sum", False)].to_numpy(), g[("sum", True)].to_numpy()
+    ca, cb = g[("count", False)].to_numpy(), g[("count", True)].to_numpy()
+
+    def stat(flip):  # flip[i]: fly i's labels swapped
+        num_b = np.where(flip, sa, sb).sum(-1); den_b = np.where(flip, ca, cb).sum(-1)
+        num_a = np.where(flip, sb, sa).sum(-1); den_a = np.where(flip, cb, ca).sum(-1)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            return num_b / den_b - num_a / den_a
+
+    obs = float(stat(np.zeros(len(g), bool)))
+    rng = np.random.default_rng(seed)
+    null = stat(rng.random((n_perm, len(g))) < 0.5)
+    null = null[np.isfinite(null)]
+    out["diff"] = obs
+    out["p"] = float((1 + np.sum(np.abs(null) >= abs(obs) - 1e-12)) / (1 + len(null)))
+    return out
+
+
 def holm(ps: Sequence[float]) -> np.ndarray:
     """Holm step-down adjusted p (``fly_stats.holm_adjust``); NaN passes through."""
     return _fs.holm_adjust(list(ps))

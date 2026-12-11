@@ -1,0 +1,161 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Tuck review — marking</title>
+<style>
+:root{--tuck:#1b7837;--not:#762a83;--unsure:#b8860b;--line:#d0d0d0}
+*{box-sizing:border-box}
+body{font:15px/1.4 system-ui,sans-serif;margin:0;color:#1a1a1a;background:#fafafa}
+header{position:sticky;top:0;z-index:5;background:#fff;border-bottom:1px solid var(--line);padding:10px 20px}
+header h1{font-size:17px;margin:0 16px 0 0;display:inline-block}
+#progress{font-weight:600}
+#status{margin-left:14px;font-size:13px;color:#555}
+#status.err{color:#b00020;font-weight:600}
+#strip{display:flex;flex-wrap:wrap;gap:3px;margin-top:8px}
+#strip button{width:26px;height:22px;border:1px solid #bbb;border-radius:3px;background:#eee;font-size:11px;padding:0;cursor:pointer;color:#333}
+#strip button.tuck{background:var(--tuck);color:#fff;border-color:var(--tuck)}
+#strip button.not{background:var(--not);color:#fff;border-color:var(--not)}
+#strip button.unsure{background:var(--unsure);color:#fff;border-color:var(--unsure)}
+#strip button.cur{outline:3px solid #2a78d6;outline-offset:1px}
+main{display:flex;gap:20px;padding:16px 20px;align-items:flex-start}
+#left{flex:0 0 540px}
+video{width:540px;height:540px;background:#000;display:block}
+.row{display:flex;gap:6px;align-items:center;margin-top:8px;flex-wrap:wrap}
+.row button{font-size:13px;padding:4px 9px;border:1px solid #bbb;background:#fff;border-radius:4px;cursor:pointer}
+.row button.on{background:#2a78d6;color:#fff;border-color:#2a78d6}
+#right{flex:1;min-width:0}
+#title{font-size:19px;margin:0 0 4px}
+#reason{margin:0 0 2px}
+#meta{color:#555;font-size:13px;margin:0 0 10px}
+#plot{position:relative;width:100%}
+#plot img{width:100%;display:block}
+.head{position:absolute;width:2px;background:#2a78d6;pointer-events:none;display:none}
+#verdicts{display:flex;gap:10px;margin:14px 0 8px}
+#verdicts button{flex:1;font-size:17px;font-weight:600;padding:12px 0;border-radius:6px;border:2px solid;background:#fff;cursor:pointer}
+#vt{color:var(--tuck);border-color:var(--tuck)}#vn{color:var(--not);border-color:var(--not)}#vu{color:var(--unsure);border-color:var(--unsure)}
+.sel kbd{color:#333}#vt.sel{background:var(--tuck);color:#fff}#vn.sel{background:var(--not);color:#fff}#vu.sel{background:var(--unsure);color:#fff}
+textarea{width:100%;height:58px;font:14px system-ui;padding:6px}
+.keys{font-size:12px;color:#666;margin-top:6px}
+kbd{border:1px solid #bbb;border-bottom-width:2px;border-radius:3px;padding:0 4px;font-size:11px;background:#fff}
+#nav{display:flex;justify-content:space-between;margin-top:10px}
+#nav button{font-size:14px;padding:6px 16px}
+</style></head>
+<body>
+<header>
+  <h1>Tuck review</h1><span id="progress"></span><span id="status"></span>
+  <div id="strip"></div>
+</header>
+<main>
+  <div id="left">
+    <video id="vid" controls muted playsinline></video>
+    <div class="row" id="speeds">Speed:
+      <button data-r="0.25">¼×</button><button data-r="0.5">½×</button><button data-r="1">1×</button><button data-r="2">2×</button>
+      <label style="margin-left:10px"><input type="checkbox" id="loop" checked> loop</label>
+      <button id="toevent" style="margin-left:auto">↺ to event</button>
+    </div>
+    <div class="keys">The blue line on the plot is where the video is. Red line = event start, red shading = how long
+      I think the tuck lasts, grey = odor, dashed = the fly's rest.</div>
+  </div>
+  <div id="right">
+    <h2 id="title"></h2>
+    <p id="reason"></p>
+    <p id="meta"></p>
+    <div id="plot"><img id="png" alt="trace"><div class="head" id="h0"></div><div class="head" id="h1"></div></div>
+    <div id="verdicts">
+      <button id="vt" data-v="tuck">Tuck <kbd>T</kbd></button>
+      <button id="vn" data-v="not tuck">Not a tuck <kbd>N</kbd></button>
+      <button id="vu" data-v="unsure">Unsure <kbd>U</kbd></button>
+    </div>
+    <textarea id="comment" placeholder="Comment (optional): e.g. tuck is real but starts earlier / lasts longer, glitch, …"></textarea>
+    <div id="nav"><button id="prev">← Previous</button><button id="nextun">Next unmarked</button><button id="next">Next →</button></div>
+    <div class="keys"><kbd>T</kbd>/<kbd>N</kbd>/<kbd>U</kbd> mark · <kbd>←</kbd>/<kbd>→</kbd> previous/next ·
+      <kbd>Space</kbd> play/pause · <kbd>R</kbd> back to the event · <kbd>1</kbd>–<kbd>4</kbd> speed ¼ ½ 1 2×.
+      Every mark and comment saves straight into <code>tuck_review.csv</code>.</div>
+  </div>
+</main>
+<script id="items" type="application/json">/*ITEMS*/</script>
+<script>
+const items = JSON.parse(document.getElementById('items').textContent);
+const V = {};                          // item -> {verdict, comment}
+let cur = 0, rate = parseFloat(localStorage.getItem('tuckRate') || '1'), online = false;
+const $ = id => document.getElementById(id);
+const vid = $('vid');
+
+function cls(v){return v==='tuck'?'tuck':v==='not tuck'?'not':v==='unsure'?'unsure':''}
+function setStatus(t, err){const s=$('status'); s.textContent=t; s.className=err?'err':''}
+
+function drawStrip(){
+  const s=$('strip'); s.innerHTML='';
+  items.forEach((it,i)=>{const b=document.createElement('button'); b.textContent=it.item;
+    b.className=cls((V[it.item]||{}).verdict)+(i===cur?' cur':''); b.title=it.my_call;
+    b.onclick=()=>show(i); s.appendChild(b)});
+  const n=items.filter(it=>(V[it.item]||{}).verdict).length;
+  $('progress').textContent=`${n} / ${items.length} marked`;
+}
+
+function fmt(x,d=1){return x==null?'':Number(x).toFixed(d)}
+function show(i){
+  cur=Math.max(0,Math.min(items.length-1,i)); const it=items[cur];
+  $('title').innerHTML=`#${it.item} · my call: <b>${it.my_call}</b>`;
+  let extra=''; if(it.user_score!=null) extra+=` · your score ${it.user_score}`; if(it.model_score!=null) extra+=` · model ${it.model_score}`;
+  $('reason').textContent=it.reason+extra;
+  $('meta').textContent=`${it.dataset} / ${it.batch} / fly ${it.fly_number} / ${it.trial_label} · event at ${fmt(it.onset_s,2)} s`+
+    (it.duration_s!=null?`, lasting ${fmt(it.duration_s)} s`:'')+` · clip ${fmt(it.clip_start_s)}–${fmt(it.clip_end_s)} s of the trial`;
+  $('png').src=it.trace_png;
+  vid.src=it.clip_mp4; vid.loop=$('loop').checked;
+  const v=V[it.item]||{}; ['vt','vn','vu'].forEach(id=>$(id).classList.toggle('sel',$(id).dataset.v===v.verdict));
+  $('comment').value=v.comment||'';
+  drawStrip(); window.scrollTo(0,0);
+}
+
+vid.addEventListener('loadedmetadata',()=>{vid.playbackRate=rate; vid.play().catch(()=>{})});
+function setRate(r){rate=r; vid.playbackRate=r; localStorage.setItem('tuckRate',r);
+  document.querySelectorAll('#speeds button[data-r]').forEach(b=>b.classList.toggle('on',parseFloat(b.dataset.r)===r))}
+document.querySelectorAll('#speeds button[data-r]').forEach(b=>b.onclick=()=>setRate(parseFloat(b.dataset.r)));
+$('loop').onchange=()=>vid.loop=$('loop').checked;
+function toEvent(){const it=items[cur]; vid.currentTime=Math.max(0,it.onset_s-it.clip_start_s-1); vid.play().catch(()=>{})}
+$('toevent').onclick=toEvent;
+
+// playhead on both plot columns
+function head(){
+  const it=items[cur]; if(!it||!it.layout) return;
+  const t=it.clip_start_s+vid.currentTime;
+  it.layout.forEach((L,k)=>{const [x0,x1,y0,y1,a,b]=L, h=$('h'+k); if(!h) return;
+    if(t<a||t>b){h.style.display='none';return}
+    h.style.display='block'; h.style.left=(100*(x0+(t-a)/(b-a)*(x1-x0)))+'%';
+    h.style.top=(100*(1-y1))+'%'; h.style.height=(100*(y1-y0))+'%'});
+}
+(function loop(){head(); requestAnimationFrame(loop)})();
+
+async function save(item){
+  const v=V[item]||{}; localStorage.setItem('tuckV',JSON.stringify(V));
+  if(!online){setStatus('Not saved to the CSV — open this page through the marking server (see below)',true); return}
+  try{const r=await fetch('api/verdict',{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({item,verdict:v.verdict||'',comment:v.comment||''})});
+      if(!r.ok) throw new Error(await r.text());
+      setStatus(`saved #${item} ✓`)}catch(e){setStatus('SAVE FAILED: '+e.message,true)}
+}
+function mark(verdict){const it=items[cur]; V[it.item]={...(V[it.item]||{}),verdict,comment:$('comment').value}; show(cur); save(it.item)}
+$('vt').onclick=()=>mark('tuck'); $('vn').onclick=()=>mark('not tuck'); $('vu').onclick=()=>mark('unsure');
+$('comment').addEventListener('change',()=>{const it=items[cur]; V[it.item]={...(V[it.item]||{}),comment:$('comment').value}; save(it.item)});
+$('prev').onclick=()=>show(cur-1); $('next').onclick=()=>show(cur+1);
+$('nextun').onclick=()=>{for(let k=1;k<=items.length;k++){const j=(cur+k)%items.length; if(!(V[items[j].item]||{}).verdict){show(j);return}} setStatus('all items marked ✓')};
+
+document.addEventListener('keydown',e=>{
+  if(e.target.tagName==='TEXTAREA'){if(e.key==='Escape') e.target.blur(); return}
+  const k=e.key.toLowerCase();
+  if(k==='t') mark('tuck'); else if(k==='n') mark('not tuck'); else if(k==='u') mark('unsure');
+  else if(e.key==='ArrowRight') show(cur+1); else if(e.key==='ArrowLeft') show(cur-1);
+  else if(e.key===' '){e.preventDefault(); vid.paused?vid.play():vid.pause()}
+  else if(k==='r') toEvent();
+  else if('1234'.includes(k)&&k) setRate([0.25,0.5,1,2][+k-1]);
+  else return; e.preventDefault();
+});
+
+(async()=>{
+  items.forEach(it=>{if(it.user_verdict) V[it.item]={verdict:it.user_verdict,comment:it.user_comment||''}});
+  try{const r=await fetch('api/verdicts'); if(!r.ok) throw 0; Object.assign(V,await r.json()); online=true; setStatus('connected — marks save to tuck_review.csv')}
+  catch(e){Object.assign(V,JSON.parse(localStorage.getItem('tuckV')||'{}'));
+    setStatus('Saving is off: run  python3 scripts/analysis/per_retractions.py mark  and open http://127.0.0.1:8765/',true)}
+  setRate(rate); const first=items.findIndex(it=>!(V[it.item]||{}).verdict); show(first<0?0:first);
+})();
+</script>
+</body></html>
