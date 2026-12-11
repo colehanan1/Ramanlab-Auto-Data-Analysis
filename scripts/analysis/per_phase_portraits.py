@@ -510,6 +510,41 @@ def cmd_analyze(a) -> int:
     return 0
 
 
+# --- plot, all --------------------------------------------------------------------------------------------
+
+def cmd_plot(a) -> int:
+    from per_analysis import fig_style as st  # noqa: F401  (figure code pulls its colours from fig_style)
+    import per_phase_portraits_figs as figs
+
+    P = paths(a.root)
+    if not ((P["out"] / "R_cells.csv").exists() and (P["data"] / "R_cells.npz").exists()):
+        print("[plot] run analyze first")
+        return 1
+    inputs = figs.plot_inputs(a.root)
+    ids = figs.figure_ids(inputs["cells"])
+    only = [s.strip() for s in (a.only or "").split(",") if s.strip()]
+    unknown = [s for s in only if s not in figs.FIGURES]
+    if unknown:
+        print(f"[plot] unknown figure id(s) {', '.join(unknown)}; known: {', '.join(figs.FIGURES)}")
+        return 1
+    if only:
+        ids = [i for i in ids if i in only]
+    P["out"].mkdir(parents=True, exist_ok=True)
+    for fid in ids:
+        path = figs.make(fid, inputs, P["out"])
+        print(f"[plot] {fid} -> {path.name}", flush=True)
+    print(f"[plot] wrote {len(ids)} figures -> {P['out']}")
+    return 0
+
+
+def cmd_all(a) -> int:
+    for fn in (cmd_build, cmd_analyze, cmd_plot):
+        rc = int(fn(a))
+        if rc:
+            return rc
+    return 0
+
+
 # --- parser -----------------------------------------------------------------------------------------------
 
 def _parser() -> argparse.ArgumentParser:
@@ -520,14 +555,15 @@ def _parser() -> argparse.ArgumentParser:
     common.add_argument("--n-shuffle", dest="n_shuffle", type=int, default=pp.N_SHUFFLE)
     common.add_argument("--n-boot", dest="n_boot", type=int, default=pp.N_BOOT)
     common.add_argument("--n-perm", dest="n_perm", type=int, default=pp.N_PERM)
+    common.add_argument("--only", default="", help="plot: comma-separated figure ids (default all)")
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("build", "analyze"):
+    for name in ("build", "analyze", "plot", "all"):
         sub.add_parser(name, parents=[common])
     return ap
 
 
-COMMANDS = {"build": cmd_build, "analyze": cmd_analyze}
+COMMANDS = {"build": cmd_build, "analyze": cmd_analyze, "plot": cmd_plot, "all": cmd_all}
 
 
 def main(argv=None) -> int:

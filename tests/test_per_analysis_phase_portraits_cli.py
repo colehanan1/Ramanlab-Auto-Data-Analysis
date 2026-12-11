@@ -1,7 +1,9 @@
 """R: phase portraits (spec §15), CLI, figures and animation, on a synthetic data layer."""
 import hashlib
 import json
+import re
 import shutil
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -11,6 +13,11 @@ from per_analysis import coupling_data as cd
 from per_analysis import fly_stats as fs
 from per_analysis import phase_portraits as pp
 from scripts.analysis import per_phase_portraits as cli
+from scripts.analysis import per_phase_portraits_figs as figs
+import matplotlib.pyplot as plt
+from matplotlib.colors import to_hex
+from matplotlib.text import Text
+from per_analysis import fig_style as st
 from _portraits_fixtures import install, make_layer, run_cli
 
 
@@ -246,3 +253,168 @@ def test_analyze_with_two_workers_matches_one_worker(roots, tmp_path):
     for name in ("R_cells.csv", "R_primary.csv", "R_area_tests.csv", "R_area_by_odor.csv"):
         assert (root / "R_phase_portraits" / name).read_bytes() == \
             (roots["plain"] / "R_phase_portraits" / name).read_bytes()
+
+
+def test_plot_writes_every_figure_and_r3b_only_with_3oct(roots, tmp_path, capsys):
+    for name, n in (("plain", 6), ("with3", 7)):
+        root = tmp_path / name
+        shutil.copytree(roots[name], root)
+        assert run_cli(root, "plot") == 0
+        pngs = sorted(p.name for p in (root / "R_phase_portraits").glob("*.png"))
+        assert pngs == sorted(v for k, v in figs.FIGURES.items() if name == "with3" or k != "R3b")
+        assert f"[plot] wrote {n} figures" in capsys.readouterr().out
+    assert run_cli(tmp_path / "nothing", "plot") == 1
+    assert "[plot] run analyze first" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("fig_id", ["R1", "R2", "R3", "R3b", "R4", "R5", "R6"])
+def test_every_figure_follows_the_rules(roots, fig_id):
+    fig = figs.draw(fig_id, figs.plot_inputs(roots["with3"]))
+    try:
+        assert fig.get_suptitle().rstrip().endswith("?")                                   # §18.1: a question
+        texts = [t for t in fig.findobj(Text) if t.get_visible() and t.get_text().strip()]
+        assert texts and min(t.get_fontsize() for t in texts) >= 9                        # §18.5
+        boxes = {}
+        for ax in fig.axes:
+            if ax.get_visible():
+                boxes.setdefault(tuple(np.round(ax.get_position().bounds, 6)), []).append(ax)
+        for group in boxes.values():                                                        # §18.4
+            assert len(group) == 1 or all(ax.get_gid() == "companion" for ax in group)
+        ports = [ax for ax in fig.axes if ax.get_gid() == "portrait" and ax.get_visible()]
+        assert bool(ports) == (fig_id != "R2")
+        if ports:
+            assert {ax.get_xlabel() for ax in ports} - {""} == {figs.PORTRAIT_X}
+            assert {ax.get_ylabel() for ax in ports} - {""} == {figs.PORTRAIT_Y}
+            assert len({(ax.get_xlim(), ax.get_ylim()) for ax in ports}) == 1                # shared limits
+        allowed = {to_hex(c) for c in (st.ABD, st.PER, st.TEXT, st.TEXT2, st.NULL, *st.GROUP.values())}
+        for ax in fig.axes:
+            for ln in ax.get_lines():
+                if ln.get_gid() in figs.R_GIDS:
+                    assert to_hex(ln.get_color()) in allowed                                # §18.3
+    finally:
+        plt.close(fig)
+
+
+def test_portraits_carry_time_marks_ellipses_and_the_pure_delay_loop(roots):
+    fig = figs.draw("R1", figs.plot_inputs(roots["plain"]))
+    try:
+        ports = [ax for ax in fig.axes if ax.get_gid() == "portrait"]
+        assert len(ports) == 4                                                             # one per arm (D1)
+        for ax in ports:
+            assert {"0 s", "1 s", "2 s", "5 s", "10 s"} <= {t.get_text() for t in ax.texts}
+            assert sum(p.get_gid() == "ellipse" for p in ax.patches) == 4
+            delay = [ln for ln in ax.get_lines() if ln.get_gid() == "delay"]
+            assert len(delay) == 1 and delay[0].get_linestyle() == ":"
+            assert to_hex(delay[0].get_color()) == to_hex(st.TEXT2)
+            dots = [ln for ln in ax.get_lines() if ln.get_gid() == "dots"]
+            assert len(dots) == 1 and len(dots[0].get_xdata()) == 49                         # -2..10 s every 0.25 s
+            assert sum(t.get_gid() == "arrow" for t in ax.texts) == 5                       # -1, 0.75, 1.5, 3.5, 7.5 s
+    finally:
+        plt.close(fig)
+
+
+def test_underpowered_panels_are_grey_and_labelled(roots):
+    inputs = figs.plot_inputs(roots["with3"])
+    fig = figs.draw("R5", inputs)                                                         # 3Oct onset tuck: 16 trials
+    try:
+        texts = [t.get_text() for ax in fig.axes for t in ax.texts]
+        assert any("underpowered (n = 16 trials, 16 flies)" in s for s in texts)
+        grey = [ln for ax in fig.axes for ln in ax.get_lines()
+                if ln.get_gid() == "mean" and to_hex(ln.get_color()) == to_hex(st.NULL)]
+        assert len(grey) == 1
+    finally:
+        plt.close(fig)
+    fig = figs.draw("R2", inputs)
+    try:
+        label = inputs["cells"].loc["tuck|3oct_july|onset_tuck|pooled", "label"]
+        assert f"{label} · underpowered (n = 16 trials, 16 flies)" in {t.get_text() for t in fig.findobj(Text)}
+    finally:
+        plt.close(fig)
+
+
+LEVELS = {"R3": ("trained", "control"), "R3b": ("trained", "control"),
+          "R4": ("PER response", "no PER response"), "R5": ("onset tuck (0–3 s)", "no onset tuck")}
+LEVEL_CELLS = {"R3": ("training", "trained", "control"), "R3b": ("training", "trained", "control"),
+               "R4": ("responded", "responder", "non_responder"), "R5": ("tuck", "onset_tuck", "no_onset_tuck")}
+
+
+@pytest.mark.parametrize("fig_id", list(LEVELS))
+def test_overlays_name_each_level_with_its_style_deflection_and_n(roots, fig_id):        # §18.3; review items 1, 6
+    inputs = figs.plot_inputs(roots["with3"])
+    split, *levels = LEVEL_CELLS[fig_id]
+    fig = figs.draw(fig_id, inputs)
+    try:
+        axes = [ax for ax in fig.axes if ax.get_gid() in ("portrait", "correlogram") and ax.get_visible()]
+        assert axes
+        for ax in axes:
+            legend = [t.get_text() for t in ax.get_legend().get_texts()]
+            powered_styles = []
+            for word, level, style, ls in zip(LEVELS[fig_id], levels, ("solid", "dashed"), ("-", "--")):
+                c = inputs["cells"].loc[f"{split}|{ax.get_label()}|{level}|pooled"]
+                entry = [s for s in legend if s.startswith(f"{word} ({style}):")]
+                assert len(entry) == 1 and st.n_text(c["n_trials"], c["n_flies"]) in entry[0], (ax.get_gid(), word)
+                if c["powered"]:
+                    assert {1.0: "PER extension", -1.0: "PER dip"}[c["per_dir"]] in entry[0]       # review item 1
+                    powered_styles.append(ls)
+                else:
+                    assert "underpowered" in entry[0]
+            if ax.get_gid() == "correlogram":                                                       # review item 6
+                assert sorted(ln.get_linestyle() for ln in ax.get_lines() if ln.get_gid() == "null") == sorted(
+                    powered_styles)
+                assert sum(s.startswith("matched-shuffle null, ") for s in legend) == len(powered_styles)
+            else:
+                ends = [t.get_text() for t in ax.texts if t.get_gid() == "delay_label"]
+                assert len(ends) == sum(ln.get_gid() == "delay" for ln in ax.get_lines())
+                assert all(e.removeprefix("pure delay, ") in LEVELS[fig_id] for e in ends)
+                if fig_id in ("R3", "R3b"):
+                    assert {"trained", "control"} <= {t.get_text() for t in ax.texts}           # direct labels (< 3:1)
+    finally:
+        plt.close(fig)
+
+
+def test_text_boxes_companions_and_captions_follow_the_lead_and_display_rules(roots):   # review items 1, 2, 6, 8; D1
+    inputs = figs.plot_inputs(roots["plain"])
+    fig = figs.draw("R1", inputs)
+    try:
+        words = " ".join(t.get_text().replace("\n", " ") for t in fig.findobj(Text))
+        assert "abdomen: median across trials; PER: mean across trials" in words               # F6 subtitle
+        assert "starved, after training vs unstarved, naive" in words                          # D1 pre caption
+        assert any("single flies" in t.get_text() for lg in fig.legends for t in lg.get_texts())   # per-fly key
+        for ax in (a for a in fig.axes if a.get_gid() == "portrait"):
+            box = [t.get_text() for t in ax.texts if "PER deflection: " in t.get_text()]
+            want = "dip" if ax.get_label() == "cohort|odor10sp|all|pooled" else "extension"    # as planted
+            assert len(box) == 1 and f"PER deflection: {want}" in box[0] and "n = " in ax.get_title()
+        comp = [ax for ax in fig.axes if ax.get_gid() == "companion" and ax.get_legend() is not None]
+        assert comp
+        for ax in comp:
+            assert {t.get_text() for t in ax.get_legend().get_texts()} == {
+                "abdomen median, left axis", "PER mean, right axis"}
+    finally:
+        plt.close(fig)
+    fig = figs.draw("R2", inputs)
+    try:
+        words = {t.get_text() for t in fig.findobj(Text)}
+        assert {"abdomen leads →", "← PER leads", "0 = no net lead"} <= words
+        for _, c in inputs["cells"].iterrows():                          # review item 8, D1: deflection and n per row
+            dip = {1.0: "PER extension", -1.0: "PER dip"}[c["per_dir"]]  # every "plain" cell is powered
+            assert f"{c['label']} · {dip} · {st.n_text(c['n_trials'], c['n_flies'])}" in words
+    finally:
+        plt.close(fig)
+
+
+def test_r6_shows_the_3oct_iaa_panel_and_its_odor_note(roots):                           # F1
+    fig = figs.draw("R6", figs.plot_inputs(roots["with3"]))
+    try:
+        ports = {ax.get_label() for ax in fig.axes if ax.get_gid() == "portrait" and ax.get_visible()}
+        assert "odor|3oct_july|all|isoamylacetate-1" in ports and "odor|3oct_july|all|paraffinoil-100" not in ports
+        notes = [t.get_text() for ax in fig.axes if ax.get_gid() == "note" for t in ax.texts]
+        assert notes == ["no paraffin trial; acv channel = IAA 1 %"]
+    finally:
+        plt.close(fig)
+
+
+def test_r_code_has_no_hex_colour_literals():
+    root = Path(__file__).resolve().parents[1]
+    for rel in ("src/per_analysis/phase_portraits.py", "scripts/analysis/per_phase_portraits.py",
+                "scripts/analysis/per_phase_portraits_figs.py"):
+        assert not re.findall(r"""["']#[0-9a-fA-F]{3,8}["']""", (root / rel).read_text()), rel

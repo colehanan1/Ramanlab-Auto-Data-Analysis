@@ -1,0 +1,736 @@
+#!/usr/bin/env python3
+"""R: figures R1-R6 and R3b of the abdomen-PER phase portraits (spec section 15, 18). Hand-run via ``plot``.
+
+Reads the tables ``per_phase_portraits.py analyze`` writes (``R_cells.csv``, ``R_primary.csv``,
+``R_area_tests.csv``, ``R_area_by_odor.csv``) and ``_data/R_cells.npz`` / ``R_trials.parquet``; writes only the
+PNGs in ``<root>/R_phase_portraits/``. Colours come from ``per_analysis.fig_style``; no colour literal lives here.
+"""
+from __future__ import annotations
+
+import sys
+import textwrap
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import matplotlib  # noqa: E402
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+import numpy as np  # noqa: E402
+import pandas as pd  # noqa: E402
+from matplotlib.lines import Line2D  # noqa: E402
+from matplotlib.patches import Ellipse, Patch  # noqa: E402
+from matplotlib.transforms import ScaledTranslation  # noqa: E402
+import matplotlib.transforms  # noqa: E402
+
+from per_analysis import coupling_data as cd  # noqa: E402
+from per_analysis import fig_style as st  # noqa: E402
+from per_analysis import phase_portraits as pp  # noqa: E402
+
+FIGURES = {"R1": "R1_starved_vs_unstarved.png", "R2": "R2_area_summary.png",
+           "R3": "R3_odor10sp_trained_vs_control.png", "R3b": "R3b_3oct_trained_vs_control.png",
+           "R4": "R4_responders_vs_nonresponders.png", "R5": "R5_onset_tuck_vs_no_tuck.png",
+           "R6": "R6_by_odor_small_multiples.png"}
+PORTRAIT_X = "abdomen tip distance (eye widths)"
+PORTRAIT_Y = "PER (eye widths)"
+R_GIDS = ("mean", "fly", "dots", "delay", "signal", "xcorr", "null")   # gids of every Line2D R draws
+
+TEXT_COLS = ("cell_id", "split", "arm", "cohort", "sset", "level", "odors", "label", "sense", "control_note", "note")
+_GUARDED = (pp.SENSES[3], pp.SENSES[4])
+_STYLE = {"solid": "-", "dashed": "--"}
+_MINUS = "−"
+
+# split -> (R2 group header, group order)
+R2_GROUPS = {"cohort": "cohort", "check": "checks", "training": "training", "responded": "PER response",
+             "tuck": "onset tuck", "odor": "by odor"}
+R_TEST_ID = {"R3": "odor10sp_trained_vs_control", "R3b": "3oct_july_trained_vs_control"}
+OVERLAY = {  # fig id -> (split, level 1, level 2)
+    "R3": ("training", "trained", "control"), "R3b": ("training", "trained", "control"),
+    "R4": ("responded", "responder", "non_responder"), "R5": ("tuck", "onset_tuck", "no_onset_tuck")}
+
+
+# --- small label helpers --------------------------------------------------------------------------------
+
+def _num(v: float, spec: str = "+.3g") -> str:
+    return format(float(v), spec).replace("-", _MINUS)
+
+
+def color_of(cell: pd.Series) -> str:
+    if not bool(cell["powered"]):
+        return st.NULL
+    return st.GROUP[cell["level"]] if cell["level"] in ("trained", "control") else st.GROUP[cell["cohort"]]
+
+
+def deflection_word(per_dir: float) -> str:
+    if not np.isfinite(per_dir):
+        return "no PER deflection"
+    return "PER extension" if per_dir > 0 else "PER dip"
+
+
+def level_entry(cell: pd.Series, style: str) -> str:
+    what = deflection_word(cell["per_dir"]) if bool(cell["powered"]) else "underpowered"
+    return (f"{pp.LEVEL_WORDS[cell['level']]} ({style}): {what}, "
+            f"{st.n_text(int(cell['n_trials']), int(cell['n_flies']))}")
+
+
+def row_label(cell: pd.Series) -> str:
+    if not bool(cell["powered"]):
+        return f"{cell['label']} · {cell['note']}"
+    return (f"{cell['label']} · {deflection_word(cell['per_dir'])} · "
+            f"{st.n_text(int(cell['n_trials']), int(cell['n_flies']))}")
+
+
+def _deflection_short(per_dir: float) -> str:
+    if not np.isfinite(per_dir):
+        return "none"
+    return "extension" if per_dir > 0 else "dip"
+
+
+def _lag_line(c: pd.Series, *, compact: bool = False) -> str:
+    if c["sense"] in _GUARDED:
+        return f"lag not read ({c['sense']})"
+    if not (np.isfinite(c["xc_lag_s"]) and np.isfinite(c["xc_r"]) and c["xc_r"] > 0):
+        return "no positive correlogram peak"
+    if bool(c["xc_at_edge"]):
+        return "peak at the ±3 s edge"
+    lag, r = float(c["xc_lag_s"]), float(c["xc_r"])
+    ci = ""
+    if np.isfinite(c["xc_lag_lo_s"]) and np.isfinite(c["xc_lag_hi_s"]) and not compact:
+        lo, hi = sorted((abs(c["xc_lag_lo_s"]), abs(c["xc_lag_hi_s"]))) if lag < 0 else (c["xc_lag_lo_s"],
+                                                                                          c["xc_lag_hi_s"])
+        ci = f"; 95 % CI {lo:.2f}–{hi:.2f} s"
+    if abs(lag) < 1e-9:
+        return f"abdomen and PER coincide (lag 0.00 s; r = {r:.2f}{ci})"
+    who = "follows" if lag > 0 else "leads"
+    return f"abdomen {who} PER by {abs(lag):.2f} s (r = {r:.2f}{ci})"
+
+
+def box_lines(c: pd.Series, *, compact: bool = False) -> list[str]:
+    """The text box of one powered portrait; compact keeps lines 2, 3 and 6 (R6)."""
+    defl = f"PER deflection: {_deflection_short(c['per_dir'])}"
+    guarded = c["sense"] in _GUARDED
+    if guarded:
+        lead = f"lead: no lead read ({c['sense']})"
+    else:
+        lead = (f"lead area {_num(c['lead_area'], '+.3g')} eye widths² (95 % CI {_num(c['lead_area_lo'], '+.3g')} "
+                f"to {_num(c['lead_area_hi'], '+.3g')}): {c['sense']}")
+    if compact:
+        if not guarded:
+            lead = f"lead {_num(c['lead_area'], '+.3g')} ({_num(c['lead_area_lo'], '+.2g')} to " \
+                   f"{_num(c['lead_area_hi'], '+.2g')}): {c['sense']}"
+        return [defl, lead, _lag_line(c, compact=True)]
+    shape = ("lead shape: not read" if guarded else
+             f"lead shape (normalized) {_num(c['lead_narea'], '+.2f')} (95 % CI {_num(c['lead_narea_lo'], '+.2f')} "
+             f"to {_num(c['lead_narea_hi'], '+.2f')})")
+    geo = f"drawn loop: {'counter-clockwise' if c['area'] > 0 else 'clockwise'} (raw area {_num(c['area'], '+.3g')})"
+    return [st.n_text(int(c["n_trials"]), int(c["n_flies"])), defl, lead, shape, geo, _lag_line(c)]
+
+
+# --- inputs ----------------------------------------------------------------------------------------------
+
+def _read(path: Path) -> pd.DataFrame:
+    df = pd.read_csv(path)
+    for c in TEXT_COLS:
+        if c in df:
+            df[c] = pd.Series([("" if (isinstance(v, float) and np.isnan(v)) else str(v)) for v in df[c]],
+                              index=df.index, dtype=object)
+    for c in ("label_a", "label_b", "unit", "kind", "statistic"):
+        if c in df:
+            df[c] = pd.Series([("" if (isinstance(v, float) and np.isnan(v)) else str(v)) for v in df[c]],
+                              index=df.index, dtype=object)
+    return df
+
+
+def plot_inputs(root: Path) -> dict:
+    root = Path(root)
+    out, data = root / "R_phase_portraits", root / "_data"
+    cells = _read(out / "R_cells.csv")
+    cells = cells.set_index("cell_id", drop=False)
+    with np.load(data / "R_cells.npz", allow_pickle=False) as zf:
+        z = {k: zf[k] for k in zf.files}
+    z["row"] = {str(cid): i for i, cid in enumerate(z["cell_ids"])}
+    r = pd.read_parquet(data / "R_trials.parquet", columns=None)
+    labels = r.drop_duplicates("odor").set_index("odor")["odor_label"].to_dict()
+    order = [o for o in cd.ODOR_LABELS if o in labels] + sorted(o for o in labels if o not in cd.ODOR_LABELS)
+    return dict(cells=cells, primary=_read(out / "R_primary.csv"), tests=_read(out / "R_area_tests.csv"),
+                by_odor=_read(out / "R_area_by_odor.csv"), z=z, odor_label=labels, odor_order=order,
+                odor_notes=pp.odor_notes(r), out=out)
+
+
+def figure_ids(cells: pd.DataFrame) -> list[str]:
+    ids = set(cells.index)
+    want = {"R1", "R2", "R4", "R5", "R6"}
+    if "training|odor10sp|trained|pooled" in ids:
+        want.add("R3")
+    if "training|3oct_july|trained|pooled" in ids:
+        want.add("R3b")
+    return [k for k in FIGURES if k in want]
+
+
+def _arms(inputs: dict, split: str = "cohort", level: str = "all") -> list[str]:
+    return [a for a in pp.R_ARMS if f"{split}|{a}|{level}|pooled" in inputs["cells"].index]
+
+
+# --- curves and limits -----------------------------------------------------------------------------------
+
+def _window(inputs: dict, win: tuple[float, float]) -> np.ndarray:
+    return pp.window_frames(inputs["z"]["t"], win)
+
+
+def _ellipse_pts(c, ax_, ang, n: int = 90) -> np.ndarray:
+    th = np.linspace(0, 2 * np.pi, n)
+    a = np.radians(ang)
+    ex, ey = ax_[0] * np.cos(th), ax_[1] * np.sin(th)
+    return np.column_stack([c[0] + ex * np.cos(a) - ey * np.sin(a), c[1] + ex * np.sin(a) + ey * np.cos(a)])
+
+
+def _has_delay(cell: pd.Series, z: dict, row: int) -> bool:
+    return bool(cell["powered"]) and cell["control_note"] == "" and np.isfinite(z["delay_x"][row]).any()
+
+
+def _extent(inputs: dict, cids: list[str], win) -> tuple[tuple[float, float], tuple[float, float]]:
+    z, cells, w = inputs["z"], inputs["cells"], _window(inputs, win)
+    xs, ys = [], []
+    for cid in cids:
+        i = z["row"][cid]
+        xs.append(z["x_median"][i][w])
+        ys.append(z["y_mean"][i][w])
+        c = cells.loc[cid]
+        if bool(c["powered"]):
+            for k in range(z["ell_center"].shape[1]):
+                if np.isfinite(z["ell_center"][i, k]).all() and np.isfinite(z["ell_axes"][i, k]).all():
+                    p = _ellipse_pts(z["ell_center"][i, k], z["ell_axes"][i, k], z["ell_angle"][i, k])
+                    xs.append(p[:, 0])
+                    ys.append(p[:, 1])
+            if _has_delay(c, z, i):
+                xs.append(z["delay_x"][i])
+                ys.append(z["y_mean"][i][_window(inputs, pp.AREA_WIN_S)])
+    x, y = np.concatenate(xs), np.concatenate(ys)
+    x, y = x[np.isfinite(x)], y[np.isfinite(y)]
+    out = []
+    for v in (x, y):
+        lo, hi = (float(v.min()), float(v.max())) if v.size else (0.0, 1.0)
+        pad = 0.05 * (hi - lo if hi > lo else 1.0)
+        out.append((lo - pad, hi + pad))
+    return out[0], out[1]
+
+
+# --- portrait, companion and correlogram ----------------------------------------------------------------
+
+def draw_portrait(ax, inputs: dict, cid: str, win, *, ls: str = "-", direct_label: str | None = None,
+                  delay_label: str | None = None) -> None:
+    z, cell = inputs["z"], inputs["cells"].loc[cid]
+    i, w = z["row"][cid], _window(inputs, win)
+    t, x, y = z["t"][w], z["x_median"][i][w], z["y_mean"][i][w]
+    color, powered = color_of(cell), bool(cell["powered"])
+    fl = z["fly_cell"] == i
+    n_fl = max(int(fl.sum()), 1)
+    alpha = float(np.clip(6 / n_fl, 0.04, 0.25))
+    for fx, fy in zip(z["fly_x"][fl], z["fly_y"][fl]):
+        ax.plot(fx[w], fy[w], color=color, lw=0.6, alpha=alpha, ls=ls, gid="fly", zorder=1)
+    ax.plot(x, y, color=color, lw=2, ls=ls, gid="mean", zorder=3)
+    k = np.abs((t - win[0]) / pp.DOT_STEP_S - np.round((t - win[0]) / pp.DOT_STEP_S)) < 1e-6
+    ax.plot(x[k], y[k], color=color, ls="none", marker="o", ms=2.6, gid="dots", zorder=4)
+    if direct_label is not None:
+        fin = np.flatnonzero(np.isfinite(x) & np.isfinite(y))
+        if fin.size:
+            kx = fin[np.argmax(np.abs(y[fin] - y[fin[0]]))]
+            ax.annotate(direct_label, (x[kx], y[kx]), xytext=(-34, -18) if direct_label == "trained" else (8, 10), textcoords="offset points",
+                        fontsize=st.FONT_MIN, color=st.TEXT, zorder=6)
+    if not powered:
+        ax.text(0.03, 0.97, f"{pp.LEVEL_WORDS.get(cell['level'], cell['level'])}: {cell['note']}"
+                if cell["level"] != "all" else cell["note"], transform=ax.transAxes, ha="left", va="top",
+                fontsize=st.FONT_MIN, color=st.TEXT2)
+        return
+    for tl in pp.LABEL_TIMES_S:                                       # time labels
+        j = np.flatnonzero(np.abs(t - tl) < 1e-6)
+        if j.size and np.isfinite(x[j[0]]) and np.isfinite(y[j[0]]):
+            ax.annotate(f"{tl:g} s", (x[j[0]], y[j[0]]), xytext=(5, 5), textcoords="offset points",
+                        fontsize=st.FONT_MIN, color=st.TEXT2, zorder=6)
+    for ta in pp.ARROW_TIMES_S:                                       # arrowheads, sample -> next sample
+        j = np.flatnonzero(np.abs(t - ta) < 1e-6)
+        if j.size and j[0] + 1 < len(t) and np.isfinite([x[j[0]], y[j[0]], x[j[0] + 1], y[j[0] + 1]]).all():
+            a = ax.annotate("", xy=(x[j[0] + 1], y[j[0] + 1]), xytext=(x[j[0]], y[j[0]]),
+                            arrowprops=dict(arrowstyle="-|>", color=color, lw=1, mutation_scale=13, shrinkA=0,
+                                            shrinkB=0), zorder=5)
+            a.set_gid("arrow")
+    for kk in range(z["ell_center"].shape[1]):                         # 95 % fly-bootstrap ellipses
+        c0, a0 = z["ell_center"][i, kk], z["ell_axes"][i, kk]
+        if np.isfinite(c0).all() and np.isfinite(a0).all():
+            ax.add_patch(Ellipse(c0, 2 * a0[0], 2 * a0[1], angle=float(z["ell_angle"][i, kk]), fill=False,
+                                 ec=color, lw=0.9, ls=ls, gid="ellipse", zorder=2))
+    if _has_delay(cell, z, i):                                         # filter-only control
+        dx, dy = z["delay_x"][i], z["y_mean"][i][_window(inputs, pp.AREA_WIN_S)]
+        ax.plot(dx, dy, color=st.TEXT2, ls=":", lw=1.2, gid="delay", zorder=2)
+        if delay_label is not None:
+            fin = np.flatnonzero(np.isfinite(dx) & np.isfinite(dy))
+            if fin.size:
+                kd = fin[np.argmax(np.abs(dy[fin] - dy[fin[0]]))]
+                tx = ax.annotate(delay_label, (dx[kd], dy[kd]), xytext=(6, -12) if ls == "-" else (6, -24), textcoords="offset points",
+                                 fontsize=st.FONT_MIN, color=st.TEXT2, zorder=6)
+                tx.set_gid("delay_label")
+
+
+def _portrait_axes(ax, cid: str, xl, yl, *, first_col: bool = True) -> None:
+    st.style_axes(ax)
+    ax.set_gid("portrait")
+    ax.set_label(cid)
+    ax.set_xlim(*xl)
+    ax.set_ylim(*yl)
+    ax.set_xlabel(PORTRAIT_X, fontsize=st.FONT_MIN)
+    if first_col:
+        ax.set_ylabel(PORTRAIT_Y, fontsize=st.FONT_MIN)
+    ax.xaxis.grid(True, color=st.GRID, lw=0.6)
+
+
+def draw_companion(ax, inputs: dict, cid: str, win, *, title: str | None = None, compact: bool = False):
+    z, cell = inputs["z"], inputs["cells"].loc[cid]
+    i, w = z["row"][cid], _window(inputs, win)
+    tw = st.twin_per_abdomen(ax, z["t"][w], z["x_median"][i][w], z["y_mean"][i][w],
+                             abd_label="abdomen tip distance (eye widths)", per_label="PER (eye widths)",
+                             abd_name="abdomen median", per_name="PER mean")
+    ax.lines[0].set_gid("signal")
+    tw.lines[0].set_gid("signal")
+    st.shade_odor(ax, float(cell["odor_s"]))
+    ax.set_xlim(*win)
+    ax.set_xlabel("time from odor onset (s)", fontsize=st.FONT_MIN)
+    ax.set_gid("companion")
+    tw.set_gid("companion")
+    if title:
+        ax.set_title(title, fontsize=st.FONT_MIN, loc="left", color=st.TEXT)
+    return tw
+
+
+def draw_correlogram(ax, inputs: dict, cids: list[str], *, styles: list[str], overlay: bool,
+                     label: str) -> None:
+    z, cells = inputs["z"], inputs["cells"]
+    lags = z["xc_lags_s"]
+    entries, handles = [], []
+    ax.axhline(0, color=st.TEXT2, lw=0.6)
+    ax.axvline(0, color=st.TEXT2, lw=0.6)
+    for cid, style in zip(cids, styles):
+        i, c = z["row"][cid], cells.loc[cid]
+        color, ls, powered = color_of(c), _STYLE[style], bool(c["powered"])
+        ln, = ax.plot(lags, z["xc_mean"][i], color=color, lw=1.6, ls=ls, gid="xcorr", zorder=3)
+        if powered:
+            ax.fill_between(lags, z["xc_lo"][i], z["xc_hi"][i], color=color, alpha=0.18, lw=0, zorder=2)
+            nl, = ax.plot(lags, z["xc_null_mean"][i], color=st.NULL, lw=1.2, ls=ls, gid="null", zorder=2)
+            ax.fill_between(lags, z["xc_null_lo"][i], z["xc_null_hi"][i], color=st.NULL, alpha=0.25, lw=0, zorder=1)
+            if np.isfinite(c["xc_lag_s"]):
+                ax.axvline(c["xc_lag_s"], color=color, lw=0.8, ls=ls, zorder=2)
+            nlabel = (f"matched-shuffle null, {pp.LEVEL_WORDS[c['level']]} ({style})" if overlay else
+                      "matched-shuffle null (other flies, same odor)")
+            entries.append((nl, nlabel))
+        handles.append((ln, level_entry(c, style) if overlay else "correlogram (95 % fly-bootstrap band)"))
+    items = handles + [e for e in entries]
+    trans = ax.transAxes + ScaledTranslation(0, -44 / 72, ax.figure.dpi_scale_trans)
+    ax.legend([h for h, _ in items], [s for _, s in items], loc="upper left", bbox_to_anchor=(0, 0),
+              bbox_transform=trans, frameon=False, fontsize=st.FONT_MIN)
+    ax.set_gid("correlogram")
+    ax.set_label(label)
+    st.style_axes(ax)
+    ax.set_xlim(lags.min(), lags.max())
+    ax.set_xlabel("lag (s); + = abdomen follows PER", fontsize=st.FONT_MIN)
+    ax.set_ylabel("correlation r (trial-averaged;\nPER × deflection sign)", fontsize=st.FONT_MIN)
+
+
+# --- layout, headers, keys ------------------------------------------------------------------------------
+
+def _wrap(text: str, width: int) -> str:
+    return "\n".join(textwrap.wrap(text, width))
+
+
+def _make_figure(fig_w: float, rows: list[float], *, ncols: int, col_w: float, gap: float, left: float,
+                 footer: str, with_key: bool, title: str, subtitle: str):
+    """A figure with a gridspec of the given row heights (inches); header, key and footer are placed in the margins."""
+    fig_w = max(fig_w, 11.5)
+    foot = _wrap(footer, int(fig_w * 13))
+    n_foot = foot.count("\n") + 1
+    bottom_in = 0.25 + 0.17 * n_foot + (0.55 if with_key else 0.0) + 0.15
+    body = sum(rows)
+    n_sub = len(textwrap.wrap(subtitle, int(fig_w * 11)))
+    c = 0.3 + 0.17 * n_sub + 0.75                      # subtitle sits at 0.945 of the height; titles need 0.75 in
+    fig_h = (c + body + bottom_in) / 0.945
+    top_in = 0.055 * fig_h + c
+    fig = plt.figure(figsize=(fig_w, fig_h), facecolor="white")
+    gs = fig.add_gridspec(len(rows), ncols, height_ratios=rows, hspace=0.0, wspace=gap / col_w,
+                          left=left / fig_w, right=(left + ncols * col_w + (ncols - 1) * gap) / fig_w,
+                          top=1 - top_in / fig_h, bottom=bottom_in / fig_h)
+    st.figure_header(fig, title, subtitle, width=int(fig_w * 11))
+    fig.text(0.01, 0.004, foot, ha="left", va="bottom", fontsize=st.FONT_MIN, color=st.TEXT2)
+    return fig, gs, (0.12 + 0.17 * n_foot) / fig_h, fig_h
+
+
+def _key(fig, y_frac: float, fig_w: float) -> None:
+    handles = [Line2D([0], [0], color=st.TEXT, lw=2),
+               Line2D([0], [0], color=st.TEXT, lw=0.8, alpha=0.4),
+               Line2D([0], [0], color=st.TEXT2, lw=1.2, ls=":"),
+               Patch(fill=False, ec=st.TEXT, lw=0.9)]
+    labels = ["cell trajectory: abdomen median vs PER mean", "thin lines: single flies (display only)",
+              "dotted grey: pure-delay loop (filter-only control)",
+              "ellipses: 95 % fly-bootstrap regions at 0.5, 1, 2, 5 s"]
+    fig.legend(handles, labels, loc="lower left", bbox_to_anchor=(0.01, y_frac), ncol=4 if fig_w > 18 else 2,
+               frameon=False, fontsize=st.FONT_MIN)
+
+
+SUB_PATH = ("abdomen: median across trials; PER: mean across trials; no smoothing. Paths run from −2 s, dots every "
+            "0.25 s; ellipses are 95 % fly-bootstrap regions. Lead = loop area over 0–10 s × PER deflection "
+            "sign: > 0 abdomen leads, < 0 PER leads. n is given per panel.")
+SUB_FOREST = ("abdomen: median across trials; PER: mean across trials; no smoothing. Lead = loop area over 0–10 s "
+              "× PER deflection sign: > 0 abdomen leads, < 0 PER leads. Bars are 95 % fly-bootstrap CIs, open "
+              "diamonds the pure-delay loop; n is in each row label.")
+CORR_NOTE = ("correlogram: PER × deflection sign vs abdomen; a trough means the raw signals move in the same "
+             "direction.")
+
+
+def _cohorts_shown(inputs: dict) -> list[str]:
+    return [c for c in pp.R_COHORTS if inputs["cells"]["cohort"].eq(c).any()]
+
+
+def footer_text(fig_id: str, inputs: dict, *, correlogram: bool = True) -> str:
+    parts = ["Starved = IAA-Odor10sP trained + control, testing (no pre-test, so the pre-odor state is post-training); "
+             "unstarved = Sensitivity three ways (pre-test, post-exposure test, both pooled). Pre-exposure (naive) "
+             "panels compare starved, after training vs unstarved, naive."]
+    notes = [f"{cd.COHORTS[c].label}: {n}" for c, n in inputs["odor_notes"].items() if c in _cohorts_shown(inputs)]
+    odor = ("Real odors both share, paraffin excluded (paraffin only in R6)" if fig_id != "R6"
+            else "R6: one column per odor, in the fixed odor order, paraffin included")
+    parts.append(f"{odor}{'; ' + '; '.join(notes) if notes else ''}. All starved flies are from December, all "
+                 "unstarved flies from November. Odor order is fixed (IAA is Odor10sP trials 1 and 9; paraffin is the "
+                 "first Sensitivity pre-test and the last post-test).")
+    if fig_id in ("R4", "R5"):
+        parts.append("PER response and onset tuck are defined from the PER itself; the test uses the lead shape "
+                     "(normalized lead area), and raw areas are descriptive only.")
+    if fig_id == "R5":
+        parts.append("The tuck detector is unvalidated on Sensitivity videos.")
+    if inputs["cells"]["cohort"].eq("3oct_july").any() and fig_id in ("R1", "R2", "R4", "R5", "R6", "R3b"):
+        parts.append("3Oct July: glue: July, old glue vs Nov–Dec, new glue" +
+                     ("; trained vs control is batch-confounded." if fig_id == "R3b" else "."))
+    if fig_id == "R3b":
+        parts.append("batch-confounded: every July batch is all-trained or all-control, so the test permutes batches.")
+    if fig_id == "R3":
+        parts.append("Odor10sP trained vs control: fly-level permutation; both arms are post-training testing rows.")
+    if correlogram:
+        parts.append(CORR_NOTE)
+    return " ".join(parts)
+
+
+def _test_text(inputs: dict, test_id: str) -> str:
+    for df in (inputs["tests"], inputs["primary"]):
+        key = "test_id" if "test_id" in df else "id"
+        hit = df[df[key] == test_id]
+        if len(hit):
+            row = hit.iloc[0]
+            break
+    else:
+        return ""
+    stat = {"lead_narea": "lead shape (normalized)", "lead_area": "lead area"}.get(row.get("statistic", "lead_area"),
+                                                                                 "lead area")
+    if not np.isfinite(row["p"]):
+        return f"{stat}: not tested ({row['note'] or 'no estimate'})"
+    d_lo = row["d_lo"] if "d_lo" in row else row["lo"]
+    d_hi = row["d_hi"] if "d_hi" in row else row["hi"]
+    d = row["d"] if "d" in row else row["estimate"]
+    s = (f"{stat}: d = {_num(d)} (95 % CI {_num(d_lo)} to {_num(d_hi)}), p = {row['p']:.3g}, "
+         f"Holm p = {row['p_holm']:.3g}")
+    if row["note"]:
+        s += " · not a lead difference"
+    return s
+
+
+def _overlay_pair(fig_id: str, arm: str) -> tuple[str, str]:
+    split, a, b = OVERLAY[fig_id]
+    return f"{split}|{arm}|{a}|pooled", f"{split}|{arm}|{b}|pooled"
+
+
+def _overlay_test_id(fig_id: str, arm: str) -> str:
+    if fig_id in R_TEST_ID:
+        return R_TEST_ID[fig_id]
+    return f"{arm}_responders_vs_non_responders" if fig_id == "R4" else f"{arm}_onset_tuck_vs_no_onset_tuck"
+
+
+def _arm_title(arm: str) -> str:
+    return pp.cell_label(arm, "all", "pooled")
+
+
+# --- R1 --------------------------------------------------------------------------------------------------
+
+def _draw_r1(inputs: dict):
+    arms = _arms(inputs)
+    cids = [f"cohort|{a}|all|pooled" for a in arms]
+    win = pp.WIN_CROSS_S
+    col_w, gap, left = 4.4, 1.7, 1.1
+    fig_w = left + len(arms) * col_w + (len(arms) - 1) * gap + 1.2
+    rows = [4.2, 1.95, 2.0, 0.85, 2.7, 1.0]
+    fig, gs, bot, fig_h = _make_figure(
+        fig_w, rows, ncols=len(arms), col_w=col_w, gap=gap, left=left, footer=footer_text("R1", inputs),
+        with_key=True, title="Do starved and unstarved flies trace different abdomen–PER paths in the first 10 s "
+                             "of odor?", subtitle=SUB_PATH)
+    xl, yl = _extent(inputs, cids, win)
+    for k, cid in enumerate(cids):
+        c = inputs["cells"].loc[cid]
+        ax = fig.add_subplot(gs[0, k])
+        draw_portrait(ax, inputs, cid, win)
+        _portrait_axes(ax, cid, xl, yl, first_col=k == 0)
+        ax.set_title(_wrap(c["label"], 48) + "\n" + st.n_text(int(c["n_trials"]), int(c["n_flies"])),
+                     fontsize=10, color=st.TEXT)
+        if bool(c["powered"]):
+            ax.annotate("\n".join(box_lines(c)), xy=(0, 0), xycoords="axes fraction", xytext=(0, -46),
+                        textcoords="offset points", ha="left", va="top", fontsize=st.FONT_MIN, color=st.TEXT)
+        draw_companion(fig.add_subplot(gs[2, k]), inputs, cid, win)
+        cax = fig.add_subplot(gs[4, k])
+        draw_correlogram(cax, inputs, [cid], styles=["solid"], overlay=False, label=cid)
+    _key(fig, bot, fig_w)
+    return fig
+
+
+# --- overlays R3, R3b, R4, R5 ------------------------------------------------------------------------------
+
+def _draw_overlay(fig_id: str, inputs: dict, title: str):
+    split, l1, l2 = OVERLAY[fig_id]
+    arms = ([a for a in _arms(inputs) if a in (("odor10sp",) if fig_id == "R3" else ("3oct_july",))]
+            if fig_id in ("R3", "R3b") else
+            [a for a in pp.R_ARMS if f"{split}|{a}|{l1}|pooled" in inputs["cells"].index])
+    win = pp.WIN_WITHIN_S if fig_id in ("R3", "R3b") else pp.WIN_CROSS_S
+    cids = [c for a in arms for c in _overlay_pair(fig_id, a)]
+    col_w, gap, left = 4.6, 1.7, 1.1
+    fig_w = left + len(arms) * col_w + (len(arms) - 1) * gap + 1.2
+    rows = [4.2, 2.35, 1.95, 0.8, 1.95, 0.85, 2.7, 1.9]
+    fig, gs, bot, fig_h = _make_figure(
+        fig_w, rows, ncols=len(arms), col_w=col_w, gap=gap, left=left, footer=footer_text(fig_id, inputs),
+        with_key=True, title=title, subtitle=SUB_PATH)
+    xl, yl = _extent(inputs, cids, win)
+    colors_note = fig_id in ("R3", "R3b")
+    for k, arm in enumerate(arms):
+        pair = _overlay_pair(fig_id, arm)
+        cells = [inputs["cells"].loc[c] for c in pair]
+        ax = fig.add_subplot(gs[0, k])
+        for cid, style, c in zip(pair, ("solid", "dashed"), cells):
+            word = pp.LEVEL_WORDS[c["level"]]
+            draw_portrait(ax, inputs, cid, win, ls=_STYLE[style],
+                          direct_label=c["level"] if colors_note and c["level"] in ("trained", "control") else None,
+                          delay_label=f"pure delay, {word}")
+        _portrait_axes(ax, arm, xl, yl, first_col=k == 0)
+        ax.set_title(_wrap(_arm_title(arm), 48), fontsize=10, color=st.TEXT)
+        trans = ax.transAxes + ScaledTranslation(0, -44 / 72, fig.dpi_scale_trans)
+        hs = [Line2D([0], [0], color=color_of(c), lw=2, ls=_STYLE[s]) for c, s in zip(cells, ("solid", "dashed"))]
+        ax.legend(hs, [level_entry(c, s) for c, s in zip(cells, ("solid", "dashed"))], loc="upper left",
+                  bbox_to_anchor=(0, 0), bbox_transform=trans, frameon=False, fontsize=st.FONT_MIN)
+        tt = _test_text(inputs, _overlay_test_id(fig_id, arm))
+        if tt:
+            ax.annotate(_wrap(tt, 62), xy=(0, 0), xycoords="axes fraction", xytext=(0, -92),
+                        textcoords="offset points", ha="left", va="top", fontsize=st.FONT_MIN, color=st.TEXT)
+        for r_, (cid, c) in zip((2, 4), zip(pair, cells)):
+            draw_companion(fig.add_subplot(gs[r_, k]), inputs, cid, win,
+                           title=f"{pp.LEVEL_WORDS[c['level']]}: abdomen median and PER mean" +
+                                 ("" if bool(c["powered"]) else " (underpowered)"))
+        cax = fig.add_subplot(gs[6, k])
+        draw_correlogram(cax, inputs, list(pair), styles=["solid", "dashed"], overlay=True, label=arm)
+    _key(fig, bot, fig_w)
+    return fig
+
+
+# --- R2 --------------------------------------------------------------------------------------------------
+
+def _pair_texts(inputs: dict) -> dict[str, list[str]]:
+    """cell_b id -> the contrast lines printed beside its row."""
+    out: dict[str, list[str]] = {}
+    cells = inputs["cells"]
+
+    def short(cid):
+        return cells.loc[cid, "label"].replace(" · real odors pooled", "")
+
+    prim = inputs["primary"]
+    con = prim[prim["kind"] == "contrast"]
+    for _, r in con.iterrows():
+        s = r["sset"]
+        a, b = "cohort|odor10sp|all|pooled", f"cohort|sensitivity_{s}|all|pooled"
+        if a not in cells.index or b not in cells.index:
+            continue
+        line = (f"vs {short(a)}: lead area d = {_num(r['estimate'])}, p = {r['p']:.3g}, Holm p = {r['p_holm']:.3g} "
+                f"(Holm across the {len(con)} Sensitivity sets)") if np.isfinite(r["p"]) else \
+            f"vs {short(a)}: not tested ({r['note']})"
+        if np.isfinite(r["p"]) and r["note"]:
+            line += " · not a lead difference"
+        out.setdefault(b, []).append(line)
+    for name, df in (("tests", inputs["tests"]), ("by-odor", inputs["by_odor"])):
+        for _, r in df.iterrows():
+            a, b = r["cell_a"], r["cell_b"]
+            if a not in cells.index or b not in cells.index:
+                continue
+            stat = "lead shape" if r["statistic"] == "lead_narea" else "lead area"
+            if not np.isfinite(r["p"]):
+                line = f"vs {short(a)}: not tested ({r['note']})"
+            else:
+                line = (f"vs {short(a)}: {stat} d = {_num(r['d'])}, p = {r['p']:.3g}, Holm p = {r['p_holm']:.3g} "
+                        f"(Holm within the {name} table, {len(df)} tests)")
+                if r["note"]:
+                    line += " · not a lead difference"
+            out.setdefault(b, []).append(line)
+    return out
+
+
+def _draw_r2(inputs: dict):
+    cells = inputs["cells"]
+    order = list(R2_GROUPS)
+    cells = cells.assign(_g=cells["split"].map({k: i for i, k in enumerate(order)})).sort_values(
+        "_g", kind="stable")
+    pair_lines = _pair_texts(inputs)
+    ys, labels, heads, y = {}, {}, [], 0.0
+    cur = None
+    for cid, c in cells.iterrows():
+        if c["split"] != cur:
+            cur = c["split"]
+            y += 1.0
+            heads.append((y, R2_GROUPS[cur]))
+            y += 0.9
+        n_lines = len(pair_lines.get(cid, []))
+        h = max(1.0, 0.82 * n_lines + 0.2)
+        ys[cid] = y
+        y += h
+        labels[cid] = row_label(c)
+    total = y + 1.5
+    row_in = 0.27
+    fig_w, fig_h = 31.0, total * row_in + 3.6
+    fig = plt.figure(figsize=(fig_w, fig_h), facecolor="white")
+    top_in, bot_in = 0.055 * fig_h + 1.5, 0.8
+    gs = fig.add_gridspec(1, 3, width_ratios=[3.4, 3.4, 8.2], wspace=0.05, left=9.2 / fig_w, right=0.995,
+                          top=1 - top_in / fig_h, bottom=bot_in / fig_h)
+    st.figure_header(fig, "Which moves first, the abdomen or the PER, in each cohort and split?", SUB_FOREST,
+                     width=int(fig_w * 11))
+    foot = _wrap(footer_text("R2", inputs, correlogram=False), int(fig_w * 13))
+    fig.text(0.01, 0.004, foot, ha="left", va="bottom", fontsize=st.FONT_MIN, color=st.TEXT2)
+    axl = fig.add_subplot(gs[0, 0])
+    axr = fig.add_subplot(gs[0, 1], sharey=axl)
+    axt = fig.add_subplot(gs[0, 2], sharey=axl)
+    cids = list(ys)
+    for ax, (est, lo, hi, dl, ttl) in zip((axl, axr), (
+            ("lead_area", "lead_area_lo", "lead_area_hi", "lead_area_delay", "lead area (eye widths²)"),
+            ("lead_narea", "lead_narea_lo", "lead_narea_hi", None, "lead shape (normalized lead area)"))):
+        vals = []
+        for cid in cids:
+            c = cells.loc[cid]
+            yy = ys[cid]
+            if not bool(c["powered"]):
+                ax.axhspan(yy - 0.45, yy + 0.45, color=st.GRID, lw=0, zorder=0)
+                continue
+            guarded = c["sense"] in _GUARDED
+            col = color_of(c)
+            ax.plot([c[lo], c[hi]], [yy, yy], color=col, lw=1.8, gid="forest", zorder=3)
+            ax.plot([c[est]], [yy], marker="o", ms=6, mfc="white" if guarded else col, mec=col, ls="none",
+                    gid="forest", zorder=4)
+            vals += [c[lo], c[hi], c[est]]
+            if dl and np.isfinite(c[dl]):
+                ax.plot([c[dl]], [yy], marker="D", ms=5, mfc="white", mec=st.TEXT2, ls="none", gid="forest",
+                        zorder=4)
+                vals.append(c[dl])
+            if guarded and ax is axl:
+                ax.annotate(c["sense"], (c[hi], yy), xytext=(8, 0), textcoords="offset points", va="center",
+                            fontsize=st.FONT_MIN, color=st.TEXT2)
+        v = np.array([x for x in vals if np.isfinite(x)] + [0.0])
+        span = float(v.max() - v.min()) or 1.0
+        pad = span * (0.45 if ax is axl else 0.1)
+        ax.set_xlim(float(v.min()) - span * 0.1, float(v.max()) + pad)
+        ax.axvline(0, color=st.TEXT, lw=0.9, zorder=2)
+        tr = ax.get_xaxis_transform()
+        ax.annotate("0 = no net lead", (0, 1.0), xycoords=tr, xytext=(0, 15), textcoords="offset points",
+                    ha="center", va="bottom", fontsize=st.FONT_MIN, color=st.TEXT, fontweight="bold")
+        ax.annotate("abdomen leads →", (0, 1.0), xycoords=tr, xytext=(4, 2), textcoords="offset points",
+                    ha="left", va="bottom", fontsize=st.FONT_MIN, color=st.TEXT2)
+        ax.annotate("← PER leads", (0, 1.0), xycoords=tr, xytext=(-4, 2), textcoords="offset points",
+                    ha="right", va="bottom", fontsize=st.FONT_MIN, color=st.TEXT2)
+        ax.set_xlabel(ttl, fontsize=st.FONT_MIN)
+        st.style_axes(ax)
+        ax.xaxis.grid(True, color=st.GRID, lw=0.6)
+    axl.set_yticks([ys[c] for c in cids])
+    axl.set_yticklabels([labels[c] for c in cids], fontsize=st.FONT_MIN)
+    axr.tick_params(labelleft=False)
+    axl.set_ylim(total, 0)
+    blend = matplotlib.transforms.blended_transform_factory(fig.transFigure, axl.transData)
+    for yy, name in heads:
+        fig.text(0.004, yy, name, transform=blend, ha="left", va="center", fontsize=st.FONT_MIN + 1,
+                 fontweight="bold", color=st.TEXT)
+    axt.set_xlim(0, 1)
+    axt.axis("off")
+    for cid, lines in pair_lines.items():
+        if cid not in ys:
+            continue
+        axt.text(0.01, ys[cid] - 0.4, "\n".join(lines), ha="left", va="top", fontsize=st.FONT_MIN, color=st.TEXT)
+    return fig
+
+
+# --- R6 --------------------------------------------------------------------------------------------------
+
+def _draw_r6(inputs: dict):
+    cells = inputs["cells"]
+    odors = [o for o in inputs["odor_order"] if any(f"odor|{a}|all|{o}" in cells.index for a in pp.R_ARMS)]
+    arms = [a for a in pp.R_ARMS if any(f"odor|{a}|all|{o}" in cells.index for o in odors)]
+    win = pp.WIN_CROSS_S
+    col_w, gap, left = 3.4, 1.6, 0.95
+    fig_w = left + len(odors) * col_w + (len(odors) - 1) * gap + 1.1
+    rows = []
+    for _ in arms:
+        rows += [3.0, 1.3, 1.6, 1.5]
+    fig, gs, bot, fig_h = _make_figure(
+        fig_w, rows, ncols=len(odors), col_w=col_w, gap=gap, left=left,
+        footer=footer_text("R6", inputs, correlogram=False), with_key=True,
+        title="Does the abdomen–PER path depend on the odor?", subtitle=SUB_PATH)
+    shown = [f"odor|{a}|all|{o}" for a in arms for o in odors if f"odor|{a}|all|{o}" in cells.index]
+    xl, yl = _extent(inputs, shown, win)
+    for ri, arm in enumerate(arms):
+        for ci, o in enumerate(odors):
+            cid = f"odor|{arm}|all|{o}"
+            olabel = inputs["odor_label"].get(o, cd.ODOR_LABELS.get(o, o))
+            arm_word = pp.cell_label(arm, "all", "pooled").rsplit(" · ", 1)[0]
+            if cid not in cells.index:
+                note = inputs["odor_notes"].get(pp.arm_cohort(arm), "")
+                if note:
+                    ax = fig.add_subplot(gs[4 * ri, ci])
+                    ax.axis("off")
+                    ax.set_gid("note")
+                    ax.text(0.5, 0.5, note, ha="center", va="center", fontsize=st.FONT_MIN, color=st.TEXT2,
+                            wrap=True, transform=ax.transAxes)
+                    ax.set_title(f"{olabel} · {_wrap(arm_word, 34)}", fontsize=10, color=st.TEXT)
+                continue
+            c = cells.loc[cid]
+            ax = fig.add_subplot(gs[4 * ri, ci])
+            draw_portrait(ax, inputs, cid, win)
+            _portrait_axes(ax, cid, xl, yl, first_col=ci == 0)
+            ax.set_title(f"{olabel} · {_wrap(arm_word, 34)}\n" + st.n_text(int(c["n_trials"]), int(c["n_flies"])),
+                         fontsize=10, color=st.TEXT)
+            if bool(c["powered"]):
+                ax.annotate("\n".join(box_lines(c, compact=True)), xy=(0, 0), xycoords="axes fraction",
+                            xytext=(0, -46), textcoords="offset points", ha="left", va="top",
+                            fontsize=st.FONT_MIN, color=st.TEXT)
+            draw_companion(fig.add_subplot(gs[4 * ri + 2, ci]), inputs, cid, win)
+    _key(fig, bot, fig_w)
+    return fig
+
+
+# --- public ----------------------------------------------------------------------------------------------
+
+def draw(fig_id: str, inputs: dict):
+    if fig_id == "R1":
+        return _draw_r1(inputs)
+    if fig_id == "R2":
+        return _draw_r2(inputs)
+    if fig_id == "R3":
+        return _draw_overlay("R3", inputs, "Odor10sP: do trained and control flies trace different abdomen–PER "
+                                           "paths?")
+    if fig_id == "R3b":
+        return _draw_overlay("R3b", inputs, "3Oct July (batch-confounded): do trained and control flies trace "
+                                            "different abdomen–PER paths?")
+    if fig_id == "R4":
+        return _draw_overlay("R4", inputs, "Do trials with a PER response trace a different abdomen–PER path?")
+    if fig_id == "R5":
+        return _draw_overlay("R5", inputs, "Do trials with an onset tuck trace a different abdomen–PER path?")
+    if fig_id == "R6":
+        return _draw_r6(inputs)
+    raise KeyError(fig_id)
+
+
+def make(fig_id: str, inputs: dict, out_dir: Path) -> Path:
+    fig = draw(fig_id, inputs)
+    return st.save(fig, Path(out_dir) / FIGURES[fig_id])
