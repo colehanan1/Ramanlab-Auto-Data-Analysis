@@ -213,3 +213,88 @@ def test_rerun_is_idempotent_and_writes_only_p_files(full_run):
     for p in root.rglob("*"):
         rel = p.relative_to(root).parts
         assert rel[0] in ("out", "data") and (len(rel) == 1 or rel[1].startswith("P") or rel[1] == "gallery")
+
+
+# --- Task 10: figures P1-P10 ---------------------------------------------------------------------
+import matplotlib  # noqa: E402
+
+matplotlib.use("Agg")
+from matplotlib.colors import to_hex  # noqa: E402
+from matplotlib.text import Text  # noqa: E402
+
+from per_analysis import fig_style  # noqa: E402
+
+
+def _texts(fig):                                                            # wrapped captions read as one line
+    return " ".join(" ".join(t.get_text().split()) for t in fig.findobj(Text))
+
+
+def _has_xlabel(ax):
+    return any(s.get_xlabel() for s in ax.get_shared_x_axes().get_siblings(ax))
+
+
+def _colors(fig):
+    out = set()
+    for ax in fig.axes:
+        out |= {to_hex(l.get_color()) for l in ax.lines}
+        for c in ax.collections:
+            out |= {to_hex(x) for x in np.atleast_2d(c.get_facecolor())}
+            out |= {to_hex(x) for x in np.atleast_2d(c.get_edgecolor())}
+        out |= {to_hex(p.get_facecolor()) for p in ax.patches} | {to_hex(p.get_edgecolor()) for p in ax.patches}
+        out |= {to_hex(im.cmap(v)) for im in ax.images for v in (0.0, 1.0)}
+    return out
+
+
+@pytest.fixture(scope="module")
+def figs(full_run):
+    root, _ = full_run
+    inputs = cli.load_plot_inputs(root / "out", root / "data")
+    return {name: fn(inputs) for name, fn in cli.FIGURES.items()}
+
+
+def test_plot_writes_every_figure(full_run):
+    root, _ = full_run
+    assert len(cli.FIG_NAMES) == 10 and set(cli.FIG_NAMES) <= {p.name for p in (root / "out").iterdir()}
+
+
+def test_figures_state_n_and_label_axes_without_twins(figs):
+    for name, fig in figs.items():
+        txt = _texts(fig)
+        assert "trials" in txt and "flies" in txt, name
+        data = [a for a in fig.axes if a.get_visible() and a.has_data() and a.get_label() != "<colorbar>"]
+        assert data and all(_has_xlabel(a) for a in data), name
+        pos = [tuple(np.round(a.get_position().bounds, 4)) for a in fig.axes]
+        assert len(pos) == len(set(pos)), f"{name}: twin axes"
+
+
+def test_underpowered_cells_are_grey_and_labelled(figs):
+    hits = [t for t in figs["P5_primary_onset_vs_before.png"].findobj(Text) if "underpowered (n = " in t.get_text()]
+    assert hits and all(matplotlib.colors.same_color(t.get_color(), fig_style.NULL) for t in hits)
+
+
+def test_group_colors_come_from_fig_style():
+    cols = [cli._group_color(cd.COHORTS[c].label) for c in ("odor10sp", "sensitivity", "3oct_july")]
+    assert len(set(cols)) == 3 and set(cols) <= set(fig_style.GROUP.values())
+    assert {cli._group_color(s) for s in cd.SENSITIVITY_SET_LABELS.values()} == {fig_style.GROUP["sensitivity"]}
+
+
+def test_figures_show_the_three_sensitivity_sets(figs):
+    for name in ("P3_ethogram_onset.png", "P4_usage_over_time.png", "P5_primary_onset_vs_before.png",
+                 "P7_transitions.png", "P8_usage_contrasts.png", "P9_contrast_by_odor.png",
+                 "P10_onset_shift_by_odor.png"):
+        txt = _texts(figs[name])
+        assert all(s in txt for s in cd.SENSITIVITY_SET_LABELS.values()), name
+    p3 = figs["P3_ethogram_onset.png"]
+    titles = " ".join(" ".join(a.get_title(loc=loc).split()) for a in p3.axes for loc in ("left", "center", "right"))
+    assert all(s in titles for s in cd.SENSITIVITY_SET_LABELS.values())          # a P3 panel per set, pooled too
+    for name in ("P3_ethogram_onset.png", "P8_usage_contrasts.png"):
+        assert "starved, after training vs unstarved, naive" in _texts(figs[name]), name
+
+
+def test_text_is_ink_and_p1_p3_use_no_family_hue(figs):
+    ink = {to_hex(c) for c in (fig_style.TEXT, fig_style.TEXT2, fig_style.NULL, "white")}
+    for name, fig in figs.items():
+        bad = {t.get_text() for t in fig.findobj(Text) if t.get_text().strip() and to_hex(t.get_color()) not in ink}
+        assert not bad, (name, sorted(bad)[:3])
+    for name in ("P1_umap_motifs.png", "P3_ethogram_onset.png"):
+        assert not _colors(figs[name]) & {to_hex(c) for c in fig_style.CATEGORICAL}, name
