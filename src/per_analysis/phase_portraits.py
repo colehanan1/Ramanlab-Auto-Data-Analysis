@@ -30,10 +30,13 @@ Windows and lag sign
 from __future__ import annotations
 
 import warnings
+from dataclasses import dataclass
 from typing import Sequence
 
 import numpy as np
+import pandas as pd
 
+from per_analysis import coupling_data as cd
 from per_analysis import fly_stats as fs
 
 AREA_WIN_S = (0.0, 10.0)
@@ -462,3 +465,228 @@ def within_diff_bootstrap(x, y, flies, is_a, *, t, n_boot: int = N_BOOT, seed: i
         gA = np.asarray(geom(bx[:, :nA], by[:, :nL][:, in_area]), float)
         gB = np.asarray(geom(bx[:, nA:], by[:, nL:][:, in_area]), float)
     return sA * gA - sB * gB
+
+
+# --- Task 4: trial pool, the D1 arms, odor notes, cells and contrasts -----------------------------------
+R_COHORTS = ("odor10sp", "sensitivity", "3oct_july")
+R_ARMS = ("odor10sp", *(f"sensitivity_{s}" for s in cd.SENSITIVITY_SETS), "3oct_july")
+SET_WORDS = {s: cd.SENSITIVITY_SET_LABELS[s].split(", ", 1)[-1] for s in cd.SENSITIVITY_SETS}
+LEVEL_WORDS = {"trained": "trained", "control": "control", "responder": "PER response",
+               "non_responder": "no PER response", "onset_tuck": "onset tuck (0\u20133 s)",
+               "no_onset_tuck": "no onset tuck"}
+POOL_COLUMNS = ["arm", "cohort", "sset", "phases", "n_trials_loaded", "n_flies_loaded", "n_trials_no_abdomen",
+                "n_trials_kept", "n_flies_kept", "n_flies_dropped", "flies_dropped"]
+
+
+def arm_cohort(arm: str) -> str:
+    return "sensitivity" if arm.startswith("sensitivity_") else arm
+
+
+def arm_set(arm: str) -> str | None:
+    return arm.split("_", 1)[1] if arm.startswith("sensitivity_") else None
+
+
+def _has_abdomen(trials: pd.DataFrame) -> np.ndarray:
+    """True only where has_abdomen is True; NA counts as False."""
+    return trials["has_abdomen"].eq(True).fillna(False).to_numpy(dtype=bool).copy()
+
+
+def _pool_mask(trials: pd.DataFrame) -> np.ndarray:
+    return (cd.contrast_set_mask(trials, "pooled") & trials["cohort"].isin(R_COHORTS)).to_numpy(dtype=bool).copy()
+
+
+def r_trials(trials: pd.DataFrame) -> pd.DataFrame:
+    """The R pool: rows with a usable abdomen in the D1 pool (starved testing rows + Sensitivity pre and post)."""
+    r = trials[_has_abdomen(trials) & _pool_mask(trials)].sort_values("trial_key").reset_index(drop=True)
+    bad = r.loc[~r["odor"].isin(list(cd.ODOR_LABELS)), ["odor", "cohort"]]
+    if len(bad):
+        names = "; ".join(f"{o!r} (cohorts: {', '.join(sorted(set(g['cohort'])))})"
+                          for o, g in bad.groupby("odor", sort=True))
+        raise ValueError(f"odor(s) not in coupling_data.ODOR_LABELS: {names}. The data layer is stale "
+                         "(F1: a 3Oct 'acv' must be isoamylacetate-1); rebuild the data layer.")
+    return r
+
+
+def arm_mask(r: pd.DataFrame, arm: str) -> np.ndarray:
+    s = arm_set(arm)
+    if s is not None:
+        return cd.sensitivity_set_mask(r, s).to_numpy(dtype=bool).copy()
+    return (r["cohort"] == arm).to_numpy(dtype=bool).copy()
+
+
+def pool_counts(trials: pd.DataFrame) -> pd.DataFrame:
+    """What the pool rule loads and what has_abdomen removes, per arm that has loaded rows."""
+    pool, abd, rows = _pool_mask(trials), _has_abdomen(trials), []
+    for arm in R_ARMS:
+        m = pool & arm_mask(trials, arm)
+        if not m.any():
+            continue
+        d = trials[m]
+        ok = abd[m]
+        kept_flies = set(d.loc[ok, "fly_id"])
+        dropped = sorted(set(d["fly_id"]) - kept_flies)
+        s = arm_set(arm)
+        phases = cd.SENSITIVITY_SETS[s] if s else cd.COHORTS[arm].phases
+        rows.append(dict(arm=arm, cohort=arm_cohort(arm), sset=s or "", phases="+".join(phases),
+                         n_trials_loaded=len(d), n_flies_loaded=d["fly_id"].nunique(),
+                         n_trials_no_abdomen=int((~ok).sum()), n_trials_kept=int(ok.sum()),
+                         n_flies_kept=len(kept_flies), n_flies_dropped=len(dropped),
+                         flies_dropped="; ".join(dropped)))
+    return pd.DataFrame(rows, columns=POOL_COLUMNS)
+
+
+def shared_odors(r: pd.DataFrame) -> list[str]:
+    """Non-paraffin odors common to the Odor10sP and Sensitivity rows (3Oct never changes the set)."""
+    def odors(c):
+        return set(r.loc[r["cohort"] == c, "odor"]) - {PARAFFIN}
+    has = [c for c in ("odor10sp", "sensitivity") if (r["cohort"] == c).any()]
+    if len(has) == 2:
+        return sorted(odors("odor10sp") & odors("sensitivity"))
+    if len(has) == 1:
+        return sorted(odors(has[0]))
+    return sorted(set(r["odor"]) - {PARAFFIN})
+
+
+def odor_notes(r: pd.DataFrame) -> dict[str, str]:
+    """Per cohort: missing paraffin and renamed channels, read from the trial rows."""
+    out = {}
+    for cohort in R_COHORTS:
+        g = r[r["cohort"] == cohort]
+        if not len(g):
+            continue
+        parts = []
+        has_par = g["odor"].eq(PARAFFIN).groupby(g["dataset"]).any()
+        if not has_par.any():
+            parts.append("no paraffin trial")
+        elif not has_par.all():
+            parts.append(f"{', '.join(sorted(has_par.index[~has_par]))}: no paraffin trial")
+        pairs = g[["odor_raw", "odor"]].dropna().drop_duplicates()
+        renamed = {}
+        for raw, odor in zip(pairs["odor_raw"], pairs["odor"]):
+            norm = str(raw).strip().lower()
+            plain = {odor, odor.rsplit("-", 1)[0], *(k for k, v in cd.ODOR_ALIASES.items() if v == odor)}
+            if norm not in plain:
+                renamed[norm] = f"{norm} channel = {cd.ODOR_LABELS[odor]} {odor.rsplit('-', 1)[-1]} %"
+        parts += [renamed[k] for k in sorted(renamed)]
+        if parts:
+            out[cohort] = "; ".join(parts)
+    return out
+
+
+@dataclass(frozen=True)
+class Cell:
+    cell_id: str
+    split: str
+    arm: str
+    level: str
+    odors: str
+    label: str
+
+
+def cell_label(arm: str, level: str, odors: str) -> str:
+    parts = [cd.COHORTS[arm_cohort(arm)].label]
+    if arm_set(arm):
+        parts.append(SET_WORDS[arm_set(arm)])
+    if level != "all":
+        parts.append(LEVEL_WORDS[level])
+    parts.append("real odors pooled" if odors == "pooled" else
+                 f"real odors, {cd.ODOR_LABELS[IAA]} excluded" if odors == "no_iaa" else cd.ODOR_LABELS[odors])
+    return " \u00b7 ".join(parts)
+
+
+def _cell(split: str, arm: str, level: str, odors: str) -> Cell:
+    return Cell(f"{split}|{arm}|{level}|{odors}", split, arm, level, odors, cell_label(arm, level, odors))
+
+
+def cell_mask(r: pd.DataFrame, cell: Cell, shared: Sequence[str]) -> np.ndarray:
+    m = arm_mask(r, cell.arm)
+    odor = r["odor"]
+    if cell.odors == "pooled":
+        m &= odor.isin(list(shared)).to_numpy()
+    elif cell.odors == "no_iaa":
+        m &= (odor.isin(list(shared)) & (odor != IAA)).to_numpy()
+    else:
+        m &= (odor == cell.odors).to_numpy()
+    lv = cell.level
+    if lv in ("trained", "control"):
+        m &= (r["group"] == lv).to_numpy()
+    elif lv in ("responder", "non_responder"):
+        m &= r["responded"].eq(lv == "responder").fillna(False).to_numpy(dtype=bool)
+    elif lv in ("onset_tuck", "no_onset_tuck"):
+        m &= r["tuck_onset"].eq(lv == "onset_tuck").fillna(False).to_numpy(dtype=bool)
+    return m
+
+
+def plan_cells(r: pd.DataFrame) -> list[Cell]:
+    shared = shared_odors(r)
+    arms = [a for a in R_ARMS if arm_mask(r, a).any()]
+    cells: list[Cell] = []
+    for a in arms:
+        cells.append(_cell("cohort", a, "all", "pooled"))
+        if a in ("odor10sp", "3oct_july"):
+            cells += [_cell("training", a, "trained", "pooled"), _cell("training", a, "control", "pooled")]
+        cells += [_cell("responded", a, "responder", "pooled"), _cell("responded", a, "non_responder", "pooled"),
+                  _cell("tuck", a, "onset_tuck", "pooled"), _cell("tuck", a, "no_onset_tuck", "pooled")]
+    set_arms = [a for a in arms if arm_set(a)]
+    if "odor10sp" in arms and set_arms and IAA in shared:
+        cells += [_cell("check", a, "all", "no_iaa") for a in ("odor10sp", *set_arms)]
+    for a in arms:
+        for o in [*shared, PARAFFIN]:
+            if (arm_mask(r, a) & (r["odor"] == o).to_numpy()).any():
+                cells.append(_cell("odor", a, "all", o))
+    return cells
+
+
+@dataclass(frozen=True)
+class Contrast:
+    test_id: str
+    table: str
+    family: str
+    kind: str
+    unit: str
+    statistic: str
+    cell_a: str
+    cell_b: str
+
+
+def plan_contrasts(cells: list[Cell]) -> list[Contrast]:
+    ids = {c.cell_id for c in cells}
+    sets = list(cd.SENSITIVITY_SETS)
+    out: list[Contrast] = []
+
+    def add(test_id, table, family, kind, unit, stat, a, b):
+        if a in ids and b in ids:
+            out.append(Contrast(test_id, table, family, kind, unit, stat, a, b))
+
+    coh = lambda a: f"cohort|{a}|all|pooled"
+    for s in sets:
+        add(f"starved_vs_unstarved_{s}", "primary", "primary", "between", "fly", "lead_area",
+            coh("odor10sp"), coh(f"sensitivity_{s}"))
+    for s in sets:
+        add(f"starved_vs_unstarved_shape_{s}", "tests", "primary_checks", "between", "fly", "lead_narea",
+            coh("odor10sp"), coh(f"sensitivity_{s}"))
+    for s in sets:
+        add(f"starved_control_only_vs_unstarved_{s}", "tests", "primary_checks", "between", "fly", "lead_area",
+            "training|odor10sp|control|pooled", coh(f"sensitivity_{s}"))
+    for s in sets:
+        add(f"starved_vs_unstarved_iaa_excluded_{s}", "tests", "primary_checks", "between", "fly", "lead_area",
+            "check|odor10sp|all|no_iaa", f"check|sensitivity_{s}|all|no_iaa")
+    add("3oct_july_vs_odor10sp", "tests", "cohorts", "between", "fly", "lead_area", coh("3oct_july"), coh("odor10sp"))
+    for s in sets:
+        add(f"3oct_july_vs_sensitivity_{s}", "tests", "cohorts", "between", "fly", "lead_area",
+            coh("3oct_july"), coh(f"sensitivity_{s}"))
+    add("odor10sp_trained_vs_control", "tests", "training", "between", "fly", "lead_area",
+        "training|odor10sp|trained|pooled", "training|odor10sp|control|pooled")
+    add("3oct_july_trained_vs_control", "tests", "training", "between", "batch", "lead_area",
+        "training|3oct_july|trained|pooled", "training|3oct_july|control|pooled")
+    for a in R_ARMS:
+        add(f"{a}_responders_vs_non_responders", "tests", "responded", "within", "trial", "lead_narea",
+            f"responded|{a}|responder|pooled", f"responded|{a}|non_responder|pooled")
+    for a in R_ARMS:
+        add(f"{a}_onset_tuck_vs_no_onset_tuck", "tests", "tuck", "within", "trial", "lead_narea",
+            f"tuck|{a}|onset_tuck|pooled", f"tuck|{a}|no_onset_tuck|pooled")
+    for o in sorted({c.odors for c in cells if c.split == "odor"}):
+        for s in sets:
+            add(f"{o}_starved_vs_unstarved_{s}", "by_odor", "odor", "between", "fly", "lead_area",
+                f"odor|odor10sp|all|{o}", f"odor|sensitivity_{s}|all|{o}")
+    return out

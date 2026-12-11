@@ -8,7 +8,7 @@ import pytest
 from per_analysis import coupling_data as cd
 from per_analysis import fly_stats as fs
 from per_analysis import phase_portraits as pp
-from _portraits_fixtures import FPS, ON, T, TS, W, bump, synth_flies
+from _portraits_fixtures import FPS, ON, T, TS, W, bump, synth_flies, trials_table
 
 
 
@@ -264,3 +264,102 @@ def test_within_lead_narea_ignores_a_pure_amplitude_split():         # review it
     assert n["d"] == pytest.approx(0, abs=1e-12) and n["p"] > 0.05                      # scratch: p 1.0
     a = pp.within_area_test(X, Y, F, lab, t=TS, a="A", b="B", n_perm=199, seed=0, statistic="lead_area")
     assert a["d"] < 0 and a["p"] <= 0.05                       # the amplitude-scaled area differs by construction
+
+
+def test_r_trials_keeps_the_d1_pool_and_refuses_unknown_odors():
+    t = trials_table(with_3oct=True)
+    r = pp.r_trials(t)
+    assert r["has_abdomen"].all() and set(r["cohort"]) == {"odor10sp", "sensitivity", "3oct_july"}
+    assert {c: set(g) for c, g in r.groupby("cohort")["phase"]} == {
+        "odor10sp": {"testing"}, "3oct_july": {"testing"}, "sensitivity": {"pretest", "testing"}}   # D1
+    assert list(r["trial_key"]) == sorted(r["trial_key"]) and list(r.index) == list(range(len(r)))
+    assert len(r) == 160 + 320 + 64 and len(pp.r_trials(trials_table())) == 480
+    assert r.loc[r["cohort"] == "3oct_july", "fly_id"].nunique() == 16    # the PER-only fly drops out (F4)
+    for s in cd.SENSITIVITY_SETS:                                          # the arms are plan 0's selector
+        assert np.array_equal(pp.arm_mask(r, f"sensitivity_{s}"), cd.sensitivity_set_mask(r, s).to_numpy())
+    stale = t.copy()
+    stale.loc[stale["cohort"].eq("3oct_july") & stale["odor"].eq(pp.IAA), "odor"] = "acv"
+    with pytest.raises(ValueError, match="acv"):
+        pp.r_trials(stale)                                                 # F1: a stale layer stops here
+
+def test_pool_counts_report_what_has_abdomen_removed():                     # review item 7; F4
+    pc = pp.pool_counts(trials_table(with_3oct=True)).set_index("arm")
+    assert list(pc.index) == list(pp.R_ARMS) and list(pc.columns) == pp.POOL_COLUMNS[1:]
+    cols = ["n_trials_loaded", "n_trials_no_abdomen", "n_trials_kept", "n_flies_kept"]
+    assert pc.loc["odor10sp", cols].tolist() == [161, 1, 160, 16]           # the first fly's extra PER-only row
+    assert pc.loc["sensitivity_pooled", ["phases", *cols]].tolist() == ["pretest+testing", 321, 1, 320, 16]
+    j = pc.loc["3oct_july"]
+    assert (j["n_trials_loaded"], j["n_flies_loaded"], j["n_trials_no_abdomen"], j["n_trials_kept"]) == (69, 17, 5, 64)
+    assert j["n_flies_dropped"] == 1 and j["flies_dropped"] == "3Oct-Training-24-0.1/july_18_batch_1/fly1"
+    assert pc.loc["odor10sp", "flies_dropped"] == "" and pc.loc["sensitivity_pre", "sset"] == "pre"
+    assert list(pp.pool_counts(trials_table())["arm"]) == list(pp.R_ARMS[:4])     # no 3Oct rows, no 3Oct arm
+
+def test_shared_odors_drop_paraffin_and_one_sided_odors():
+    r = pp.r_trials(trials_table(with_3oct=True))
+    assert pp.shared_odors(r) == ["3-octonol-0.1", "hexanol-0.1", "isoamylacetate-1"]   # linalool: unstarved only
+    assert pp.shared_odors(r[r["cohort"] == "sensitivity"]) == [
+        "3-octonol-0.1", "hexanol-0.1", "isoamylacetate-1", "linalool-1"]
+    assert pp.shared_odors(r[r["cohort"] == "3oct_july"]) == [
+        "3-octonol-0.1", "hexanol-0.1", "isoamylacetate-1"]                             # acv = IAA 1 % (F1)
+
+def test_odor_notes_come_from_the_trial_rows():
+    r = pp.r_trials(trials_table(with_3oct=True))
+    assert pp.odor_notes(r) == {"3oct_july": "no paraffin trial; acv channel = IAA 1 %"}
+    assert pp.odor_notes(pp.r_trials(trials_table())) == {}
+    alias = r.copy()
+    alias.loc[alias["odor"].eq("3-octonol-0.1") & alias["cohort"].eq("sensitivity"), "odor_raw"] = " 3-Octanol-0.1"
+    assert pp.odor_notes(alias) == pp.odor_notes(r)                        # an alias is no renamed channel
+
+def test_cell_masks_levels_odor_sets_and_missing_labels():
+    r = pp.r_trials(trials_table())
+    sh = pp.shared_odors(r)
+    cells = {c.cell_id: c for c in pp.plan_cells(r)}
+    m = lambda cid: pp.cell_mask(r, cells[cid], sh)
+    pooled = m("cohort|odor10sp|all|pooled")
+    assert pooled.sum() == 16 * 8 and not r.loc[pooled, "odor"].eq(pp.PARAFFIN).any()
+    assert [m(f"cohort|sensitivity_{s}|all|pooled").sum() for s in cd.SENSITIVITY_SETS] == [96, 96, 192]
+    assert set(r.loc[m("cohort|sensitivity_pre|all|pooled"), "phase"]) == {"pretest"}
+    no_iaa = m("check|odor10sp|all|no_iaa")
+    assert no_iaa.sum() == 16 * 4 and not r.loc[no_iaa, "odor"].eq(pp.IAA).any()
+    resp, non = m("responded|odor10sp|responder|pooled"), m("responded|odor10sp|non_responder|pooled")
+    na = r["responded"].isna().to_numpy() & pooled
+    assert na.sum() == 1 and not (resp & non).any() and ((resp | non) == (pooled & ~na)).all()
+    assert m("training|odor10sp|trained|pooled").sum() == 8 * 8
+    assert m("odor|sensitivity_pooled|all|paraffinoil-100").sum() == 16 * 4
+    assert m("odor|odor10sp|all|isoamylacetate-1").sum() == 16 * 4
+
+def test_plan_cells_is_arm_driven():
+    ids = [c.cell_id for c in pp.plan_cells(pp.r_trials(trials_table()))]
+    assert len(ids) == len(set(ids)) == 42 and not any("3oct_july" in i for i in ids)
+    assert "training|sensitivity_post|trained|pooled" not in ids and "check|sensitivity_pre|all|no_iaa" in ids
+    assert "odor|odor10sp|all|paraffinoil-100" in ids and "odor|sensitivity_post|all|linalool-1" not in ids
+    cells3 = pp.plan_cells(pp.r_trials(trials_table(with_3oct=True)))
+    ids3 = [c.cell_id for c in cells3]
+    assert [i for i in ids3 if "3oct_july" not in i] == ids                     # same cells, same order
+    assert len(ids3) == 52 and "odor|3oct_july|all|isoamylacetate-1" in ids3    # acv = IAA 1 % (F1)
+    assert "odor|3oct_july|all|paraffinoil-100" not in ids3
+    lab = {c.cell_id: c.label for c in cells3}
+    assert lab["cohort|sensitivity_pre|all|pooled"] == \
+        "Unstarved · Sensitivity (Nov) · Pre-exposure (naive) · real odors pooled"
+    assert lab["responded|odor10sp|responder|pooled"] == "Starved · Odor10sP (Dec) · PER response · real odors pooled"
+    assert lab["odor|3oct_july|all|isoamylacetate-1"] == "Starved · 3Oct July (old glue) · IAA"
+
+def test_plan_contrasts_kinds_units_and_tables():
+    sets = list(cd.SENSITIVITY_SETS)
+    cs = {c.test_id: c for c in pp.plan_contrasts(pp.plan_cells(pp.r_trials(trials_table())))}
+    assert [k for k, c in cs.items() if c.table == "primary"] == [f"starved_vs_unstarved_{s}" for s in sets]
+    p = cs["starved_vs_unstarved_pre"]
+    assert (p.cell_a, p.cell_b, p.kind, p.unit, p.statistic) == (
+        "cohort|odor10sp|all|pooled", "cohort|sensitivity_pre|all|pooled", "between", "fly", "lead_area")
+    assert cs["starved_vs_unstarved_shape_post"].statistic == "lead_narea"
+    r = cs["sensitivity_pooled_responders_vs_non_responders"]
+    assert (r.kind, r.unit, r.statistic) == ("within", "trial", "lead_narea")      # review item 4
+    assert cs["odor10sp_onset_tuck_vs_no_onset_tuck"].statistic == "lead_narea"
+    assert sum(c.table == "tests" for c in cs.values()) == 18
+    assert sorted(k for k, c in cs.items() if c.table == "by_odor") == sorted(
+        f"{o}_starved_vs_unstarved_{s}" for s in sets
+        for o in ("3-octonol-0.1", "hexanol-0.1", "isoamylacetate-1", "paraffinoil-100"))
+    cs3 = {c.test_id: c for c in pp.plan_contrasts(pp.plan_cells(pp.r_trials(trials_table(with_3oct=True))))}
+    assert cs3["3oct_july_trained_vs_control"].unit == "batch" and cs3["odor10sp_trained_vs_control"].unit == "fly"
+    assert {"3oct_july_vs_odor10sp", *(f"3oct_july_vs_sensitivity_{s}" for s in sets)} <= set(cs3)
+    assert sum(c.table == "tests" for c in cs3.values()) == 25 and all(cs3[k] == cs[k] for k in cs)
