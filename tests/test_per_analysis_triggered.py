@@ -581,3 +581,76 @@ def test_fallback_significance_label_has_a_white_box_over_the_data():
     patch = txt.get_bbox_patch()
     assert patch is not None and matplotlib.colors.to_hex(patch.get_facecolor()) == "#ffffff"
     plt.close("all")
+
+
+# ---------------------------------------------------------------------------------------------- Analyses review round 3
+@pytest.fixture
+def plot_rc():
+    """The settings `per_triggered.py plot` draws with: matplotlib's defaults (DejaVu Sans, 100 dpi). conftest imports
+    envelope_visuals, which switches the whole suite to Arial at 300 dpi, where a p label measures narrower."""
+    keys = ("figure.dpi", "font.family", "font.sans-serif", "font.size")
+    with matplotlib.rc_context({k: matplotlib.rcParamsDefault[k] for k in keys}):
+        yield
+
+
+def _label_case(layout, key, curves, p, start, stop):
+    """One powered panel with a significance bar, drawn in a real figure layout ("L3": 4 x 4, "L1": 4 x 3) or a narrow
+    3-inch figure, then given its y-limits as the figure functions do."""
+    import types
+    tau = np.linspace(-2, 3, 201)
+    idx = {(*key, name): pd.DataFrame(dict(t_s=tau, mean=m, lo=lo, hi=hi, n_events=30, n_trials=30, n_flies=12,
+                                           powered=True))
+           for name, (m, lo, hi) in curves.items()}
+    tl = {(*key, "vs_shuffle_null"): types.SimpleNamespace(p_holm=p, best_start_s=start, best_stop_s=stop)}
+    if layout == "narrow":
+        fig, ax = plt.subplots(figsize=(3, 3))
+    else:
+        fig, axes = pt._new_figure(4, {"L3": 4, "L1": 3}[layout], "title", "subtitle")
+        ax = axes[-1][0]
+    rng = pt._draw_panel(ax, idx, tl, *key)
+    pt._set_ylim([ax], [rng])
+    fig.canvas.draw()
+    labels = [t for t in ax.texts if t.get_text().startswith("p_holm")]
+    assert len(labels) == 1
+    return fig, ax, labels[0]
+
+
+@pytest.mark.parametrize("layout", ["L3", "narrow"])
+def test_four_digit_p_label_left_of_a_wide_bar_starts_inside_the_axes(layout, plot_rc):
+    # review round 3: 'p_holm = 0.0135' left of a -0.25..3.0 s bar ran past the left spine and blanked it (L3 extension,
+    # 'before odor' panels): the label width was a fixed 1.7 s, but a 4-digit p is wider
+    z = np.zeros(201)
+    key = ("extension", "window", "sensitivity_pre", "before", "abd_bend_rel")
+    fig, ax, txt = _label_case(layout, key, {"observed": (z, z - 1, z + 1)}, 0.0135, -0.25, 3.0)
+    box = ax.get_window_extent()
+    assert txt.get_text() == "p_holm = 0.0135"
+    assert txt.get_window_extent().x0 >= box.x0
+    patch = txt.get_bbox_patch().get_window_extent()                 # the white box, not only the glyphs
+    assert box.x0 <= patch.x0 and patch.x1 <= box.x1
+    plt.close("all")
+
+
+@pytest.mark.parametrize("layout", ["L1", "narrow"])
+def test_fallback_p_label_sits_below_every_drawn_line(layout, plot_rc):
+    # review round 3: with no room beside the bar the label went to y = 0.10 of the axes, and its white box hid the
+    # pooled-median line from about 1.3 to 3 s (L1 extension, row 'abdomen speed', panel Odor10sP)
+    z = np.zeros(201)
+    key = ("extension", "groups", "odor10sp", "all", "abd_speed")
+    curves = {"observed": (z + 20, z + 12, z + 28), "observed_median": (z + 5, z + 5, z + 5),   # median = lowest line
+              "shuffle_null": (z + 14, z + 10, z + 18), "jitter_null": (z + 16, z + 16, z + 16)}
+    fig, ax, txt = _label_case(layout, key, curves, 0.021, -0.55, 2.97)
+    lab = txt.get_bbox_patch().get_window_extent()
+    box = ax.get_window_extent()
+    assert box.x0 <= lab.x0 and lab.x1 <= box.x1 and box.y0 <= lab.y0
+    drawn = [ln for ln in ax.lines if ln.get_gid() not in (None, "significance_bar")]   # gid None: onset / zero lines
+    assert {ln.get_gid() for ln in drawn} == {"observed", "observed_median", "shuffle_null", "jitter_null"}
+    for ln in drawn:
+        y = ln.get_transform().transform(ln.get_xydata())[:, 1]
+        assert lab.y1 < np.nanmin(y) or lab.y0 > np.nanmax(y), ln.get_gid()
+    for co in ax.collections:                                         # the observed and shuffle-null bands too
+        y = np.concatenate([co.get_transform().transform(pa.vertices)[:, 1] for pa in co.get_paths()])
+        assert lab.y1 < np.nanmin(y), co.get_gid()
+    bar = [ln for ln in ax.lines if ln.get_gid() == "significance_bar"][0]
+    bar_top = bar.get_transform().transform(bar.get_xydata())[:, 1].max() + bar.get_linewidth() / 2 * fig.dpi / 72
+    assert lab.y0 >= bar_top                                         # the label sits above the bar, not on it
+    plt.close("all")

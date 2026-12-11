@@ -652,30 +652,65 @@ def _draw_panel(ax, idx, tl, trigger, split, group, stratum, signal, *, show_nul
         ax.set_title(f"{head}\n{e} events in {t} trials, {f} flies", loc="left", fontsize=9)
         v = tl.get((trigger, split, group, stratum, signal, "vs_shuffle_null")) if bar else None
         if v is not None and np.isfinite(v.p_holm) and v.p_holm < 0.05 and np.isfinite(v.best_start_s):
-            ax.plot([v.best_start_s, v.best_stop_s], [0.03, 0.03], transform=ax.get_xaxis_transform(), color="black",
-                    lw=4, solid_capstyle="butt", zorder=5, gid="significance_bar")
-            w = 1.7                                    # label width in s on a 5 s axis (9 pt, 4-column figures)
-            if v.best_stop_s + 0.05 + w <= 3.0:
-                x, y, ha = v.best_stop_s + 0.05, 0.03, "left"
-            elif v.best_start_s - 0.05 - w >= -2.0:
-                x, y, ha = v.best_start_s - 0.05, 0.03, "right"
-            else:                                      # no room beside the bar: above its right end, inside the axes
-                x, y, ha = 2.95, 0.10, "right"
-            ax.text(x, y, _fmt_p(v.p_holm), transform=ax.get_xaxis_transform(), fontsize=9, va="center", ha=ha,
-                    color="black", zorder=5, bbox=dict(facecolor="white", edgecolor="none", alpha=0.9, pad=1.5))
+            ax.plot([v.best_start_s, v.best_stop_s], [_BAR_Y, _BAR_Y], transform=ax.get_xaxis_transform(), color="black",
+                    lw=_BAR_LW, solid_capstyle="butt", zorder=5, gid="significance_bar")
+            _place_p_label(ax, v)
     lo, hi = np.nanmin(lows) if np.isfinite(lows).any() else np.nan, np.nanmax(highs) if np.isfinite(highs).any() else np.nan
     return (lo, hi) if np.isfinite(lo) and np.isfinite(hi) else None
 
 
+_BAR_Y, _BAR_LW = 0.03, 4.0          # significance bar: height (axes fraction) and thickness (points)
+_LABEL_PAD, _LABEL_LIFT = 1.5, 5.0   # p label: white-box margin; lift of its bottom above the bar's centre line (points)
+_LABEL_GAP = 0.05                    # s between a p label and the bar, and between a label and the axes edge
+
+
+def _place_p_label(ax, v) -> None:
+    """The p_holm label beside the significance bar where its measured width fits inside the axes (right, else left);
+    otherwise in a lane just above the bar's right end, which ``_set_ylim`` keeps below every line."""
+    from matplotlib.transforms import offset_copy
+    txt = ax.text(0.0, _BAR_Y, _fmt_p(v.p_holm), transform=ax.get_xaxis_transform(), fontsize=9, va="center", ha="left",
+                  color="black", zorder=5, gid="significance_label",
+                  bbox=dict(facecolor="white", edgecolor="none", alpha=0.9, pad=_LABEL_PAD))
+    x0, x1 = ax.get_xlim()
+    sec = (x1 - x0) / ax.bbox.width                                  # seconds per display pixel
+    pad = _LABEL_PAD * ax.figure.dpi / 72 * sec
+    box = txt.get_window_extent().width * sec + 2 * pad              # the label with its white box, in s
+    if v.best_stop_s + _LABEL_GAP + box <= x1 - _LABEL_GAP:
+        txt.set_x(v.best_stop_s + _LABEL_GAP + pad)
+    elif v.best_start_s - _LABEL_GAP - box >= x0 + _LABEL_GAP:
+        txt.set(x=v.best_start_s - _LABEL_GAP - pad, ha="right")
+    else:
+        txt.set(x=x1 - _LABEL_GAP - pad, ha="right", va="bottom",
+                transform=offset_copy(ax.get_xaxis_transform(), fig=ax.figure, y=_LABEL_LIFT, units="points"))
+
+
+def _label_top(ax) -> float:
+    """Top of the panel's p label with its white box, as a fraction of the axes height (0 when there is none)."""
+    tops = [(t.get_window_extent().y1 + _LABEL_PAD * ax.figure.dpi / 72 - ax.bbox.y0) / ax.bbox.height
+            for t in ax.texts if t.get_gid() == "significance_label"]
+    return max(tops, default=0.0)
+
+
 def _set_ylim(axes, ranges, head: float = 0.0):
+    """One y-range for ``axes``: the data padded by 8 %, ``head`` x the padded span on top for panel text, and a foot
+    for the significance bar. Where a p label sits on or above the bar, the foot grows until the padded data start
+    3 pt above the label, so the label never covers a line."""
     r = [x for x in ranges if x is not None]
     if not r:
         return
     lo, hi = min(x[0] for x in r), max(x[1] for x in r)
     pad = (hi - lo) * 0.08 if hi > lo else 1.0
-    span = (hi + pad) - (lo - pad)
+    bottom, top = lo - pad, hi + pad
+    span = top - bottom
+    foot = 0.06 / (1.06 + head)                      # share of the axes height below the padded data (0.06 x span)
     for ax in axes:
-        ax.set_ylim(lo - pad - 0.06 * span, hi + pad + head * span)
+        lab = _label_top(ax)
+        if lab > 0:
+            foot = max(foot, lab + 3 * ax.figure.dpi / 72 / ax.bbox.height)
+    foot = min(foot, 0.5)
+    total = span * (1 + head) / (1 - foot)
+    for ax in axes:
+        ax.set_ylim(bottom - foot * total, top + head * span)
 
 
 def _legend_handles(c1: bool = False, median: bool = True):
