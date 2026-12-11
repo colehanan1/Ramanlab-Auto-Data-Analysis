@@ -9,10 +9,17 @@ from __future__ import annotations
 
 import html
 import re
+import subprocess
+from collections.abc import Sequence
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
+
+from per_analysis.config import RAW_ROOTS
+
+#: The raw-data root; clips are never written under it or under ``RAW_ROOTS``.
+DATA_ROOT = Path("/home/ramanlab/Documents/cole/Data")
 
 _CORE = re.compile(r"^((?:testing|pretest|training)_\d+)")
 
@@ -261,12 +268,73 @@ def _video_for(dataset: str, batch: str, phase: str, num: int) -> Path | None:
     return None
 
 
+def video_fps(path: Path) -> float:
+    """Frame rate of the first video stream: ``avg_frame_rate``, or ``r_frame_rate`` when the
+    average is ``0/0``; 40.0 when ffprobe fails. (The mp4s run at ~39.82 fps while trace times
+    count frames at 40 fps, so a clip seeks by frame number / this rate.)"""
+    def frac(txt: str) -> float:
+        num, _, den = txt.strip().partition("/")
+        try:
+            return float(num) / float(den or 1)
+        except (ValueError, ZeroDivisionError):
+            return 0.0
+    try:
+        r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                            "stream=avg_frame_rate,r_frame_rate", "-of", "default=nw=1:nk=1", str(path)],
+                           capture_output=True, text=True, timeout=30)
+        vals = [frac(x) for x in r.stdout.split()]
+    except (OSError, subprocess.SubprocessError):
+        return 40.0
+    for v in vals:                      # avg first, then r_frame_rate
+        if v > 0:
+            return v
+    return 40.0
+
+
+def fly_box(points_xy: np.ndarray, *, margin_px: float = 40.0, min_box: int = 260,
+            frame_wh: tuple[int, int] = (1080, 1080)) -> tuple[int, int, int]:
+    """``(x0, y0, side)``: a square around the finite points' bounding box (side = longest edge +
+    2 margins, at least ``min_box``, at most the smaller frame side), centred on the box centre and
+    shifted to lie inside the frame."""
+    pts = np.asarray(points_xy, float).reshape(-1, 2)
+    pts = pts[np.isfinite(pts).all(axis=1)]
+    if not len(pts):
+        raise ValueError("fly_box: no finite point")
+    lo, hi = pts.min(axis=0), pts.max(axis=0)
+    side = int(min(max(np.ceil((hi - lo).max() + 2 * margin_px), min_box), min(frame_wh)))
+    cx, cy = (lo + hi) / 2
+    x0 = int(np.clip(round(cx - side / 2), 0, frame_wh[0] - side))
+    y0 = int(np.clip(round(cy - side / 2), 0, frame_wh[1] - side))
+    return x0, y0, side
+
+
+def fly_clip(video: Path, out: Path, *, start_s: float, dur_s: float, box: tuple[int, int, int],
+             scale: int = 520, mark: tuple[float, float] | None = None,
+             forbidden_roots: Sequence[Path] = (*RAW_ROOTS, DATA_ROOT)) -> bool:
+    """Cut ``dur_s`` seconds from ``start_s`` of ``video``, cropped to ``box = (x0, y0, side)`` and
+    scaled to ``scale`` px; ``mark`` = (t0, t1) seconds into the clip draws a red frame. Raises
+    ``ValueError`` before running anything when ``out`` lies under a forbidden root. Returns whether
+    ``out`` exists."""
+    out = Path(out)
+    resolved = out.resolve()
+    for root in forbidden_roots:
+        if resolved == Path(root).resolve() or Path(root).resolve() in resolved.parents:
+            raise ValueError(f"refusing to write a clip under {root}: {out}")
+    x0, y0, side = box
+    vf = f"crop={side}:{side}:{x0}:{y0},scale={scale}:{scale}"
+    if mark is not None:
+        vf += f",drawbox=x=0:y=0:w=iw:h=ih:color=red:t=10:enable='between(t,{mark[0]:.2f},{mark[1]:.2f})'"
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-ss", f"{start_s:.3f}",
+                    "-i", str(video), "-t", f"{dur_s:.3f}", "-vf", vf, "-an", "-c:v", "libx264", "-crf", "23",
+                    "-pix_fmt", "yuv420p", str(out)], check=False)
+    return out.exists()
+
+
 def render_item(row, out_dir: Path, params, pre: float = 5.0, post: float = 8.0) -> dict:
     """Trace PNG (full trial + a zoom on the clip window) and a clip cropped to the fly that
     covers the whole event (``clip_window``). Returns paths, the clip window and the plot layout
     (per column: axes x0, x1, y0, y1 in figure fractions and its time limits) for the playhead."""
     import json
-    import subprocess
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -328,11 +396,7 @@ def render_item(row, out_dir: Path, params, pre: float = 5.0, post: float = 8.0)
         ey = np.nanmedian(np.r_[seg["eye_live_y"].fillna(seg["y_class0"]), seg["y_class1"]])
         box, ev = 260, row.onset_s - c0
         x0, y0 = int(max(0, ex - box / 2)), int(max(0, ey - box / 2))
-        vf = (f"crop={box}:{box}:{x0}:{y0},scale=520:520,"
-              f"drawbox=x=0:y=0:w=iw:h=ih:color=red:t=10:enable='between(t,{ev - 0.05:.2f},{ev + 0.25:.2f})'")
-        subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-ss", f"{c0:.3f}",
-                        "-i", str(vid), "-t", f"{c1 - c0:.3f}", "-vf", vf, "-an", "-c:v", "libx264", "-crf", "23",
-                        "-pix_fmt", "yuv420p", str(clip)], check=False)
+        fly_clip(vid, clip, start_s=c0, dur_s=c1 - c0, box=(x0, y0, box), mark=(ev - 0.05, ev + 0.25))
     return dict(trace_png=f"items/{png.name}", clip_mp4=f"items/{clip.name}" if clip.exists() else "",
                 clip_start_s=c0, clip_end_s=c1, layout=json.dumps(layout))
 

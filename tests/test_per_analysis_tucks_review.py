@@ -1,8 +1,12 @@
 """Review set the user checks before the tuck detector is frozen."""
 from __future__ import annotations
 
+import subprocess
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
+import pytest
 
 from per_analysis import tuck_review as tr
 
@@ -168,3 +172,52 @@ def test_round2_picks_clear_tucks_and_big_rejects_from_new_trials_only():
     rej = out[out["group"] == "not_tuck"]
     assert (rej["depth_eu"] >= 0.25).all()          # only big drops: the hard negatives
     assert set(out["my_call"]) == {"tuck", "no tuck"}
+
+
+def test_fly_box_centres_on_all_points():
+    pts = np.array([[600, 200], [650, 210], [470, 160], [410, 195]], float)
+    assert tr.fly_box(pts) == (370, 25, 320)
+
+
+def test_fly_box_min_size_and_frame_edges():
+    assert tr.fly_box(np.array([[20, 30], [60, 40]], float)) == (0, 0, 260)
+    assert tr.fly_box(np.array([[0, 0], [1079, 1079]], float)) == (0, 0, 1080)
+    with pytest.raises(ValueError):
+        tr.fly_box(np.full((3, 2), np.nan))
+
+
+def test_fly_clip_command_matches_render_item(monkeypatch, tmp_path):
+    seen = []
+    monkeypatch.setattr(tr.subprocess, "run", lambda argv, check=False: seen.append(argv))
+    tr.fly_clip(Path("/v/in.mp4"), tmp_path / "c.mp4", start_s=25.0, dur_s=20.0,
+                box=(100, 50, 260), mark=(4.95, 5.25))
+    assert seen[0] == ["ffmpeg", "-loglevel", "error", "-y", "-ss", "25.000", "-i", "/v/in.mp4",
+                       "-t", "20.000", "-vf", "crop=260:260:100:50,scale=520:520,drawbox=x=0:y=0:w=iw:h=ih:"
+                       "color=red:t=10:enable='between(t,4.95,5.25)'", "-an", "-c:v", "libx264", "-crf", "23",
+                       "-pix_fmt", "yuv420p", str(tmp_path / "c.mp4")]
+
+
+def test_fly_clip_refuses_raw_roots(monkeypatch, tmp_path):
+    monkeypatch.setattr(tr.subprocess, "run", lambda *a, **k: pytest.fail("ffmpeg must not run"))
+    with pytest.raises(ValueError):
+        tr.fly_clip(Path("/v/in.mp4"), tmp_path / "raw" / "b" / "x.mp4", start_s=0, dur_s=1,
+                    box=(0, 0, 260), forbidden_roots=(tmp_path / "raw",))
+
+
+def test_fly_clip_cuts_a_cropped_clip_and_reads_fps(tmp_path):
+    src = tmp_path / "src.mp4"
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=320x320:rate=40",
+                    "-t", "3", "-pix_fmt", "yuv420p", str(src)], check=True)
+    assert abs(tr.video_fps(src) - 40.0) < 0.01
+    out = tmp_path / "clip.mp4"
+    assert tr.fly_clip(src, out, start_s=0.5, dur_s=1.0, box=(20, 20, 200), scale=100)
+    probe = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                            "stream=width,height:format=duration", "-of", "default=nw=1", str(out)],
+                           capture_output=True, text=True).stdout
+    assert "width=100" in probe and "height=100" in probe
+    assert abs(float(probe.split("duration=")[1].split()[0]) - 1.0) < 0.1
+
+
+def test_video_fps_falls_back_to_40(tmp_path):
+    (tmp_path / "x.mp4").write_text("not a video")
+    assert tr.video_fps(tmp_path / "x.mp4") == 40.0
