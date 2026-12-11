@@ -465,3 +465,73 @@ def test_boot_metric_rejects_an_unknown_score():
     _, y, g = flies_xy(n_flies=5)
     with pytest.raises(ValueError, match="what"):
         od.boot_metric(y, np.eye(8)[y][None], g, what="nope", n_classes=8, n_boot=5)
+
+
+# ---- Task 6: checkpointed permutation null -----------------------------------------------------------
+def test_permute_within_keeps_each_blocks_labels_and_is_reproducible():
+    _, y, g = flies_xy(n_flies=10, iaa_twice=5)
+    yp = od.permute_within(y, g, np.random.default_rng(0))
+    assert all(sorted(yp[g == f]) == sorted(y[g == f]) for f in np.unique(g)) and (yp != y).mean() > 0.5
+    np.testing.assert_array_equal(yp, od.permute_within(y, g, np.random.default_rng(0)))
+
+
+def test_permute_within_units_moves_whole_batches_and_refuses_a_mixed_batch():
+    blocks = np.repeat(["c1", "c2"], 6)
+    units = np.tile(np.repeat(["b1", "b2", "b3"], 2), 2)
+    y = np.repeat([0, 1, 2, 3, 4, 5], 2)                          # batch-mates share each cell's label
+    outs = {tuple(od.permute_within(y, blocks, np.random.default_rng(s), units=units)) for s in range(20)}
+    for yp in map(np.array, outs):
+        assert (yp[0::2] == yp[1::2]).all()                       # batch-mates keep one label
+        assert sorted(yp[:6]) == sorted(y[:6]) and sorted(yp[6:]) == sorted(y[6:])
+    assert len(outs) > 1
+    bad = y.copy(); bad[1] = 1
+    with pytest.raises(ValueError, match="b1"):
+        od.permute_within(bad, blocks, np.random.default_rng(0), units=units)
+
+
+def test_perm_p_counts_ties_and_adds_one():
+    assert od.perm_p(0.5, np.array([0.4, 0.5, 0.6])) == pytest.approx(3 / 4)
+
+
+def test_perm_p_is_nan_where_the_observed_value_is_nan():
+    p = od.perm_p(np.array([0.5, np.nan]), np.array([[0.4, 0.1], [0.6, 0.2]]))
+    assert p[0] == pytest.approx(2 / 3) and np.isnan(p[1])
+
+
+def test_perm_null_resumes_from_a_checkpoint_to_the_same_result(tmp_path):
+    X, y, g = flies_xy(n_flies=16, p=8); F = od.make_folds(y, g, n_repeats=1)
+    kw = dict(blocks=g, n_classes=8, seed=5)
+    full = od.perm_null(X, y, F, "logistic", n_perm=6, **kw)
+    od.perm_null(X, y, F, "logistic", n_perm=3, checkpoint=tmp_path / "ck.npz", chunk=2, **kw)
+    resumed = od.perm_null(X, y, F, "logistic", n_perm=6, checkpoint=tmp_path / "ck.npz", chunk=2, **kw)
+    for k in ("ba", "recall", "pair_auc"):
+        np.testing.assert_allclose(resumed[k], full[k])
+    assert not list(tmp_path.glob("*.tmp.npz"))
+    fewer = od.perm_null(X, y, F, "logistic", n_perm=2, checkpoint=tmp_path / "ck.npz", chunk=2, **kw)
+    np.testing.assert_allclose(fewer["ba"], full["ba"][:2])
+
+
+def test_perm_null_restarts_when_the_features_change(tmp_path, capsys):                    # Review Focus 3
+    X, y, g = flies_xy(n_flies=16, p=8); F = od.make_folds(y, g, n_repeats=1)
+    kw = dict(blocks=g, n_classes=8, n_perm=3)
+    stale = od.perm_null(X, y, F, "logistic", checkpoint=tmp_path / "ck.npz", **kw)
+    X2 = np.random.default_rng(9).normal(size=X.shape)
+    got = od.perm_null(X2, y, F, "logistic", checkpoint=tmp_path / "ck.npz", label="t", **kw)
+    np.testing.assert_allclose(got["ba"], od.perm_null(X2, y, F, "logistic", **kw)["ba"])
+    assert not np.allclose(got["ba"], stale["ba"])
+    assert "checkpoint stale, restarting" in capsys.readouterr().out
+
+
+def test_perm_null_parallel_equals_serial():
+    X, y, g = flies_xy(n_flies=16, p=8); F = od.make_folds(y, g, n_repeats=1)
+    a = od.perm_null(X, y, F, "logistic", blocks=g, n_classes=8, n_perm=4)
+    b = od.perm_null(X, y, F, "logistic", blocks=g, n_classes=8, n_perm=4, workers=2, chunk=2)
+    np.testing.assert_allclose(a["ba"], b["ba"])
+
+
+def test_random_features_null_is_centred_on_chance_and_reports_subsets():
+    X, y, g = flies_xy(n_flies=40, p=10); F = od.make_folds(y, g, n_repeats=1)
+    n = od.perm_null(X, y, F, "logistic", blocks=g, n_classes=8, n_perm=30,
+                     subsets={"half": np.arange(len(y)) < len(y) // 2})
+    assert abs(np.median(n["ba"]) - 1 / 8) <= 0.03 and n["ba_half"].shape == (30,)
+    assert n["recall"].shape == (30, 8) and n["pair_auc"].shape == (30, 8, 8)

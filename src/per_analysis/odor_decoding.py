@@ -509,3 +509,156 @@ def excess_summary(obs_diff: float, boot: np.ndarray, *, level: float = 0.95) ->
     return {"diff": float(obs_diff), "lo": float(lo), "hi": float(hi),
             "p_boot": float(np.mean(boot <= 0)) if boot.size else float("nan"),
             "beats": bool(lo > 0)}
+
+
+# ---- checkpointed permutation null (Task 6) ------------------------------------------------------------
+def permute_within(y: np.ndarray, blocks: np.ndarray, rng: np.random.Generator, *, units=None) -> np.ndarray:
+    """Shuffle labels among the trials sharing a ``blocks`` value (fly id: the within-fly null).
+
+    With ``units`` (e.g. batches), each unit's single label in a block is shuffled among that block's
+    units and every trial of a unit takes the unit's new label (batch-consistent position null)."""
+    y = np.asarray(y)
+    blocks = np.asarray(blocks)
+    out = y.copy()
+    for b in pd.unique(blocks):
+        idx = np.flatnonzero(blocks == b)
+        if units is None:
+            out[idx] = y[idx][rng.permutation(len(idx))]
+            continue
+        u = np.asarray(units)[idx]
+        names = list(pd.unique(u))
+        labels = []
+        for name in names:
+            vals = np.unique(y[idx][u == name])
+            if len(vals) != 1:
+                raise ValueError(f"unit {name!r} holds {len(vals)} labels in block {b!r}")
+            labels.append(vals[0])
+        new = np.asarray(labels)[rng.permutation(len(names))]
+        for name, lab in zip(names, new):
+            out[idx[u == name]] = lab
+    return out
+
+
+def perm_p(obs, null):
+    """(1 + #null >= obs) / (1 + n_null); NaN where ``obs`` is NaN."""
+    null = np.asarray(null, dtype=float)
+    obs_a = np.asarray(obs, dtype=float)
+    p = (1 + (null >= obs_a).sum(axis=0)) / (1 + len(null))
+    p = np.where(np.isnan(obs_a), np.nan, p)
+    return float(p) if np.ndim(p) == 0 else p
+
+
+_PW: dict = {}
+
+
+def _perm_init(state: dict) -> None:
+    _PW.clear()
+    _PW.update(state)
+    try:
+        from threadpoolctl import threadpool_limits
+        _PW["_tp"] = threadpool_limits(1)
+    except Exception:                                   # pragma: no cover - threadpoolctl is optional
+        pass
+
+
+def _one_perm(i: int, s: dict) -> dict:
+    yp = permute_within(s["y"], s["blocks"], np.random.default_rng([s["seed"], i]), units=s["units"])
+    P = oof_proba(s["X"], yp, s["fold_ids"], s["model"], n_classes=s["n_classes"], C=s["C"],
+                  seed=s["seed"], repeats=s["repeats"], n_jobs=1)
+    return decoder_metrics(yp, P, s["n_classes"], subsets=s["subsets"])
+
+
+def _perm_chunk(idx: list) -> list:
+    return [_one_perm(i, _PW) for i in idx]
+
+
+def _stack(res: list, names: list) -> dict:
+    out = {"ba": np.array([r["ba"] for r in res], dtype=float),
+           "recall": np.array([r["recall"] for r in res], dtype=float),
+           "pair_auc": np.array([r["pair_auc"] for r in res], dtype=float)}
+    for n in names:
+        out[f"ba_{n}"] = np.array([r[f"ba_{n}"] for r in res], dtype=float)
+    return out
+
+
+def perm_null(X: np.ndarray, y: np.ndarray, fold_ids: np.ndarray, model: str, *, blocks: np.ndarray,
+              units=None, n_classes: int, n_perm: int, seed: int = 0, C: float = C_PRIMARY,
+              repeats: Sequence[int] | None = None, subsets: Mapping[str, np.ndarray] | None = None,
+              checkpoint=None, chunk: int = 25, workers: int = 1, label: str = "") -> dict:
+    """Null distribution of BA / recall / pairwise AUC under permuted labels, folds fixed.
+
+    Permutation i draws from ``default_rng([seed, i])``, so chunked, resumed and parallel runs agree.
+    ``checkpoint`` (an .npz path) is written after every chunk and reused only when its meta matches."""
+    import json
+    import os
+    import time
+    from pathlib import Path
+
+    X = np.asarray(X, dtype=float)
+    y = np.asarray(y).astype(int)
+    F = np.atleast_2d(fold_ids)
+    reps = list(range(F.shape[0])) if repeats is None else list(repeats)
+    subsets = {k: np.asarray(v, dtype=bool) for k, v in (subsets or {}).items()}
+    names = sorted(subsets)
+    meta = json.dumps({
+        "X": array_hash(X), "y": array_hash(y), "blocks": array_hash(np.asarray(blocks).astype(str)),
+        "units": None if units is None else array_hash(np.asarray(units).astype(str)),
+        "folds": array_hash(F[reps]), "model": model, "C": float(C), "seed": int(seed), "repeats": reps,
+        "subsets": {k: array_hash(subsets[k]) for k in names}, "n_classes": int(n_classes)}, sort_keys=True)
+
+    done: list = []
+    ck = Path(checkpoint) if checkpoint is not None else None
+    if ck is not None and ck.exists():
+        try:
+            with np.load(ck, allow_pickle=False) as z:
+                if str(z["meta"]) == meta:
+                    stored = {k: z[k] for k in z.files if k != "meta"}
+                    n_done = len(stored["ba"])
+                    done = [{"ba": stored["ba"][j], "recall": stored["recall"][j], "pair_auc": stored["pair_auc"][j],
+                             **{f"ba_{n}": stored[f"ba_{n}"][j] for n in names}} for j in range(n_done)]
+                else:
+                    print(f"[perm] {label}: checkpoint stale, restarting")
+        except Exception:
+            print(f"[perm] {label}: checkpoint stale, restarting")
+    if len(done) >= n_perm:
+        return _stack(done[:n_perm], names)
+
+    state = {"X": X, "y": y, "blocks": np.asarray(blocks), "units": None if units is None else np.asarray(units),
+             "fold_ids": F, "model": model, "n_classes": n_classes, "C": C, "seed": seed,
+             "repeats": reps, "subsets": subsets}
+    ex = None
+    if workers > 1:
+        import multiprocessing
+        from concurrent.futures import ProcessPoolExecutor
+        ex = ProcessPoolExecutor(workers, mp_context=multiprocessing.get_context("spawn"),
+                                 initializer=_perm_init, initargs=(state,))
+    else:
+        _perm_init(state)
+    t0, start = time.time(), len(done)
+    try:
+        while len(done) < n_perm:
+            lo = len(done)
+            idx = list(range(lo, min(lo + chunk, n_perm)))
+            if ex is None:
+                res = _perm_chunk(idx)
+            else:
+                parts = [idx[k::workers] for k in range(workers) if idx[k::workers]]
+                outs = list(ex.map(_perm_chunk, parts))
+                res = [None] * len(idx)
+                for k, o in enumerate(outs):
+                    for j, r in enumerate(o):
+                        res[k + j * workers] = r
+            done.extend(res)
+            if ck is not None:
+                st = _stack(done, names)
+                tmp = ck.with_name(ck.stem + ".tmp.npz")
+                ck.parent.mkdir(parents=True, exist_ok=True)
+                np.savez(tmp, meta=np.array(meta), **st)
+                os.replace(tmp, ck)
+            el = (time.time() - t0) / 60
+            eta = el / max(len(done) - start, 1) * (n_perm - len(done))
+            print(f"[perm] {label} {len(done)}/{n_perm} · {el:.1f} min · ETA {eta:.1f} min", flush=True)
+    finally:
+        if ex is not None:
+            ex.shutdown()
+    return _stack(done, names)
