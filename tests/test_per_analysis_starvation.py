@@ -2,6 +2,7 @@ import numpy as np
 import pandas as pd
 import pytest
 import yaml
+from scipy import stats
 
 import _coupling_fixtures as fx
 from per_analysis import starvation as sv
@@ -226,3 +227,106 @@ def test_trial_measures_keep_row_order_pass_nan_scores_and_need_every_signal():
     del tr["per_speed"]
     with pytest.raises(KeyError, match="per_speed"):
         sv.trial_measures(_tt(2), tr, _ev([]))
+
+
+DAY = [("a", "06", 12), ("c", "07", 18), ("e", "08", 18), ("g", "09", 12), ("h", "09", 1), ("j", "10", 18),
+       ("m", "12", 1)]                                                   # the day-window design: only Oct 9 mixes
+ALL = DAY + [("b", "06", 24), ("d", "07", 24), ("f", "08", 30), ("i", "09", 6), ("k", "10", 6), ("l", "10", 18),
+             ("n", "12", 1)]                                             # the all-hours design
+
+
+def _units(design, n=10, seed=0):
+    rng = np.random.default_rng(seed)
+    rows = [(u, d, h, h + rng.normal(0, 0.01)) for u, d, h in design for _ in range(n)]   # a perfect trend
+    u, d, h, v = map(np.array, zip(*rows))
+    return v, h, u, d
+
+
+def test_distinct_assignments_counts_multisets_within_dates():
+    lv = pd.Series({u: h for u, _, h in ALL})
+    st = pd.Series({u: d for u, d, _ in ALL})
+    assert sv.distinct_assignments(lv, st) == 144                         # 2 * 2 * 2 * 3! * 3 * 1
+    day = [u for u, _, _ in DAY]
+    assert sv.distinct_assignments(lv[day], st[day]) == 2
+    assert sv.distinct_assignments(lv, pd.Series("all", index=lv.index)) == 75_675_600
+
+
+def test_trend_test_enumerates_exactly_and_reports_p_min():
+    v, h, u, d = _units(DAY)
+    r = sv.stratified_trend_test(v, h, u, d)
+    assert r["exact"] and r["n_distinct"] == 2 and r["p_min"] == 0.5 and r["p"] == 0.5
+    assert r["rho"] == pytest.approx(stats.spearmanr(v, h)[0])
+    assert (r["n_units"], r["n_strata_mixed"], r["n_trials"]) == (7, 1, 70)
+    ru = sv.stratified_trend_test(v, h, u, None)
+    assert ru["exact"] and ru["n_distinct"] == 210 and ru["p"] < 0.01
+    ra = sv.stratified_trend_test(*_units(ALL))
+    assert ra["exact"] and ra["n_distinct"] == 144 and ra["p"] == pytest.approx(1 / 144)
+
+
+def test_trend_test_rejects_units_with_two_levels_or_dates():
+    with pytest.raises(ValueError, match="two levels"):
+        sv.stratified_trend_test(np.arange(4.0), np.array([1, 1, 6, 12]), np.array(["u1", "u1", "u2", "u2"]),
+                                 np.array(["d1"] * 4))
+    with pytest.raises(ValueError, match="two strata"):
+        sv.stratified_trend_test(np.arange(4.0), np.array([1, 1, 6, 6]), np.array(["u1", "u1", "u2", "u2"]),
+                                 np.array(["d1", "d2", "d1", "d1"]))
+    r = sv.stratified_trend_test(np.array([1.0, 2.0]), np.array([6, 6]), np.array(["a", "b"]), np.array(["d", "d"]))
+    assert np.isnan(r["p"]) and np.isnan(r["rho"])
+
+
+def test_simulate_series_has_the_october_layout():
+    s = sv.simulate_series(seed=1)
+    assert len(s) == 1008 and s["unit"].nunique() == 18 and s["date"].nunique() == 6
+    lv = s.groupby("date")["hours"].apply(lambda x: tuple(sorted(set(x))))
+    assert set(lv[["d1", "d2", "d3"]]) == {(1, 6, 12)} and set(lv[["d4", "d5", "d6"]]) == {(18, 24, 30)}
+
+
+def test_trend_ci_resamples_flies_within_levels():
+    rng = np.random.default_rng(0)
+    rows = [(lv, f"{lv}f{f}", lv / 30 + fe + rng.normal(0, 1))
+            for lv in (1, 6, 12, 18, 24, 30) for f, fe in enumerate(rng.normal(0, 0.5, 6)) for _ in range(7)]
+    h, fl, v = map(np.array, zip(*rows))
+    lo, hi = sv.trend_ci(v, h, fl, n_boot=200, seed=0)
+    assert lo < stats.spearmanr(v, h)[0] < hi and sv.trend_ci(v, h, fl, n_boot=200, seed=0) == (lo, hi)
+    one = np.array(["solo"] * 2 + [f"f{i}" for i in range(16)])              # one level is a single fly
+    assert np.isfinite(sv.trend_ci(np.arange(18.0), np.array([1] * 2 + [24] * 16), one, n_boot=100)).all()
+    assert np.isnan(sv.trend_ci(np.arange(3.0), np.array([6, 6, 6]), np.array(["a", "b", "c"]), n_boot=20)).all()
+
+
+def test_trend_test_uses_monte_carlo_above_the_limit_and_is_seeded():
+    s = sv.simulate_series(seed=3)
+    r = sv.stratified_trend_test(s["value"], s["hours"], s["unit"], s["date"], n_perm=499, seed=1)
+    assert not r["exact"] and r["n_distinct"] == 6 ** 6 and r["p_min"] == pytest.approx(1 / 500)
+    assert 1 / 500 <= r["p"] <= 1.0
+    assert sv.stratified_trend_test(s["value"], s["hours"], s["unit"], s["date"], n_perm=499, seed=1) == r
+
+
+def test_trend_test_detects_a_planted_trend():
+    c = sv.calibrate(n_sims=50, beta=3.0, n_perm=199, seed=0)
+    assert c["reject_stratified"] >= 0.9
+
+
+def test_trend_test_holds_5_percent_without_a_trend_even_under_a_date_confound():
+    plain = sv.calibrate(n_sims=300, beta=0.0, confound=0.0, n_perm=199, seed=0)
+    assert 0.015 <= plain["reject_stratified"] <= 0.09
+    conf = sv.calibrate(n_sims=300, beta=0.0, confound=2.0, date_sd=0.3, n_perm=199, seed=1000)
+    assert 0.015 <= conf["reject_stratified"] <= 0.09                    # dates controlled
+    assert conf["reject_unstratified"] >= 0.5                             # why the date stratification is needed
+
+
+def test_level_table_pools_trials_and_greys_underpowered_levels():
+    s = _series()
+    pre = s[s["phase"] == "pretest"].copy()
+    pre["x"] = 0.0
+    f1 = pre.loc[pre["level"] == 1, "fly_id"].iloc[0]
+    pre = pre[~((pre["fly_id"] == f1) & (pre["trial_num"] > 2))].copy()   # this fly keeps 2 trials
+    pre.loc[pre["fly_id"] == f1, "x"] = 10.0
+    lt = sv.level_table(pre, "x", n_boot=50, seed=0).set_index("level")
+    n1 = int((pre["level"] == 1).sum())
+    assert lt.loc[1, "n_trials"] == n1 == 24 * 7 - 5
+    assert lt.loc[1, "mean"] == pytest.approx(20.0 / n1)                  # pooled over trials, not 10 / 24 flies
+    assert lt.loc[1, "lo"] <= lt.loc[1, "mean"] <= lt.loc[1, "hi"]
+    assert lt.loc[30, ["n_flies", "n_trials", "powered"]].tolist() == [7, 49, False]
+    assert np.isnan(lt.loc[30, "lo"]) and np.isnan(lt.loc[30, "hi"])
+    st = sv.session_table(pre, "x")
+    assert st["unit"].is_unique and len(st) == pre["unit"].nunique() == 14

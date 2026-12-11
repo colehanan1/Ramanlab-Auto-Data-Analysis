@@ -11,12 +11,16 @@ T1 has no confirmatory test (user decision D2): the series is shown in two clock
 """
 from __future__ import annotations
 
+import itertools
+import math
 import re
 import warnings
-from typing import NamedTuple
+from collections import Counter
+from typing import Iterator, NamedTuple
 
 import numpy as np
 import pandas as pd
+from scipy import stats as _st
 
 from per_analysis import config, coupling_data as cd, fly_stats as fs, tuck_data as td  # noqa: F401
 
@@ -268,3 +272,232 @@ def trial_measures(trials: pd.DataFrame, traces: dict[str, np.ndarray], events: 
     out["abd_cov_pre"], out["abd_cov_odor10"] = abd_cov_pre, abd_cov_od
     out["per_cov_pre"], out["per_cov_odor10"] = per_cov_pre, per_cov_od
     return out
+
+
+# --------------------------------------------------------------------------------------------------- level tables
+
+
+def level_table(df: pd.DataFrame, measure: str, *, n_boot: int = 2000, seed: int = 0) -> pd.DataFrame:
+    """One row per level: pooled trial mean (sum over trials / n trials, never a mean of fly means), its fly-bootstrap
+    CI (only when the level is powered: >= ``MIN_FLIES`` flies and >= ``MIN_TRIALS`` trials), and the counts."""
+    d = df[np.isfinite(pd.to_numeric(df[measure], errors="coerce"))]
+    rows = []
+    for level, g in d.groupby("level", sort=True):
+        x = g[measure].to_numpy(float)
+        nf, nt = int(g["fly_id"].nunique()), len(g)
+        powered = bool(nf >= MIN_FLIES and nt >= MIN_TRIALS)
+        lo, hi = fs.hier_ci(x, g["fly_id"].to_numpy(), n_boot=n_boot, seed=seed) if powered else (np.nan, np.nan)
+        rows.append(dict(level=int(level), n_trials=nt, n_flies=nf, n_sessions=int(g["unit"].nunique()),
+                         mean=float(x.sum() / nt), lo=lo, hi=hi, powered=powered))
+    return pd.DataFrame(rows, columns=["level", "n_trials", "n_flies", "n_sessions", "mean", "lo", "hi", "powered"])
+
+
+def session_table(df: pd.DataFrame, measure: str) -> pd.DataFrame:
+    """One display row per unit (thin ticks on the figures; never an input to a mean or a test)."""
+    d = df[np.isfinite(pd.to_numeric(df[measure], errors="coerce"))]
+    rows = []
+    for unit, g in d.groupby("unit", sort=True):
+        rows.append(dict(unit=unit, dataset=g["dataset"].iloc[0], session=g["session"].iloc[0],
+                         level=int(g["level"].iloc[0]), date=g["date"].iloc[0],
+                         in_window=bool(g["in_window"].astype(bool).all()), n_trials=len(g),
+                         n_flies=int(g["fly_id"].nunique()), mean=float(g[measure].mean())))
+    return pd.DataFrame(rows, columns=["unit", "dataset", "session", "level", "date", "in_window", "n_trials",
+                                       "n_flies", "mean"])
+
+
+# ------------------------------------------------------------------------------- the date-stratified trend test
+
+
+def _multiset_perms(items: tuple) -> Iterator[tuple]:
+    """Each distinct ordering of a multiset once; never set(itertools.permutations(...)) (factorial blow-up)."""
+    counts, n = Counter(items), len(items)
+
+    def rec(prefix):
+        if len(prefix) == n:
+            yield tuple(prefix)
+            return
+        for v in sorted(counts):
+            if counts[v]:
+                counts[v] -= 1
+                prefix.append(v)
+                yield from rec(prefix)
+                prefix.pop()
+                counts[v] += 1
+    yield from rec([])
+
+
+def _rhos(rv: np.ndarray, unit_idx: np.ndarray, sizes: np.ndarray, assign: np.ndarray, hours: np.ndarray) -> np.ndarray:
+    """Spearman rho for P assignments at once (chunk P <= 1000).
+    rv: centred average ranks of the finite values (n,); unit_idx: unit of each trial (n,); sizes: trials per unit (U,);
+    assign: (P, U) index into `hours` (sorted unique levels); ties in hours get average ranks, as in scipy."""
+    counts = np.stack([(assign == l) @ sizes for l in range(hours.size)], axis=1)       # (P, L) trials per level
+    avg_rank = np.cumsum(counts, axis=1) - counts + (counts + 1) / 2.0                  # tied rank of each level
+    rh = np.take_along_axis(avg_rank, assign[:, unit_idx], axis=1)                      # (P, n)
+    rh -= rh.mean(axis=1, keepdims=True)
+    return (rh @ rv) / np.sqrt((rh ** 2).sum(axis=1) * (rv ** 2).sum())
+
+
+def distinct_assignments(unit_levels: pd.Series, unit_strata: pd.Series) -> int:
+    """Number of distinct ways to permute the unit level labels within strata: the product over strata of
+    ``n! / prod(c_l!)``. Both Series are indexed by unit."""
+    total = 1
+    for _, lv in unit_levels.groupby(unit_strata.reindex(unit_levels.index)):
+        k = math.factorial(len(lv))
+        for c in lv.value_counts():
+            k //= math.factorial(int(c))
+        total *= k
+    return int(total)
+
+
+_CHUNK = 1000
+
+
+def stratified_trend_test(values, hours, units, strata=None, *, n_perm: int = 10000, seed: int = 0,
+                          exact_limit: int = 20000) -> dict:
+    """Spearman trend of trial values with hours starved, tested by permuting level labels among units.
+
+    The unit is the session split by level (``unit``): trials of one session and level share a starvation vial and a
+    clock time, so they are not independent and are never shuffled apart. The unit -> level labels are permuted
+    *within each stratum* (the date), so a date effect shared by the sessions of one date cannot produce a trend;
+    ``strata=None`` is the unstratified session permutation. Two-sided: ``|rho_perm| >= |rho_obs| - 1e-12``.
+    When every distinct assignment can be enumerated (``<= exact_limit``) ``p`` is the exact share of them and
+    ``p_min = 1 / n_distinct``; otherwise it is Monte Carlo, ``p = (1 + k) / (1 + n_perm)``. ``p`` can never be
+    below ``p_min``. In T1 this p is exploratory (user decision D2): the series has no confirmatory test.
+    """
+    x = np.asarray(values, dtype=float)
+    h = np.asarray(hours)
+    u = np.asarray(units).astype(str)
+    st = np.full(x.shape, "all", dtype=object) if strata is None else np.asarray(strata).astype(str)
+    if not (x.shape == h.shape == u.shape == st.shape):
+        raise ValueError("values, hours, units and strata must have one entry per trial")
+    keep = np.isfinite(x)
+    x, h, u, st = x[keep], h[keep], u[keep], st[keep]
+    frame = pd.DataFrame(dict(h=h, u=u, s=st))
+    nl = frame.groupby("u")["h"].nunique()
+    if (nl > 1).any():
+        raise ValueError(f"unit {nl[nl > 1].index[0]!r} has two levels")
+    ns = frame.groupby("u")["s"].nunique()
+    if (ns > 1).any():
+        raise ValueError(f"unit {ns[ns > 1].index[0]!r} spans two strata")
+    levels = np.unique(h)
+    out = dict(rho=np.nan, p=np.nan, exact=False, n_distinct=0, p_min=np.nan, n_trials=int(x.size),
+               n_units=int(nl.size), n_strata_mixed=0, levels=tuple(levels.tolist()))
+    if levels.size < 2:
+        return out
+    unit_ids, unit_idx = np.unique(u, return_inverse=True)
+    sizes = np.bincount(unit_idx).astype(float)
+    first = pd.Series(np.arange(x.size)).groupby(unit_idx).first().to_numpy()
+    unit_level = np.searchsorted(levels, h[first])                                  # (U,) index into levels
+    unit_stratum = st[first]
+    strata_names = sorted(set(unit_stratum.tolist()))
+    members = [np.flatnonzero(unit_stratum == s) for s in strata_names]
+    out["n_strata_mixed"] = int(sum(len(set(unit_level[m].tolist())) >= 2 for m in members))
+    rv = _st.rankdata(x)
+    rv = rv - rv.mean()
+    obs = float(_rhos(rv, unit_idx, sizes, unit_level[None, :], levels)[0])
+    out["rho"] = float(_st.spearmanr(x, h)[0])
+    n_distinct = distinct_assignments(pd.Series(unit_level, index=unit_ids),
+                                      pd.Series(unit_stratum, index=unit_ids))
+    out["n_distinct"] = n_distinct
+    thr = abs(obs) - 1e-12
+    if n_distinct <= exact_limit:
+        per = [np.array(list(_multiset_perms(tuple(unit_level[m].tolist()))), dtype=np.int64).reshape(-1, len(m))
+               for m in members]
+        shape = tuple(len(p) for p in per)
+        hit = 0
+        for a in range(0, n_distinct, _CHUNK):
+            flat = np.arange(a, min(a + _CHUNK, n_distinct))
+            sub = np.unravel_index(flat, shape)
+            assign = np.empty((flat.size, unit_level.size), dtype=np.int64)
+            for m, p, ix in zip(members, per, sub):
+                assign[:, m] = p[ix]
+            hit += int((np.abs(_rhos(rv, unit_idx, sizes, assign, levels)) >= thr).sum())
+        out.update(exact=True, p=hit / n_distinct, p_min=1.0 / n_distinct)
+    else:
+        rng = np.random.default_rng(seed)
+        assign = np.empty((n_perm, unit_level.size), dtype=np.int64)
+        for m in members:
+            assign[:, m] = rng.permuted(np.tile(unit_level[m], (n_perm, 1)), axis=1)
+        hit = 0
+        for a in range(0, n_perm, _CHUNK):
+            hit += int((np.abs(_rhos(rv, unit_idx, sizes, assign[a:a + _CHUNK], levels)) >= thr).sum())
+        out.update(exact=False, p=(1 + hit) / (1 + n_perm), p_min=1.0 / (1 + n_perm))
+    return out
+
+
+def trend_ci(values, hours, flies, *, n_boot: int = 2000, seed: int = 0, level: float = 0.95) -> tuple[float, float]:
+    """Descriptive interval of the Spearman trend (D2): flies are resampled within their level (``fs.hier_counts``),
+    so every replicate keeps every level. Replicate rho is the Spearman rho of the values and hours repeated
+    ``C[b]`` times (weighted average ranks, vectorised). It ignores session and date clustering: it is a description
+    of the spread over flies, not a test."""
+    x = np.asarray(values, dtype=float)
+    h = np.asarray(hours)
+    fl = np.asarray(flies)
+    keep = np.isfinite(x)
+    x, h, fl = x[keep], h[keep], fl[keep]
+    levels = np.unique(h)
+    if levels.size < 2:
+        return (np.nan, np.nan)
+    C = np.zeros((n_boot, x.size), dtype=np.int64)
+    for k, lv in enumerate(levels):
+        idx = np.flatnonzero(h == lv)
+        C[:, idx] = fs.hier_counts(fl[idx], n_boot=n_boot, seed=seed + k)
+
+    def wranks(codes: np.ndarray) -> np.ndarray:
+        """Weighted average rank of each trial under the weights C[b]; ties (equal codes) share their rank."""
+        order = np.argsort(codes, kind="stable")
+        sc = codes[order]
+        starts = np.flatnonzero(np.r_[True, sc[1:] != sc[:-1]])
+        gid = np.empty(x.size, dtype=np.int64)
+        gid[order] = np.repeat(np.arange(starts.size), np.diff(np.r_[starts, x.size]))
+        W = np.add.reduceat(C[:, order], starts, axis=1).astype(float)           # (B, G) weight of each tie group
+        rank_g = np.cumsum(W, axis=1) - W + (W + 1.0) / 2.0
+        return rank_g[:, gid]
+
+    rv, rh = wranks(x), wranks(np.searchsorted(levels, h))
+    w = C.astype(float)
+    sw = w.sum(axis=1, keepdims=True)
+    rv = rv - (w * rv).sum(axis=1, keepdims=True) / sw
+    rh = rh - (w * rh).sum(axis=1, keepdims=True) / sw
+    with np.errstate(invalid="ignore", divide="ignore"):
+        rho = (w * rv * rh).sum(axis=1) / np.sqrt((w * rv ** 2).sum(axis=1) * (w * rh ** 2).sum(axis=1))
+    if not np.isfinite(rho).any():
+        return (np.nan, np.nan)
+    a = 50.0 * (1.0 - level)
+    lo, hi = np.nanpercentile(rho, [a, 100.0 - a])
+    return float(lo), float(hi)
+
+
+# --------------------------------------------------------------------------------------- simulation / calibration
+
+
+def simulate_series(*, beta=0.0, date_sd=1.0, confound=0.0, fly_sd=0.5, n_flies=8, n_trials=7, seed=0) -> pd.DataFrame:
+    """The October layout in miniature: dates d1..d6, 3 sessions each, one per level (d1-d3: 1, 6, 12 h; d4-d6:
+    18, 24, 30 h). ``value = beta * hours / 30 + date effect + fly effect + N(0, 1)``; date effect
+    ``N(0, date_sd) + confound * (date in d4-d6)``; fly effect ``N(0, fly_sd)``."""
+    rng = np.random.default_rng(seed)
+    rows = []
+    for k in range(1, 7):
+        date = f"d{k}"
+        dfx = rng.normal(0, date_sd) + (confound if k >= 4 else 0.0)
+        for j in range(1, 4):
+            hrs = (1, 6, 12, 18, 24, 30)[(3 if k >= 4 else 0) + j - 1]
+            unit = f"{date}|s{j}"
+            fe = rng.normal(0, fly_sd, n_flies)
+            for f in range(n_flies):
+                vals = beta * hrs / 30 + dfx + fe[f] + rng.normal(0, 1, n_trials)
+                rows.extend((v, hrs, unit, date, f"{unit}|f{f}") for v in vals)
+    return pd.DataFrame(rows, columns=["value", "hours", "unit", "date", "fly_id"])
+
+
+def calibrate(*, n_sims: int, beta=0.0, confound=0.0, date_sd=1.0, n_perm=199, seed=0) -> dict:
+    """Rejection rates (p < 0.05) of the date-stratified and the unstratified permutation over simulated series."""
+    rej = {"strat": 0, "unstrat": 0}
+    for s in range(n_sims):
+        d = simulate_series(beta=beta, date_sd=date_sd, confound=confound, seed=seed + s)
+        a = stratified_trend_test(d["value"], d["hours"], d["unit"], d["date"], n_perm=n_perm, seed=seed + s)
+        b = stratified_trend_test(d["value"], d["hours"], d["unit"], None, n_perm=n_perm, seed=seed + s)
+        rej["strat"] += a["p"] < 0.05
+        rej["unstrat"] += b["p"] < 0.05
+    return dict(beta=beta, confound=confound, date_sd=date_sd, n_sims=n_sims, n_perm=n_perm,
+                reject_stratified=rej["strat"] / n_sims, reject_unstratified=rej["unstrat"] / n_sims)
