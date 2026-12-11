@@ -335,3 +335,90 @@ def test_jitter_null_observed_matches_pair_events():
     p = ll.pair_events(ev)
     want = np.mean(p.kept & (p.lag_s.abs() <= ll.SYNC_S))
     assert ll.jitter_null(per, mv, n_jitter=50)["obs_sync"] == pytest.approx(want)
+
+
+# ---------------------------------------------------------------- estimator B (Task 5)
+def test_batch_lagged_corr_matches_lagged_corr_with_nans():   # Review Focus 1
+    rng = np.random.default_rng(0)
+    X, Y = rng.normal(size=(6, 300)), rng.normal(size=(6, 300))
+    Y[:, 5:] += 0.8 * X[:, :-5]
+    X[rng.random(X.shape) < 0.1] = np.nan
+    Y[rng.random(Y.shape) < 0.1] = np.nan
+    X[5] = 1.0                                                  # constant row -> NaN
+    lags, R = ll.batch_lagged_corr(X, Y, 12)
+    for i in range(6):
+        np.testing.assert_allclose(R[i], ap.lagged_corr(X[i], Y[i], 12)[1], equal_nan=True, atol=1e-12)
+    assert lags[np.nanargmax(R[0])] == 5 and np.isnan(R[5]).all()
+
+
+def test_prewhiten_pair_whitens_and_keeps_the_shift():
+    rng = np.random.default_rng(1)
+    e = rng.normal(size=(20, 2000))
+    x = np.zeros_like(e)
+    for k in range(2, 2000):
+        x[:, k] = 1.2 * x[:, k - 1] - 0.4 * x[:, k - 2] + e[:, k]
+    y = np.roll(x, 3, axis=1) + 0.3 * rng.normal(size=x.shape)    # y lags x by 3 samples
+    xw, yw = ll.prewhiten_pair(x, y)
+    assert np.isnan(xw[:, :ll.AR_ORDER]).all()
+    _, acf = ll.batch_lagged_corr(xw, xw, 3)
+    assert np.nanmax(np.abs(acf[:, 4:])) < 0.1                    # lags 1..3 whitened
+    lags, R = ll.batch_lagged_corr(xw, yw, 10)
+    assert lags[np.nanargmax(np.nanmean(R, 0))] == 3
+
+
+def test_parabolic_peak_subframe_edge_and_nan():             # Review Focus 1
+    lags = np.arange(-5, 6)
+    R = np.vstack([-(lags - 1.3) ** 2, lags.astype(float), np.full(11, np.nan)])
+    p = ll.parabolic_peak(R, lags)
+    assert p.loc[0, "peak_lag"] == pytest.approx(1.3) and not p.loc[0, "edge"]
+    assert p.loc[1, "peak_lag"] == 5 and p.loc[1, "edge"]
+    assert np.isnan(p.loc[2, "peak_lag"]) and not p.loc[2, "edge"]
+
+
+def _strata(n_fly, per_fly, odor="o"):
+    return pd.DataFrame(dict(fly_id=np.repeat([f"f{i}" for i in range(n_fly)], per_fly),
+                             cohort="x", phase="testing", odor=odor))
+
+
+def test_null_partners_other_fly_same_stratum_or_minus_one():  # Review Focus 4
+    tr = pd.DataFrame(dict(fly_id=["a", "a", "b", "b", "c", "c"], cohort="x", phase="testing",
+                           odor=["o1", "o2", "o1", "o2", "o3", "o3"]))
+    P = ll.null_partners(tr, n_null=5)
+    assert P.shape == (5, 6) and (P[:, 4:] == -1).all()           # o3 has one fly only
+    for d in range(5):
+        for i in range(4):
+            j = P[d, i]
+            assert tr.fly_id[j] != tr.fly_id[i] and tr.odor[j] == tr.odor[i]
+    R = ll.correlograms(np.ones((6, 1800)), np.ones((6, 1800)), seg=(-10, 10), partner=P[0])
+    assert np.isnan(R[4:]).all()
+
+
+def test_coupling_is_zero_under_shared_onset_locking():
+    rng = np.random.default_rng(2)
+    tr = _strata(16, 4)
+    bump = lambda c: np.exp(-0.5 * ((cd.T - c) / 0.3) ** 2)       # noqa: E731
+    per = 3 * bump(0.5)[None] + rng.normal(0, 0.5, (64, 1800))   # both locked to odor onset,
+    abd = 3 * bump(0.9)[None] + rng.normal(0, 0.5, (64, 1800))   # no within-trial coupling
+    obs = ll.correlograms(per, abd, seg=(-10, 10), prewhiten=False)
+    P = ll.null_partners(tr, n_null=10)
+    null = np.nanmean([ll.correlograms(per, abd, seg=(-10, 10), partner=P[d], prewhiten=False)
+                       for d in range(10)], 0)
+    raw_peak = np.nanmax(np.nanmean(obs, 0))
+    c = ll.pooled_curve(obs - null, tr.fly_id.to_numpy(), n_boot=300)
+    assert raw_peak > 0.05 and np.nanmax(np.abs(c["mean"])) < 0.25 * raw_peak
+
+
+def test_coupling_peak_recovers_within_trial_coupling():
+    rng = np.random.default_rng(3)
+    tr = _strata(16, 16)
+    bursts = np.zeros((256, 1800))
+    for i in range(256):
+        for c in rng.integers(50, 1750, 15):
+            bursts[i, c - 6:c + 7] += np.hanning(13)
+    per = bursts + rng.normal(0, 0.3, bursts.shape)
+    abd = np.roll(bursts, 4, axis=1) + rng.normal(0, 0.3, bursts.shape)    # abdomen 4 frames after PER
+    obs = ll.correlograms(per, abd, seg=(-10, 10))
+    null = ll.correlograms(per, abd, seg=(-10, 10), partner=ll.null_partners(tr, n_null=1)[0])
+    c = ll.pooled_curve(obs - null, tr.fly_id.to_numpy(), n_boot=300)
+    pk = ll.curve_peak(c["mean"], c["boot"], np.arange(-40, 41))
+    assert abs(pk["lag"] - 4) <= 0.25 and pk["lo"] <= pk["lag"] <= pk["hi"] and pk["hi"] - pk["lo"] < 1.0

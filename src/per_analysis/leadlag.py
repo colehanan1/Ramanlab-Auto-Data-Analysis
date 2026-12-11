@@ -15,6 +15,7 @@ from typing import Callable, Mapping
 
 import numpy as np
 import pandas as pd
+from scipy.linalg import solve_toeplitz
 from scipy.stats import rankdata
 
 from per_analysis import coupling_data as cd
@@ -471,3 +472,218 @@ def jitter_null(per: pd.DataFrame, moves: pd.DataFrame, *, n_jitter: int = N_JIT
                null_sync_hi=float(sync_hi), p_sync=float((1 + np.sum(null_sync >= obs_sync)) / (1 + n_jitter)),
                obs_median_ms=obs_med, null_median_lo_ms=float(med_lo), null_median_hi_ms=float(med_hi))
     return out
+
+
+# ------------------------------------------------------------------ estimator B
+# Per-trial cross-correlation of PER speed and abdomen speed at 40 fps.
+# r(k) = corr(PER speed[t], abdomen speed[t + k]); negative k = abdomen first.
+XC_MAX_LAG = 40
+AR_ORDER = 8
+N_NULL = 20
+SEGMENTS = {"span": (-10.0, 10.0), "before": (-10.0, 0.0), "odor10": (0.0, 10.0)}
+
+
+def batch_lagged_corr(X: np.ndarray, Y: np.ndarray, max_lag: int = XC_MAX_LAG) -> tuple[np.ndarray, np.ndarray]:
+    """Row-wise ``ap.lagged_corr``: Pearson r of X[t] and Y[t + k] on pairwise-finite samples.
+
+    Returns ``(lags, R)``, R of shape ``(N, 2 * max_lag + 1)``; a cell is NaN unless it
+    has more than 10 pairs and both variances are positive.  Loops over lags only.
+    """
+    X = np.asarray(X, dtype=float)
+    Y = np.asarray(Y, dtype=float)
+    if X.shape != Y.shape or X.ndim != 2:
+        raise ValueError("X and Y must be 2-D arrays of one shape")
+    n = X.shape[1]
+    lags = np.arange(-max_lag, max_lag + 1)
+    R = np.full((X.shape[0], len(lags)), np.nan)
+    for j, k in enumerate(lags):
+        if abs(k) >= n:
+            continue
+        x, y = (X[:, : n - k], Y[:, k:]) if k >= 0 else (X[:, -k:], Y[:, : n + k])
+        ok = np.isfinite(x) & np.isfinite(y)
+        cnt = ok.sum(1)
+        xm = np.where(ok, x, 0.0)
+        ym = np.where(ok, y, 0.0)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            mx = xm.sum(1) / cnt
+            my = ym.sum(1) / cnt
+            dx = np.where(ok, x - mx[:, None], 0.0)
+            dy = np.where(ok, y - my[:, None], 0.0)
+            sxx = (dx * dx).sum(1)
+            syy = (dy * dy).sum(1)
+            sxy = (dx * dy).sum(1)
+            r = sxy / np.sqrt(sxx * syy)
+        good = (cnt > 10) & (sxx > 0) & (syy > 0)
+        R[good, j] = np.clip(r[good], -1.0, 1.0)
+    return lags, R
+
+
+def _zscore_rows(A: np.ndarray) -> np.ndarray:
+    fin = np.isfinite(A)
+    cnt = fin.sum(1)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        m = np.where(fin, A, 0.0).sum(1) / cnt
+        d = np.where(fin, A - m[:, None], 0.0)
+        sd = np.sqrt((d * d).sum(1) / cnt)
+        z = (A - m[:, None]) / sd[:, None]
+    z[~fin] = np.nan
+    z[sd == 0] = np.nan
+    return z
+
+
+def _acf(z: np.ndarray, order: int) -> np.ndarray:
+    """Autocorrelation at lags 0..order of one z-scored row, pairwise-finite."""
+    out = np.full(order + 1, np.nan)
+    n = len(z)
+    for k in range(order + 1):
+        a, b = z[: n - k], z[k:]
+        ok = np.isfinite(a) & np.isfinite(b)
+        if ok.any():
+            out[k] = float(np.mean(a[ok] * b[ok]))
+    return out
+
+
+def prewhiten_pair(X: np.ndarray, Y: np.ndarray, *, order: int = AR_ORDER) -> tuple[np.ndarray, np.ndarray]:
+    """Whiten each (X[i], Y[i]) pair with one shared AR(order) filter.
+
+    Per row both signals are z-scored over their finite samples, the two
+    autocorrelation sequences are averaged, Yule-Walker gives phi, and
+    ``e[t] = z[t] - sum_k phi_k z[t - k]`` is applied to both.  The first ``order``
+    samples are NaN and NaN propagates.  A row with fewer than ``4 * order`` finite
+    samples in either signal, or a singular system, is all NaN.  The same filter on
+    both signals preserves a shift between them.
+    """
+    X = np.asarray(X, dtype=float)
+    Y = np.asarray(Y, dtype=float)
+    if X.shape != Y.shape or X.ndim != 2:
+        raise ValueError("X and Y must be 2-D arrays of one shape")
+    zx, zy = _zscore_rows(X), _zscore_rows(Y)
+    ex = np.full_like(zx, np.nan)
+    ey = np.full_like(zy, np.nan)
+    n = X.shape[1]
+    for i in range(X.shape[0]):
+        if np.isfinite(zx[i]).sum() < 4 * order or np.isfinite(zy[i]).sum() < 4 * order:
+            continue
+        r = 0.5 * (_acf(zx[i], order) + _acf(zy[i], order))
+        if not np.isfinite(r).all() or r[0] <= 0:
+            continue
+        r = r / r[0]
+        try:
+            phi = solve_toeplitz(r[:order], r[1:order + 1])
+        except np.linalg.LinAlgError:
+            continue
+        if not np.isfinite(phi).all():
+            continue
+        for z, e in ((zx[i], ex[i]), (zy[i], ey[i])):
+            acc = z[order:].copy()
+            for k in range(1, order + 1):
+                acc = acc - phi[k - 1] * z[order - k: n - k]
+            e[order:] = acc
+    return ex, ey
+
+
+def parabolic_peak(R: np.ndarray, lags: np.ndarray) -> pd.DataFrame:
+    """Sub-frame peak of each row of ``R``: columns ``peak_lag, peak_r, edge``.
+
+    The integer peak is the row's ``nanargmax``; an interior peak with finite
+    neighbours is refined by a parabola.  A peak at either end of the lag range has
+    ``edge=True`` and no interpolation.  An all-NaN row gives NaN, NaN, False.
+    """
+    R = np.atleast_2d(np.asarray(R, dtype=float))
+    lags = np.asarray(lags, dtype=float)
+    out = np.full((R.shape[0], 2), np.nan)
+    edge = np.zeros(R.shape[0], dtype=bool)
+    for i, row in enumerate(R):
+        if not np.isfinite(row).any():
+            continue
+        k = int(np.nanargmax(row))
+        out[i] = (lags[k], row[k])
+        if k == 0 or k == len(row) - 1:
+            edge[i] = True
+            continue
+        rm, r0, rp = row[k - 1], row[k], row[k + 1]
+        if np.isfinite(rm) and np.isfinite(rp):
+            den = rm - 2 * r0 + rp
+            if den < 0:
+                out[i, 0] = lags[k] + 0.5 * (rm - rp) / den
+    return pd.DataFrame({"peak_lag": out[:, 0], "peak_r": out[:, 1], "edge": edge})
+
+
+def segment(A: np.ndarray, seg: tuple[float, float], *, t: np.ndarray = cd.T) -> np.ndarray:
+    """The columns of ``A`` with ``seg[0] <= t < seg[1]``."""
+    t = np.asarray(t)
+    return np.asarray(A)[:, (t >= seg[0]) & (t < seg[1])]
+
+
+def correlograms(per_speed, abd_speed, *, seg, partner=None, prewhiten: bool = True,
+                 max_lag: int = XC_MAX_LAG, order: int = AR_ORDER, t: np.ndarray = cd.T) -> np.ndarray:
+    """Per-trial correlograms of PER speed (row i) with abdomen speed of trial ``partner[i]``.
+
+    ``partner=None`` pairs each trial with itself; ``partner[i] < 0`` gives a NaN row.
+    ``seg=None`` uses the whole trace.  The segment is cut first, then prewhitened.
+    """
+    P = np.asarray(per_speed, dtype=float)
+    A = np.asarray(abd_speed, dtype=float)
+    n = P.shape[0]
+    if partner is None:
+        idx = np.arange(n)
+    else:
+        idx = np.asarray(partner, dtype=int)
+        if idx.shape != (n,):
+            raise ValueError("partner must hold one index per trial")
+    valid = (idx >= 0) & (idx < A.shape[0])
+    B = np.full((n, A.shape[1]), np.nan)
+    B[valid] = A[idx[valid]]
+    if seg is not None:
+        P, B = segment(P, seg, t=t), segment(B, seg, t=t)
+    if prewhiten:
+        P, B = prewhiten_pair(P, B, order=order)
+    return batch_lagged_corr(P, B, max_lag)[1]
+
+
+def null_partners(trials: pd.DataFrame, *, n_null: int = N_NULL, by=("cohort", "phase", "odor"),
+                  seed: int = 0) -> np.ndarray:
+    """``(n_null, N)`` matched-shuffle partners: another fly, same stratum, or -1.
+
+    A stratum holding one fly gets -1; so does any partner that is out of range or
+    from the trial's own fly.
+    """
+    n = len(trials)
+    fly = trials["fly_id"].astype(str).to_numpy()
+    out = np.full((n_null, n), -1, dtype=np.int64)
+    for d in range(n_null):
+        p = np.asarray(fs.matched_shuffle_partner(trials, by=by, seed=seed + d), dtype=np.int64)
+        bad = (p < 0) | (p >= n)
+        p[bad] = -1
+        ok = p >= 0
+        same = np.zeros(n, dtype=bool)
+        same[ok] = fly[p[ok]] == fly[ok]
+        p[same] = -1
+        out[d] = p
+    return out
+
+
+def pooled_curve(R: np.ndarray, flies: np.ndarray, *, n_boot: int = N_BOOT, seed: int = 0) -> dict:
+    """Trial-pooled mean curve with a hierarchical (fly, then trial) bootstrap band."""
+    R = np.asarray(R, dtype=float)
+    flies = np.asarray(flies)
+    keep = np.isfinite(R).any(axis=1)
+    R, flies = R[keep], flies[keep]
+    if len(R) == 0:
+        nan = np.full(R.shape[1], np.nan)
+        return dict(mean=nan, boot=np.full((0, R.shape[1]), np.nan), lo=nan, hi=nan, n_trials=0, n_flies=0)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        mean = np.nanmean(R, axis=0)
+        boot = fs.hier_bootstrap(R, flies, stat=np.nanmean, n_boot=n_boot, seed=seed)
+        lo, hi = np.nanpercentile(boot, [2.5, 97.5], axis=0)
+    return dict(mean=mean, boot=boot, lo=lo, hi=hi, n_trials=int(len(R)), n_flies=int(len(np.unique(flies))))
+
+
+def curve_peak(mean: np.ndarray, boot: np.ndarray, lags: np.ndarray) -> dict:
+    """Parabolic peak of the pooled curve (frames) with a CI from the bootstrap rows' peaks."""
+    p = parabolic_peak(np.asarray(mean, dtype=float)[None], lags).iloc[0]
+    bp = parabolic_peak(boot, lags)["peak_lag"].to_numpy() if len(boot) else np.array([np.nan])
+    bp = bp[np.isfinite(bp)]
+    lo, hi = (np.percentile(bp, [2.5, 97.5]) if len(bp) else (np.nan, np.nan))
+    return dict(lag=float(p["peak_lag"]), lo=float(lo), hi=float(hi), peak_r=float(p["peak_r"]))
