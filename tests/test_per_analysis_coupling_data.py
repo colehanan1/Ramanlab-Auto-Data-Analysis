@@ -437,3 +437,15 @@ def test_build_with_a_process_pool_matches_in_process(tmp_path, monkeypatch):
     cd.build(("odor10sp",), workers=2, out_dir=out / "b")
     za, zb = np.load(out / "a" / "coupling_traces.npz"), np.load(out / "b" / "coupling_traces.npz")
     assert all(np.array_equal(za[s], zb[s], equal_nan=True) for s in cd.SIGNALS)
+
+
+def test_light_only_trials_dropped_by_the_trial_index_are_counted_in_dropped(tmp_path, monkeypatch):   # Data r2
+    rows = [dict(dataset="IAA-Odor10sP-Training-24-1", fly="november_24_batch_1", fly_number=1,
+                 trial_label=lab, **kw)
+            for lab, kw in (("testing_1_isoamylacetate-1", {}), ("testing_2_lightonly", {"trial_light_on_s": 30.0}),
+                            ("testing_3_LightOnly", {"trial_light_on_s": 30.0}))]
+    fx.patch_sources(monkeypatch, tmp_path, rows)
+    idx, _ = cd.cohort_index(cd.COHORTS["odor10sp"], window=WIN)
+    assert len(idx) == 1
+    assert idx.attrs["dropped"]["light_only_trials"] == 2          # removed before the old counter could see them
+    assert idx.attrs["dropped"]["light_trials"] == 0

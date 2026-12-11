@@ -133,10 +133,17 @@ def drop_light_only(idx: pd.DataFrame) -> pd.DataFrame:
 
 
 def trial_index(roster: pd.DataFrame, phases: Sequence[str] = ("testing",), *,
-                include_frozen: bool = False) -> pd.DataFrame:
-    """Roster flies x their trials (from the wide parquets) with the distances parquet path."""
+                include_frozen: bool = False, stats: dict | None = None) -> pd.DataFrame:
+    """Roster flies x their trials (from the wide parquets) with the distances parquet path.
+
+    ``stats``, when given, receives ``light_only_trials``: the roster flies' light-only rows removed here.
+    """
     idx = index_from_wide(load_wide(phases, roster["dataset"].unique()), include_frozen=include_frozen)
-    idx = drop_light_only(idx[idx["fly_id"].isin(roster["fly_id"])])
+    idx = idx[idx["fly_id"].isin(roster["fly_id"])]
+    kept = drop_light_only(idx)
+    if stats is not None:
+        stats["light_only_trials"] = int(len(idx) - len(kept))
+    idx = kept
     extra = [c for c in ("session_start", "first_pretest", "start_hour", "in_window") if c in roster]
     idx = idx.merge(roster[["fly_id", *extra]], on="fly_id", how="left")
     idx["distances_path"] = [distances_path(d, b, ph, int(n), f) for d, b, ph, n, f in

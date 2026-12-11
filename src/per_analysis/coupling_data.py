@@ -332,7 +332,7 @@ def cohort_index(cohort: Cohort, *, window: tuple, flagged_csv: Path | None = No
     Returns ``(index, report)``. The report has one row per dataset with the flies the day window keeps;
     ``index.attrs["dropped"]`` counts what each filter removed.
     """
-    dropped = dict(batch_regex_flies=0, excluded_batch_flies=0, no_geometry_flies=0, light_trials=0,
+    dropped = dict(batch_regex_flies=0, excluded_batch_flies=0, no_geometry_flies=0, light_only_trials=0, light_trials=0,
                    no_distances_trials=0, no_odor_onset_trials=0)
     roster = td.load_roster(cohort.datasets, flagged_csv=flagged_csv, phases=cohort.phases,
                             include_frozen=cohort.include_frozen)
@@ -365,7 +365,7 @@ def cohort_index(cohort: Cohort, *, window: tuple, flagged_csv: Path | None = No
     report = report.reset_index()[["cohort", "dataset", "n_flies_all", "n_flies_in_window", "n_removed",
                                    "pct_removed", "over_30pct"]]
 
-    idx = td.trial_index(roster, phases=cohort.phases, include_frozen=cohort.include_frozen)
+    idx = td.trial_index(roster, phases=cohort.phases, include_frozen=cohort.include_frozen, stats=dropped)
     lit = idx["light_on_s"].notna()
     dropped["light_trials"] = int(lit.sum())
     idx = idx[~lit]

@@ -363,3 +363,23 @@ def test_window_info_row_compares_window_objects_without_iterating_them():
     row = cli.window_info_row()
     assert row["check"] == "info J2 window" and row["gating"] is False and row["passed"] is True
     assert row["observed"] in ("True", "False") and "09:40" in row["detail"]
+
+
+def test_plot_qc_legend_uses_the_colours_of_the_marks_and_reserves_grey_for_underpowered(tmp_path, monkeypatch):   # Data r2
+    from matplotlib.colors import to_hex
+    shown = []
+    monkeypatch.setattr(qc.fs, "save", lambda fig, path: shown.append(fig) or path)
+    tr = _plot_trials()
+    qc.plot_qc(qc.qc_counts(tr), tmp_path / "qc.png", totals=qc.qc_totals(tr))
+    leg = shown[0].legends[0]
+    swatches = []
+    for h in leg.legend_handles if hasattr(leg, "legend_handles") else leg.legendHandles:
+        swatches += list(h) if isinstance(h, tuple) else [h]
+    legend_cols = {to_hex(p.get_facecolor()[:3]) for p in swatches}
+    bar_cols = {to_hex(p.get_facecolor()[:3]) for ax in shown[0].axes for p in ax.patches}
+    assert to_hex(qc.fs.TEXT) not in legend_cols and "#adadad" not in legend_cols       # no neutral key swatch
+    assert legend_cols - {to_hex(qc.fs.NULL)} <= bar_cols                              # every other swatch is on a bar
+    texts = [t.get_text() for t in leg.get_texts()]
+    assert sum(to_hex(p.get_facecolor()[:3]) == to_hex(qc.fs.NULL) for p in swatches) == 1
+    assert any(t.startswith("underpowered") for t in texts)
+    assert "all trials" in leg.get_title().get_text() and "abdomen tracking" in leg.get_title().get_text()

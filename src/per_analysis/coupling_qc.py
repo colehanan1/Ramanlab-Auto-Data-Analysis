@@ -437,10 +437,14 @@ def plot_qc(counts: pd.DataFrame, path, *, totals: pd.DataFrame | None = None, d
                 labels.append((ax, float(r["n_trials"]), lab))
             ax.set_yticks(range(len(odors)), [cd.ODOR_LABELS.get(o, o) for o in odors], fontsize=fs.FONT_MIN)
             ax.set_ylim(len(odors) - 0.5, -0.5)                       # first odor on top; every tick inside
-    handles = [Patch(facecolor=fs.TEXT, alpha=0.35, label="all trials (light)"),
-               Patch(facecolor=fs.TEXT, label="trials with abdomen tracking (solid)")]
-    if counts["underpowered"].astype(bool).any():
-        handles.append(Patch(facecolor=fs.NULL, label="underpowered (grey)"))
+    from matplotlib.legend_handler import HandlerTuple
+    # the key is drawn in the marks' own colours: per cohort a light (all trials) + solid (abdomen) pair; grey is
+    # only ever "underpowered" (fs.NULL), as on the bars
+    handles = [(Patch(facecolor=fs.GROUP.get(c, fs.CATEGORICAL[0]), alpha=0.35),
+                Patch(facecolor=fs.GROUP.get(c, fs.CATEGORICAL[0]))) for c in cohorts]
+    names = [cd.COHORTS[c].label if c in cd.COHORTS else c for c in cohorts]
+    handles.append(Patch(facecolor=fs.NULL))
+    names.append(f"underpowered (< {FLY_FLOOR} flies or < {TRIAL_FLOOR} trials with abdomen)")
     every = tot.get(("all", "all"))
     n_txt = (f"n = {int(every.n_trials)} trials ({int(every.n_trials_abdomen)} with abdomen tracking) from "
              f"{int(every.n_flies)} flies." if every is not None else
@@ -455,8 +459,10 @@ def plot_qc(counts: pd.DataFrame, path, *, totals: pd.DataFrame | None = None, d
     fs.figure_header(fig, qc_title(counts), sub)
     h = fig.get_figheight()
     y_leg = 0.945 - 0.55 / h                                          # just under the 3-line subtitle
-    fig.legend(handles=handles, loc="upper right", bbox_to_anchor=(0.995, y_leg), ncol=len(handles),
-               frameon=False, fontsize=fs.FONT_MIN)
+    fig.legend(handles=handles, labels=names, loc="upper right", bbox_to_anchor=(0.995, y_leg), ncol=len(handles),
+               frameon=False, fontsize=fs.FONT_MIN, handler_map={tuple: HandlerTuple(ndivide=None, pad=0)},
+               title="light tint = all trials, full colour = trials with abdomen tracking",
+               title_fontsize=fs.FONT_MIN)
     fig.tight_layout(rect=(0, 0, 1, y_leg - 0.35 / h))
     fig.canvas.draw()                                                 # widen the shared x-axis so labels fit
     rend = fig.canvas.get_renderer()
