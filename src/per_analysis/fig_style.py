@@ -73,7 +73,7 @@ def figure_header(fig, title: str, subtitle: str, *, width: int = 150) -> None:
 def shade_odor(ax, odor_s: float, label: bool = True):
     patch = ax.axvspan(0, odor_s, color=ODOR_SHADE, lw=0, zorder=0)
     if label:
-        ax.text(0.01, 0.98, "odor", transform=ax.transAxes, ha="left", va="top",
+        ax.text(0.0, 0.98, "odor", transform=ax.get_xaxis_transform(), ha="left", va="top",
                 fontsize=FONT_MIN, color=TEXT2)
     return patch
 
