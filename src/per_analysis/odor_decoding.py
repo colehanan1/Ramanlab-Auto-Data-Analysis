@@ -662,3 +662,87 @@ def perm_null(X: np.ndarray, y: np.ndarray, fold_ids: np.ndarray, model: str, *,
         if ex is not None:
             ex.shutdown()
     return _stack(done, names)
+
+
+# ---- leakage controls, time-resolved decoding and held-out evaluation (Task 7) -------------------------
+REQUIRED_CONTROLS = ("pre_both_logistic", "pre_per_logistic", "pre_abdomen_logistic", "position_logistic",
+                     "position_protocol_logistic", "batch_logistic", "batch_position_logistic",
+                     "both_binned_logistic_batchcv", "pre_both_logistic_batchcv",
+                     "both_binned_logistic_vs_position_null")
+
+
+def assert_leakage_controls(table: pd.DataFrame) -> None:
+    """Raise AssertionError naming any required control that is missing or has a NaN ``ba``.
+
+    With a ``sensitivity_set`` column the check runs per set and the message starts with the set."""
+    if "sensitivity_set" in table.columns:
+        parts = [(str(s), g) for s, g in table.groupby("sensitivity_set", sort=False)]
+    else:
+        parts = [(None, table)]
+    problems = []
+    for name, part in parts:
+        ba = part.groupby("variant")["ba"].apply(lambda v: bool(np.isfinite(v.astype(float)).any()))
+        bad = [c for c in REQUIRED_CONTROLS if c not in ba.index or not ba[c]]
+        if bad:
+            problems.append((f"{name}: " if name is not None else "") + f"leakage controls missing or NaN: {', '.join(bad)}")
+    assert not problems, "; ".join(problems)
+
+
+def time_resolved(X: np.ndarray, names: Sequence[str], y: np.ndarray, groups: np.ndarray, fold_ids: np.ndarray, *,
+                  n_classes: int, signals: Sequence[str], windows: Sequence[tuple[float, float]] | None = None,
+                  model: str = "logistic", C: float = C_PRIMARY, n_boot: int = 500, n_perm: int = 0,
+                  checkpoint_dir=None, label: str = "tr", workers: int = 1, seed: int = 0) -> pd.DataFrame:
+    """Decode from each sliding window of ``X`` (baseline-free bins over the whole range), same folds throughout.
+
+    One row per window: start_s, end_s, center_s, ba, ba_lo, ba_hi; with ``n_perm`` > 0 also the
+    within-fly null's median / 2.5 / 97.5 percentiles (checkpointed per window under ``checkpoint_dir``)."""
+    from pathlib import Path
+    X = np.asarray(X, dtype=float)
+    y = np.asarray(y).astype(int)
+    wins = tr_windows() if windows is None else list(windows)
+    rows = []
+    for i, win in enumerate(wins):
+        cols = select_columns(names, signals, win)
+        if len(cols) == 0:
+            raise ValueError(f"no columns for signals {tuple(signals)} in window {win}")
+        Xw = X[:, cols]
+        P = oof_proba(Xw, y, fold_ids, model, n_classes=n_classes, C=C, seed=seed)
+        m = decoder_metrics(y, P, n_classes)
+        lo, hi = interval(boot_metric(y, P, groups, what="ba", n_classes=n_classes, n_boot=n_boot, seed=seed))
+        row = {"start_s": win[0], "end_s": win[1], "center_s": (win[0] + win[1]) / 2, "ba": m["ba"],
+               "ba_lo": float(lo), "ba_hi": float(hi)}
+        if n_perm > 0:
+            ck = None if checkpoint_dir is None else Path(checkpoint_dir) / f"perm_{label}_{i:02d}.npz"
+            null = perm_null(Xw, y, fold_ids, model, blocks=groups, n_classes=n_classes, n_perm=n_perm, seed=seed,
+                             C=C, checkpoint=ck, workers=workers, label=f"{label}[{i}]")
+            nl, nh = np.percentile(null["ba"], [2.5, 97.5])
+            row.update(null_median=float(np.median(null["ba"])), null_lo=float(nl), null_hi=float(nh), n_perm=n_perm)
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def heldout_eval(X_train: np.ndarray, y_train: np.ndarray, X_test: np.ndarray, y_test: np.ndarray,
+                 groups_test: np.ndarray, *, n_classes: int, model: str = "logistic", C: float = C_PRIMARY,
+                 n_perm: int = 1000, n_boot: int = 2000, seed: int = 0) -> dict:
+    """Fit once on the training trials, score a population never trained on (3Oct July).
+
+    Null: the test labels permuted within test fly against the fixed predictions; interval: fly bootstrap."""
+    y_train = np.asarray(y_train).astype(int)
+    y_test = np.asarray(y_test).astype(int)
+    P = _fit_predict(model, np.asarray(X_train, float), y_train, np.asarray(X_test, float), n_classes=n_classes,
+                     C=C, seed=seed, n_jobs=1)
+    pred = P.argmax(axis=1)
+    ba = balanced_accuracy(y_test, pred, n_classes)
+    rng = np.random.default_rng([seed, 7919])
+    null = np.array([balanced_accuracy(permute_within(y_test, groups_test, rng), pred, n_classes)
+                     for _ in range(n_perm)], dtype=float)
+    lo, hi = interval(boot_metric(y_test, P[None], groups_test, what="ba", n_classes=n_classes,
+                                  n_boot=n_boot, seed=seed))
+    nlo, nhi = np.percentile(null, [2.5, 97.5]) if n_perm else (np.nan, np.nan)
+    return {"ba": ba, "ba_lo": float(lo), "ba_hi": float(hi), "null": null,
+            "null_median": float(np.median(null)) if n_perm else float("nan"),
+            "null_lo": float(nlo), "null_hi": float(nhi),
+            "p": perm_p(ba, null) if n_perm else float("nan"),
+            "recall": recall_per_class(y_test, pred, n_classes),
+            "confusion": confusion_counts(y_test, pred, n_classes), "proba": P,
+            "n_trials": int(len(y_test)), "n_flies": int(len(pd.unique(np.asarray(groups_test))))}

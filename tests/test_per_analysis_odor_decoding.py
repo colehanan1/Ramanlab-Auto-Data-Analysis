@@ -535,3 +535,119 @@ def test_random_features_null_is_centred_on_chance_and_reports_subsets():
                      subsets={"half": np.arange(len(y)) < len(y) // 2})
     assert abs(np.median(n["ba"]) - 1 / 8) <= 0.03 and n["ba_half"].shape == (30,)
     assert n["recall"].shape == (30, 8) and n["pair_auc"].shape == (30, 8, 8)
+
+
+def _first_only(**kw):
+    """40 Odor10sP-like flies (14 batches) without the trial-9 IAA: IAA is always trial 1."""
+    trials, tr = fake_layer(n_o10=40, n_sens=0, **kw)
+    keep = ~(trials["odor"].eq("isoamylacetate-1") & trials["trial_num"].eq(9)).to_numpy()
+    tr = {k: (v if k == "t" else v[keep]) for k, v in tr.items()}
+    trials = trials[keep].reset_index(drop=True)
+    return trials, tr, trials["odor"].map(PANEL.index).to_numpy(), trials["fly_id"].to_numpy()
+
+def _run(X, y, g, *, blocks=None, units=None, n_perm=40):
+    F = od.make_folds(y, g, n_repeats=2)
+    P = od.oof_proba(X, y, F, "logistic", n_classes=8)
+    null = od.perm_null(X, y, F, "logistic", blocks=g if blocks is None else blocks, units=units, n_classes=8,
+                        n_perm=n_perm)
+    return od.decoder_metrics(y, P, 8), null, P
+
+def test_position_only_decoder_finds_the_fixed_first_odor():
+    trials, _, y, g = _first_only()
+    obs, null, _ = _run(od.onehot_matrix(od.position_values(trials))[0], y, g)
+    assert obs["recall"][0] >= 0.95 and od.perm_p(obs["ba"], null["ba"]) < 0.05
+
+def test_batch_only_decoder_sits_at_its_null_when_every_batch_gets_every_odor():
+    trials, _, y, g = _first_only()
+    obs, null, _ = _run(od.onehot_matrix(od.batch_values(trials))[0], y, g)
+    assert abs(obs["ba"] - np.median(null["ba"])) < 0.05
+
+def test_pre_odor_decoder_explains_a_session_drift_leak():
+    trials, tr, y, g = _first_only(drift=0.6)
+    oe, ne, Pe = _run(od.feature_matrix(tr, od.FAMILIES["both"])[0], y, g)
+    op, _, Pp = _run(od.pre_odor_matrix(tr, trials, od.FAMILIES["both"])[0], y, g)
+    assert od.perm_p(oe["ba"], ne["ba"]) < 0.05                       # the leak "decodes" ...
+    s = od.excess_summary(oe["ba"] - op["ba"], od.paired_diff_boot(y, Pp, Pe, g, n_classes=8, n_boot=300))
+    assert not s["beats"]                                             # ... but not beyond the pre-odor state
+
+def test_planted_odor_response_beats_the_pre_odor_decoder():
+    trials, tr, y, g = _first_only(drift=0.6, planted=1.5)
+    oe, _, Pe = _run(od.feature_matrix(tr, od.FAMILIES["both"])[0], y, g)
+    op, _, Pp = _run(od.pre_odor_matrix(tr, trials, od.FAMILIES["both"])[0], y, g)
+    s = od.excess_summary(oe["ba"] - op["ba"], od.paired_diff_boot(y, Pp, Pe, g, n_classes=8, n_boot=300))
+    assert s["beats"]
+
+def test_position_preserving_null_absorbs_a_habituation_leak():
+    trials, tr, y, g = _first_only(habituation=4.0)                   # no odor-specific response
+    X = od.feature_matrix(tr, od.FAMILIES["both"])[0]
+    obs, null_fly, _ = _run(X, y, g)
+    _, null_pos, _ = _run(X, y, g, blocks=od.position_values(trials), units=od.batch_values(trials))
+    assert od.perm_p(obs["ba"], null_fly["ba"]) < 0.05                # looks decodable ...
+    assert np.median(null_pos["ba"]) > np.percentile(null_fly["ba"], 97.5)
+    assert abs(np.median(null_pos["ba"]) - obs["ba"]) < 0.04          # ... only through the order
+
+def test_odor_specific_response_beats_the_position_preserving_null():
+    trials, tr, y, g = _first_only(habituation=4.0, planted=1.5)
+    X = od.feature_matrix(tr, od.FAMILIES["both"])[0]
+    obs, _, _ = _run(X, y, g)
+    _, null_pos, _ = _run(X, y, g, blocks=od.position_values(trials), units=od.batch_values(trials))
+    assert od.perm_p(obs["ba"], null_pos["ba"]) < 0.05
+
+def test_batch_trial_signature_leaks_through_fly_folds_but_not_whole_batch_folds():
+    trials, tr, y, g = _first_only(batch_signature=1.0)               # a shared-trial artefact, no odor signal
+    X = od.feature_matrix(tr, od.FAMILIES["both"])[0]
+    obs, null, _ = _run(X, y, g)
+    assert od.perm_p(obs["ba"], null["ba"]) < 0.05                    # batch-mates in the training folds leak it ...
+    B = od.batch_folds(od.batch_values(trials))
+    ob = od.decoder_metrics(y, od.oof_proba(X, y, B, "logistic", n_classes=8), 8)
+    nb = od.perm_null(X, y, B, "logistic", blocks=g, n_classes=8, n_perm=40)
+    assert abs(ob["ba"] - np.median(nb["ba"])) < 0.05                 # ... whole batches held out: at its null
+    _, pos, _ = _run(X, y, g, blocks=od.position_values(trials), units=od.batch_values(trials))
+    assert od.perm_p(obs["ba"], pos["ba"]) > 0.05                     # the batch-consistent null absorbs it too
+    ceiling, _, _ = _run(od.onehot_matrix(od.position_values(trials, by="batch_trial"))[0], y, g, n_perm=1)
+    assert ceiling["ba"] > 0.8                                        # the leak ceiling: which trial of which video
+
+def test_assert_leakage_controls_requires_every_control_row_in_every_set():
+    t = pd.DataFrame({"variant": list(od.REQUIRED_CONTROLS), "ba": 0.2})
+    od.assert_leakage_controls(t)
+    with pytest.raises(AssertionError, match="batch_logistic"):
+        od.assert_leakage_controls(t[t["variant"] != "batch_logistic"])
+    sets = pd.concat([t.assign(sensitivity_set=s) for s in ("pre", "post")], ignore_index=True)
+    od.assert_leakage_controls(sets)
+    gap = sets["sensitivity_set"].eq("post") & sets["variant"].eq("both_binned_logistic_batchcv")
+    with pytest.raises(AssertionError, match="post.*both_binned_logistic_batchcv"):
+        od.assert_leakage_controls(sets[~gap])
+    t.loc[0, "ba"] = np.nan
+    with pytest.raises(AssertionError):
+        od.assert_leakage_controls(t)
+
+def test_time_resolved_accuracy_rises_only_after_the_planted_onset(tmp_path):
+    _, tr, y, g = _first_only(planted=1.5)                            # response 0.5-3.0 s after onset
+    X, names = od.feature_matrix(tr, od.FAMILIES["both"], od.TR_RANGE, baseline=None)
+    F = od.make_folds(y, g, n_repeats=2)
+    out = od.time_resolved(X, names, y, g, F, n_classes=8, signals=od.FAMILIES["both"], n_boot=100)
+    assert list(out.columns[:6]) == ["start_s", "end_s", "center_s", "ba", "ba_lo", "ba_hi"] and len(out) == 29
+    assert out.loc[out["end_s"] <= 0, "ba"].max() < 0.25
+    assert out.loc[out["center_s"].between(1.0, 2.5), "ba"].min() > 0.6
+    nul = od.time_resolved(X, names, y, g, F, n_classes=8, signals=od.FAMILIES["both"], windows=od.tr_windows()[:2],
+                           n_boot=50, n_perm=5, checkpoint_dir=tmp_path)
+    assert {"null_median", "null_lo", "null_hi", "n_perm"} <= set(nul.columns)
+
+def test_heldout_eval_transfers_a_shared_signal_on_the_seven_shared_odors():
+    trials, tr = fake_layer(n_o10=20, n_sens=12, n_3oct=30, planted=1.5)
+    X = od.feature_matrix(tr, od.FAMILIES["both"])[0]
+    shared = od.shared_classes(od.class_order(trials.loc[trials["cohort"] != "3oct_july", "odor"], PANEL),
+                               trials.loc[trials["cohort"] == "3oct_july", "odor"], PANEL)
+    assert shared == PANEL[:7]                                        # every panel odor but paraffin; IAA shared (F1)
+    ok = np.ones(len(trials), bool)
+    a, _ = od.select_decoding_trials(trials, ok, shared)
+    b, _ = od.select_decoding_trials(trials, ok, shared, cohorts=("3oct_july",))
+    assert "isoamylacetate-1" in set(b["odor"]) and "paraffinoil-100" not in set(a["odor"])
+    args = (a["y"].to_numpy(),)
+    r = od.heldout_eval(X[a["row"]], *args, X[b["row"]], b["y"].to_numpy(), b["fly_id"].to_numpy(),
+                        n_classes=7, n_perm=200, n_boot=200)
+    assert r["ba"] > 0.5 and r["p"] < 0.05 and r["n_flies"] == 30 and r["confusion"].shape == (7, 7)
+    Xn = np.random.default_rng(1).normal(size=(len(b), X.shape[1]))
+    r0 = od.heldout_eval(X[a["row"]], *args, Xn, b["y"].to_numpy(), b["fly_id"].to_numpy(),
+                         n_classes=7, n_perm=200, n_boot=200)
+    assert abs(r0["ba"] - 1 / 7) < 0.08 and abs(r0["null_median"] - 1 / 7) < 0.05
