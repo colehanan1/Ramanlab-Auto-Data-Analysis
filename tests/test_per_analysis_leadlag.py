@@ -103,3 +103,73 @@ def test_fit_onset_refuses_detector_onsets_outside_the_trace():   # Review Focus
     for det in (-25.0, -11.0, 37.0):                   # detector events span about -30..+40 s (plan 0 note 3)
         f = ll.fit_onset(y, det)
         assert not f.ok and f.reason == "insufficient_data" and np.isnan(f.onset_s)
+
+
+def _ev(rows):
+    df = pd.DataFrame(rows, columns=["trial_key", "kind", "onset_s", "onset_ref_s", "fit_ok", "direction", "window"])
+    return df.assign(event_id=np.arange(len(df)))
+
+
+def test_pair_events_nearest_onset_and_lag_sign():
+    ev = _ev([("k1", "tuck", 2.0, 2.01, True, None, "onset_0_3"),
+              ("k1", "abd_move", 1.7, 1.72, True, "down", "onset_0_3"),
+              ("k1", "abd_move", 2.6, 2.60, True, "up", "onset_0_3"),
+              ("k2", "abd_move", 2.0, 2.00, True, "up", "onset_0_3")])     # other trial: never paired
+    p = ll.pair_events(ev)
+    assert list(p.columns) == ll.PAIR_COLUMNS and len(p) == 1
+    r = p.iloc[0]
+    assert r.status == "kept" and r.kept and r.abd_direction == "down"
+    assert r.det_lag_s == pytest.approx(-0.3) and r.lag_s == pytest.approx(1.72 - 2.01)   # < 0: abdomen first
+
+
+def test_pair_events_tolerance_tie_and_failures():
+    ev = _ev([("k", "extension", 10.0, 10.0, True, None, "during"),
+              ("k", "abd_move", 11.2, 11.2, True, "up", "during"),           # 1.2 s away: no pair
+              ("k", "extension", 20.0, 20.0, True, None, "after"),
+              ("k", "abd_move", 19.5, 19.5, True, "up", "after"),            # tie at 0.5 s: earlier wins
+              ("k", "abd_move", 20.5, 20.5, False, "down", "after"),
+              ("k", "tuck", 30.0, 30.0, False, None, "after"),
+              ("k", "abd_move", 30.1, 30.1, False, "down", "after"),
+              ("k", "tuck", 25.0, 25.0, False, None, "after"),
+              ("k", "abd_move", 25.2, 25.2, True, "up", "after"),
+              ("k", "tuck", 5.0, 5.0, True, None, "after"),
+              ("k", "abd_move", 5.3, 5.3, False, "up", "after")])
+    p = ll.pair_events(ev).set_index("per_onset_s")
+    assert p.loc[10.0, "status"] == "no_abdomen_onset" and np.isnan(p.loc[10.0, "lag_s"])
+    assert p.loc[20.0, "abd_onset_s"] == 19.5 and p.loc[20.0, "status"] == "kept"
+    assert p.loc[30.0, "status"] == "both_fits_failed" and not p.loc[30.0, "kept"]
+    assert np.isnan(p.loc[30.0, "lag_s"]) and p.loc[30.0, "det_lag_s"] == pytest.approx(0.1)
+    assert p.loc[25.0, "status"] == "per_fit_failed" and p.loc[5.0, "status"] == "abd_fit_failed"
+
+
+def test_refine_events_fits_per_on_per_eu_and_moves_on_bend():
+    t = cd.T
+    tr = dict(keys=np.array(["k"]), per_eu=(-0.4 * np.clip((t - 2.0) / 0.1, 0, 1))[None],
+              abd_bend=(20.0 * np.clip((t - 1.5) / 0.4, 0, 1))[None])
+    ev = pd.DataFrame(dict(trial_key=["k", "k", "zz"], kind=["tuck", "abd_move", "tuck"], onset_s=[2.05, 1.45, 3.0]))
+    r = ll.refine_events(ev, tr)
+    assert r.loc[0, "fit_ok"] and r.loc[0, "onset_ref_s"] == pytest.approx(2.0, abs=0.1 / FPS)
+    assert r.loc[1, "fit_ok"] and r.loc[1, "onset_ref_s"] == pytest.approx(1.5, abs=0.1 / FPS)
+    assert not r.loc[2, "fit_ok"] and r.loc[2, "fit_reason"] == "no_trace"
+
+
+def test_event_counts_long_format():
+    tr = pd.DataFrame(dict(trial_key=["k1", "k2"], cohort=["odor10sp", "sensitivity"], phase="testing",
+                           group=["control", "unstarved"], fly_id=["f1", "f2"]))
+    pairs = pd.DataFrame(dict(trial_key=["k1", "k1", "k2"], kind=["tuck", "tuck", "extension"],
+                              status=["kept", "abd_fit_failed", "kept"]))
+    refined = pd.DataFrame(dict(trial_key=["k1", "k2", "k2"], kind="abd_move", fit_ok=[True, False, False],
+                                fit_reason=["", "dbic_below", "insufficient_data"]))
+    outside = pd.DataFrame(dict(trial_key=["k1", "k2"], kind=["tuck", "abd_move"], onset_s=[-25.0, 37.0]))
+    c = ll.event_counts(pairs, refined, tr, outside=outside)
+    assert list(c.columns) == ll.COUNT_COLUMNS
+
+    def n(**k):
+        return int(c.loc[np.logical_and.reduce([c[a] == b for a, b in k.items()]), "n_events"].sum())
+    assert n(cohort="odor10sp", kind="tuck", status="kept") == 1
+    assert n(cohort="odor10sp", kind="tuck", status="abd_fit_failed") == 1
+    assert n(cohort="odor10sp", kind="abd_move", status="fit_ok") == 1
+    assert n(cohort="sensitivity", kind="abd_move", status="dbic_below") == 1
+    assert n(cohort="odor10sp", kind="tuck", status=ll.OUTSIDE_TRACE) == 1          # Review Focus 2
+    assert n(cohort="sensitivity", kind="abd_move", status=ll.OUTSIDE_TRACE) == 1
+    assert ll.event_counts(pairs, refined, tr).status.ne(ll.OUTSIDE_TRACE).all()
