@@ -1,4 +1,7 @@
 """Synthetic inputs for the R phase-portrait tests."""
+import json
+import zlib
+
 import numpy as np
 import pandas as pd
 
@@ -78,3 +81,62 @@ def trials_table(*, n_flies=16, reps=2, with_3oct=False, n_flies_3oct=16):
     na = df["fly_id"].isin(firsts) & (df["phase"] == "testing") & (df["trial_num"] == 1)
     df.loc[na, ["responded", "tuck_onset"]] = pd.NA
     return df.sort_values("trial_key").reset_index(drop=True)
+
+
+FAST = ["--workers", "1", "--n-boot", "200", "--n-perm", "199", "--n-shuffle", "3"]
+
+
+def make_layer(*, with_3oct=False, n_flies=16, n_flies_3oct=16, seed=0):
+    """(trials, traces): trials_table(...) plus per_eu and abd_dist over T, float32.
+    PER = sign * b * bump(T - j) + N(0, 0.02), sign = -1 for odor10sp (a PER dip) and +1 otherwise.
+    abdomen = 0.5 + 0.8 * a * bump(T - j - lag) + N(0, 0.02). The lag is planted on responded trials only:
+    +0.2 s odor10sp (the abdomen follows: PER leads), -0.2 s sensitivity (abdomen leads); 0 on every other
+    trial and on 3Oct. a, b ~ lognormal(0, 0.3) on every trial: responders differ in timing, not in size.
+    2 % of samples are NaN. Each row draws from its own RNG seeded by (seed, crc32(trial_key)), so adding rows
+    changes no other row. (Scratch check while planning, n_boot 200 / n_perm 199: odor10sp raw area +0.137 but
+    lead -0.137, "PER leads"; Sensitivity arms lead +0.10 to +0.11, "abdomen leads"; 3Oct lead -0.022, CI
+    includes 0; responder correlograms peak at +0.200 / -0.200 s, above the 3-draw null; every primary
+    contrast p = 0.005; responder splits on lead_narea p = 0.005; 3Oct batch-level test p = 0.70.)"""
+    trials = trials_table(n_flies=n_flies, with_3oct=with_3oct, n_flies_3oct=n_flies_3oct)
+    lag_of, sign_of = {"odor10sp": 0.2, "sensitivity": -0.2}, {"odor10sp": -1.0}
+    per = np.empty((len(trials), T.size), np.float32)
+    abd = np.empty_like(per)
+    for i, row in enumerate(trials.itertuples()):
+        r = np.random.default_rng([seed, zlib.crc32(row.trial_key.encode())])
+        j = r.uniform(-0.1, 0.1)
+        a, b = r.lognormal(0, 0.3, 2)
+        lag = lag_of.get(row.cohort, 0.0) if (not pd.isna(row.responded) and bool(row.responded)) else 0.0
+        p = sign_of.get(row.cohort, 1.0) * b * bump(T - j) + r.normal(scale=0.02, size=T.size)
+        q = 0.5 + 0.8 * a * bump(T - j - lag) + r.normal(scale=0.02, size=T.size)
+        p[r.random(T.size) < 0.02] = np.nan
+        q[r.random(T.size) < 0.02] = np.nan
+        per[i], abd[i] = p, q
+    return trials, {"keys": trials["trial_key"].to_numpy(), "t": T, "per_eu": per, "abd_dist": abd}
+
+
+def install(mp, trials, traces, *, layer_dir):
+    """Point coupling_data at a synthetic layer through the MonkeyPatch mp; trials=None means no data layer.
+    The fake load_traces returns the requested rows in REVERSED key order: callers must re-order by 'keys'."""
+    from per_analysis import coupling_data as cd
+    layer_dir.mkdir(parents=True, exist_ok=True)
+    (layer_dir / "coupling_build_meta.json").write_text(json.dumps({"synthetic": True}))
+    mp.setattr(cd, "DATA_DIR", layer_dir)
+
+    def load_trials(cohorts=None):
+        if trials is None:
+            raise FileNotFoundError(layer_dir / "coupling_trials.parquet")
+        return trials.copy()
+
+    def load_traces(keys=None, signals=None):
+        pos = {k: i for i, k in enumerate(traces["keys"])}
+        idx = [pos[k] for k in (traces["keys"] if keys is None else keys)][::-1]
+        return {"keys": traces["keys"][idx], "t": traces["t"],
+                **{s: traces[s][idx] for s in (signals or ("per_eu", "abd_dist"))}}
+
+    mp.setattr(cd, "load_trials", load_trials)
+    mp.setattr(cd, "load_traces", load_traces)
+
+
+def run_cli(root, cmd, *extra):
+    from scripts.analysis import per_phase_portraits as cli   # lazy: the module tests must not need the CLI
+    return cli.main([cmd, "--root", str(root), *FAST, *extra])
