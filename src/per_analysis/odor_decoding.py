@@ -263,3 +263,79 @@ def select_columns(names: Sequence[str], signals: Sequence[str], win: tuple[floa
         if sig in signals and start.endswith("s") and win[0] - 1e-9 <= float(start[:-1]) < win[1] - 1e-9:
             out.append(i)
     return np.asarray(out, dtype=int)
+
+
+# --------------------------------------------------------------------------------------- metrics
+
+def confusion_counts(y: np.ndarray, pred: np.ndarray, n_classes: int) -> np.ndarray:
+    """(K, K) int counts, rows = true class, columns = predicted class."""
+    y = np.asarray(y, dtype=np.int64)
+    pred = np.asarray(pred, dtype=np.int64)
+    return np.bincount(y * n_classes + pred, minlength=n_classes * n_classes).reshape(n_classes, n_classes)
+
+
+def recall_per_class(y: np.ndarray, pred: np.ndarray, n_classes: int) -> np.ndarray:
+    """(K,) recall per class; NaN where the class is absent from ``y``."""
+    cm = confusion_counts(y, pred, n_classes)
+    n = cm.sum(axis=1).astype(float)
+    out = np.full(n_classes, np.nan)
+    present = n > 0
+    out[present] = np.diag(cm)[present] / n[present]
+    return out
+
+
+def balanced_accuracy(y: np.ndarray, pred: np.ndarray, n_classes: int) -> float:
+    """Mean recall over the classes present in ``y``."""
+    r = recall_per_class(y, pred, n_classes)
+    return float(np.nanmean(r)) if np.isfinite(r).any() else float("nan")
+
+
+def _auc(pos: np.ndarray, neg: np.ndarray) -> float:
+    from scipy.stats import rankdata
+    n1, n0 = len(pos), len(neg)
+    if n1 == 0 or n0 == 0:
+        return float("nan")
+    ranks = rankdata(np.concatenate([pos, neg]))          # average ranks for ties
+    u = ranks[:n1].sum() - n1 * (n1 + 1) / 2.0
+    return float(u / (n1 * n0))
+
+
+def pairwise_auc(y: np.ndarray, proba: np.ndarray, n_classes: int) -> np.ndarray:
+    """(K, K) symmetric one-vs-one AUC of p_a / (p_a + p_b) on the trials of odors a and b.
+
+    0.5 = indistinguishable; NaN on the diagonal and for pairs with an absent odor.
+    """
+    y = np.asarray(y)
+    proba = np.asarray(proba, dtype=float)
+    out = np.full((n_classes, n_classes), np.nan)
+    for a in range(n_classes):
+        for b in range(a + 1, n_classes):
+            sel = (y == a) | (y == b)
+            if not ((y == a).any() and (y == b).any()):
+                continue
+            pa, pb = proba[sel, a], proba[sel, b]
+            den = pa + pb
+            s = np.where(den > 0, pa / np.where(den > 0, den, 1.0), 0.5)
+            ys = y[sel]
+            out[a, b] = out[b, a] = _auc(s[ys == a], s[ys == b])
+    return out
+
+
+def decoder_metrics(y: np.ndarray, P: np.ndarray, n_classes: int, *,
+                    subsets: Mapping[str, np.ndarray] | None = None) -> dict:
+    """Metrics of out-of-fold probabilities ``P`` (R, n, K): BA and recall are means over repeats,
+    the confusion matrix is summed over repeats, pairwise AUC uses the repeat-mean probabilities."""
+    P = np.asarray(P, dtype=float)
+    y = np.asarray(y)
+    preds = P.argmax(axis=2)
+    out: dict = {
+        "ba": float(np.mean([balanced_accuracy(y, p, n_classes) for p in preds])),
+        "recall": np.nanmean(np.stack([recall_per_class(y, p, n_classes) for p in preds]), axis=0),
+        "pair_auc": pairwise_auc(y, P.mean(axis=0), n_classes),
+        "confusion": sum(confusion_counts(y, p, n_classes) for p in preds),
+    }
+    for name, mask in (subsets or {}).items():
+        m = np.asarray(mask, dtype=bool)
+        out[f"ba_{name}"] = (float(np.mean([balanced_accuracy(y[m], p[m], n_classes) for p in preds]))
+                             if m.any() else float("nan"))
+    return out

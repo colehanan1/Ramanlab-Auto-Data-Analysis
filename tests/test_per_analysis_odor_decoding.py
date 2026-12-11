@@ -303,3 +303,38 @@ def test_time_windows_and_column_selection():
     X, names = od.feature_matrix(tr, od.FAMILIES["both"], od.TR_RANGE, baseline=None)
     assert X.shape == (9, 7 * 30)
     assert [names[i] for i in od.select_columns(names, ("per_eu",), (0.0, 1.0))] == ["per_eu@+0.0s", "per_eu@+0.5s"]
+
+
+def test_balanced_accuracy_matches_sklearn_with_duplicates_and_a_missing_class():
+    import warnings
+    from sklearn.metrics import balanced_accuracy_score
+    rng = np.random.default_rng(3)
+    y, pred = rng.integers(0, 7, 300), rng.integers(0, 8, 300)      # class 7 never true
+    idx = rng.integers(0, 300, 300)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        want = balanced_accuracy_score(y[idx], pred[idx])
+    assert od.balanced_accuracy(y[idx], pred[idx], 8) == pytest.approx(want)
+
+
+def test_recall_and_confusion():
+    r = od.recall_per_class(np.array([0, 0, 1]), np.array([0, 1, 1]), 3)
+    assert r[0] == 0.5 and r[1] == 1.0 and np.isnan(r[2])
+    assert od.confusion_counts(np.array([0, 0, 1]), np.array([1, 1, 1]), 2).tolist() == [[0, 2], [0, 1]]
+
+
+def test_pairwise_auc_is_one_for_perfect_separation_and_half_for_ties():
+    y = np.array([0, 0, 1, 1, 2]); P = np.full((5, 3), 1 / 3)
+    assert np.allclose(od.pairwise_auc(y, P, 3)[np.triu_indices(3, 1)], 0.5)
+    P[:2] = [0.8, 0.1, 0.1]; P[2:4] = [0.1, 0.8, 0.1]
+    A = od.pairwise_auc(y, P, 3)
+    assert A[0, 1] == A[1, 0] == 1.0 and np.isnan(A[0, 0])
+
+
+def test_decoder_metrics_average_over_repeats_and_report_subsets():
+    y = np.array([0, 1, 0, 1]); P = np.zeros((2, 4, 2))
+    P[0, [0, 2], 0] = 1; P[0, [1, 3], 1] = 1                     # repeat 0: all correct
+    P[1, :, 0] = 1                                               # repeat 1: always class 0
+    m = od.decoder_metrics(y, P, 2, subsets={"first_two": np.array([1, 1, 0, 0], bool)})
+    assert m["ba"] == pytest.approx(0.75) and m["ba_first_two"] == pytest.approx(0.75)
+    assert m["confusion"].tolist() == [[4, 0], [2, 2]] and m["recall"].tolist() == [1.0, 0.5]
