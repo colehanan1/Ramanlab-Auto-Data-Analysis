@@ -77,3 +77,95 @@ def test_analyze_recomputes_a_cell_whose_rows_change(dirs, monkeypatch):
     monkeypatch.setattr(ind, "repeatability_cell", boom)
     with pytest.raises(AssertionError, match="recomputed"):
         _run("analyze", dirs)
+
+
+import matplotlib.pyplot as plt
+import matplotlib.text as mtext
+
+FIGS = ["O1_fly_by_trial_heatmap.png", "O2_caterpillar_pre_frac_moving.png", "O3_repeatability_vs_null.png",
+        "O4_starved_minus_unstarved_R.png", "O5_restlessness_vs_response.png"]
+
+
+@pytest.fixture(autouse=True)
+def _close_figures():
+    yield
+    plt.close("all")
+
+
+def _texts(fig):
+    fig.canvas.draw()
+    return [t for t in fig.findobj(mtext.Text) if t.get_visible() and t.get_text().strip()]
+
+
+def _words(fig):
+    return " ".join(" ".join(t.get_text() for t in _texts(fig)).split())
+
+
+def _contrast_on_white(rgba):
+    c = np.asarray(rgba[:3], float)
+    lin = np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
+    return 1.05 / (float(lin @ [0.2126, 0.7152, 0.0722]) + 0.05)
+
+
+@pytest.fixture(scope="module")
+def built(tmp_path_factory):
+    root = tmp_path_factory.mktemp("O")
+    d = (root / "O_individuality", root / "_data")
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(pi, "_load_inputs", lambda: make_trials_and_traces(seed=0))
+        _run("build", d); _run("analyze", d)
+    return pi.load_outputs(*d)
+
+
+def test_cohort_color_uses_fig_style_group():
+    from per_analysis import fig_style as fst
+    assert [pi.cohort_color(c) for c in ("odor10sp", "sensitivity", "3oct_july")] == [
+        fst.GROUP["odor10sp"], fst.GROUP["sensitivity"], fst.GROUP["3oct_july"]] == ["#1f6fb2", "#c4541a", "#9f003e"]
+    with pytest.raises(KeyError, match="nope"):
+        pi.cohort_color("nope")
+
+
+@pytest.mark.parametrize("name", FIGS)
+def test_figure_states_n_glue_and_the_three_sensitivity_sets_without_twin_axes(built, name):
+    fig = pi.FIGURES[name](built)
+    words = _words(fig)
+    assert "trials" in words and "flies" in words and "glue" in words
+    assert all(" ".join(label.split()) in words for label in cd.SENSITIVITY_SET_LABELS.values())   # D1
+    boxes = [tuple(np.round(ax.get_position().bounds, 4)) for ax in fig.axes]
+    assert len(boxes) == len(set(boxes))                     # no twinx / twiny
+    assert min(t.get_fontsize() for t in _texts(fig)) >= 9
+
+
+def test_heatmap_colorbar_has_its_own_axes(built):
+    fig = pi.FIGURES["O1_fly_by_trial_heatmap.png"](built)
+    assert len([ax for ax in fig.axes if "fraction" in ax.get_ylabel() + ax.get_xlabel()]) == 1
+
+
+def test_heatmap_hatches_empty_cells_and_its_ramp_starts_visible(built):
+    fig = pi.FIGURES["O1_fly_by_trial_heatmap.png"](built)
+    images = [im for ax in fig.axes for im in ax.get_images()]
+    hatched = [c for ax in fig.axes for c in ax.collections if c.get_hatch()]
+    n_empty = sum(int(np.ma.getmaskarray(im.get_array()).sum()) for im in images)
+    assert n_empty > 0 and sum(len(c.get_paths()) for c in hatched) == n_empty   # every gap is the hatch, never a ramp colour
+    assert all((im.norm.vmin, im.norm.vmax) == (0, 1) and im.cmap.name == pi.O1_RAMP.name for im in images)
+    assert _contrast_on_white(pi.O1_RAMP(0.0)) >= 1.2        # Purples(0.2) = #e2e2ef, 1.29:1 (Purples(0.15) is 1.198:1)
+    assert "no abdomen data" in _words(fig)
+
+
+def test_o3_and_o4_say_how_cohorts_are_compared(built):
+    assert "compared only in O4" in _words(pi.FIGURES["O3_repeatability_vs_null.png"](built))
+    o4 = _words(pi.FIGURES["O4_starved_minus_unstarved_R.png"](built))
+    assert "not estimable" in o4 and "after training" in o4
+
+
+def test_underpowered_set_is_greyed_and_labelled(tmp_path, monkeypatch):
+    monkeypatch.setattr(pi, "_load_inputs", lambda: make_trials_and_traces(seed=0, small_cohort="sensitivity"))
+    d = (tmp_path / "O", tmp_path / "_data"); _run("build", d); _run("analyze", d)
+    fig = pi.FIGURES["O3_repeatability_vs_null.png"](pi.load_outputs(*d))
+    assert "underpowered (n = 6 flies" in " ".join(t.get_text() for t in _texts(fig))
+
+
+def test_all_writes_every_output(dirs):
+    _run("all", dirs)
+    assert set(FIGS) | set(CSVS) <= {p.name for p in dirs[0].iterdir()}
+    assert all(p.name.startswith("O_") for p in dirs[1].iterdir())
