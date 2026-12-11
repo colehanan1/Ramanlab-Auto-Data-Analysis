@@ -1,0 +1,60 @@
+"""Which starved Training-vs-Control cohort the PER-retraction scripts analyse.
+
+Chosen by the ``PER_COHORT`` environment variable, read once at import:
+
+* ``odor10sp`` (default) -- IAA-Odor10sP-Training/Control-24-1, results in ``PER-Retractions/``.
+* ``3oct-july`` -- the July 3Oct-24-0.1 pubfig set (23 Training + 20 Control flies; July 21
+  enclosure-flagged flies out, pre-Aug-11 rig_3 batches in, no August), results in
+  ``PER-Retractions/3Oct-July/``. The fly list is an explicit roster CSV because most of these
+  rows are ``frozen`` in the production wide tables.
+
+Everything that differs between the cohorts lives here so the analysis scripts stay one code path.
+"""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from pathlib import Path
+
+PER_RETRACTIONS = Path("/home/ramanlab/Documents/cole/Results/PER-Retractions")
+
+
+@dataclass(frozen=True)
+class Cohort:
+    key: str
+    training: str                      # dataset names
+    control: str
+    label: str                         # short name used in titles / group labels ("Odor10sP")
+    results_root: Path
+    trained_odor: str                  # odor-name prefix of the trained / repeated odor
+    repeat_trials: tuple[int, int]     # testing trial numbers where that odor is presented
+    odor_s: float                      # nominal odor duration
+    reference_odor: str | None         # air/solvent control odor in the testing panel, if any
+    roster_csv: Path | None = None     # explicit fly list (dataset, batch, fly_number); None = all unflagged
+
+    @property
+    def datasets(self) -> list[str]:
+        return [self.training, self.control]
+
+
+COHORTS = {
+    "odor10sp": Cohort(
+        key="odor10sp", training="IAA-Odor10sP-Training-24-1", control="IAA-Odor10sP-Control-24-1",
+        label="Odor10sP", results_root=PER_RETRACTIONS, trained_odor="isoamyl", repeat_trials=(1, 9),
+        odor_s=10.0, reference_odor="paraffinoil-100"),
+    "3oct-july": Cohort(
+        key="3oct-july", training="3Oct-Training-24-0.1", control="3Oct-Control-24-0.1",
+        label="3Oct July", results_root=PER_RETRACTIONS / "3Oct-July", trained_odor="3-oct",
+        repeat_trials=(1, 8), odor_s=30.0, reference_odor=None,
+        roster_csv=PER_RETRACTIONS / "3Oct-July" / "_data" / "roster.csv"),
+}
+
+
+def get_cohort(key: str | None = None) -> Cohort:
+    key = (key or os.environ.get("PER_COHORT") or "odor10sp").strip().lower()
+    if key not in COHORTS:
+        raise SystemExit(f"PER_COHORT={key!r}: expected one of {sorted(COHORTS)}")
+    return COHORTS[key]
+
+
+COHORT = get_cohort()

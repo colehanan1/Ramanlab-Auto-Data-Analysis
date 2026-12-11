@@ -16,11 +16,12 @@ import numpy as np
 import pandas as pd
 
 from fbpipe.config import canon_fly_number, load_flagged_fly_exclusions
+from per_analysis.cohort import COHORT, Cohort
 from per_analysis.config import RAW_ROOTS
 
 DATA_DIR = Path("/home/ramanlab/Documents/cole/Data/CSVs-New-Opto-Flys")
 FLAGGED_CSV = DATA_DIR / "flagged-flys-truth.csv"
-RESULTS_ROOT = Path("/home/ramanlab/Documents/cole/Results/PER-Retractions")
+RESULTS_ROOT = COHORT.results_root
 WIDE = {"testing": DATA_DIR / "all_envelope_rows_wide_combined_base.parquet",
         "pretest": DATA_DIR / "all_envelope_rows_wide_combined_base_pretest.parquet",
         "training": DATA_DIR / "all_envelope_rows_wide_combined_base_training.parquet"}
@@ -44,11 +45,32 @@ def _drop_flagged(df: pd.DataFrame, flagged_csv: Path | None) -> pd.DataFrame:
     return df[[k not in excl for k in keys]]
 
 
-def index_from_wide(wide: pd.DataFrame, *, flagged_csv: Path | None = None) -> pd.DataFrame:
+def _roster_keys(cohort: Cohort) -> set[tuple[str, str, str]] | None:
+    if cohort.roster_csv is None:
+        return None
+    r = pd.read_csv(cohort.roster_csv, dtype=str)
+    return {(d, b, canon_fly_number(n)) for d, b, n in zip(r["dataset"], r["batch"], r["fly_number"])}
+
+
+def index_from_wide(wide: pd.DataFrame, *, flagged_csv: Path | None = None,
+                    cohort: Cohort = COHORT) -> pd.DataFrame:
     """One row per unflagged, unfrozen fly-trial. Orphan duplicates (same fly + phase +
-    trial number, from aborted sessions) keep the longest trace."""
-    df = wide[~wide["frozen"].fillna(False).astype(bool)].copy()
-    df = _drop_flagged(df, flagged_csv)
+    trial number, from aborted sessions) keep the longest trace.
+
+    A cohort with a roster CSV replaces both filters for its own two datasets: exactly the
+    roster flies are kept, frozen or not (the roster already encodes the flag decisions)."""
+    keys = _roster_keys(cohort)
+    if keys is None:
+        df = wide[~wide["frozen"].fillna(False).astype(bool)].copy()
+        df = _drop_flagged(df, flagged_csv)
+    else:
+        mine = wide["dataset"].isin(cohort.datasets)
+        rest = wide[~mine & ~wide["frozen"].fillna(False).astype(bool)]
+        rest = _drop_flagged(rest, flagged_csv)
+        own = wide[mine]
+        own = own[[(str(d), str(f), canon_fly_number(n)) in keys
+                   for d, f, n in zip(own["dataset"], own["fly"], own["fly_number"])]]
+        df = pd.concat([own, rest]).copy()
     parts = df["trial_label"].astype(str).str.extract(_LABEL)
     df["phase"] = parts["phase"]
     df["trial_num"] = pd.to_numeric(parts["num"], errors="coerce").astype("Int64")
