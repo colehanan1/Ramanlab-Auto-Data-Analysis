@@ -6,6 +6,7 @@ sets (user decision D1) come from ``coupling_data.sensitivity_set_mask``, read a
 """
 from __future__ import annotations
 
+import errno
 import fnmatch
 import functools
 import json
@@ -14,8 +15,10 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import warnings
+from datetime import datetime
 from fractions import Fraction
 from urllib.parse import quote
 from collections.abc import Collection, Mapping, Sequence
@@ -27,7 +30,9 @@ import numpy as np
 import pandas as pd
 
 from . import coupling_data as cd
+from . import fig_style
 from . import tuck_data
+from .local_http import GuardedHandler, GuardedServer, HTTPError
 from .abdomen_odor import bin_rows
 from .config import RAW_ROOTS
 
@@ -555,3 +560,189 @@ def video_block(data: ExplorerData, key: str) -> dict:
     with data._video_lock:
         data._video_cache[key] = out
     return out
+
+
+# --- notes, config and the server (plan S Task 4) ---------------------------------------------------------
+FLAGS = ("", "interesting", "tracking issue", "video issue", "revisit")
+MAX_NOTE_CHARS = 2000
+NOTES_COLUMNS = ("trial_key", "flag", "note", "updated")
+
+TRIAL_TITLE = "One trial: proboscis (PER) and abdomen around odor onset, with the video"
+GROUP_TITLE = "Selected trials pooled: mean PER and median abdomen around odor onset"
+DATA_RULES = "unflagged flies; no light trials; Sensitivity flies in the day window only"
+
+_HERE = Path(__file__).parent
+_NO_NOTE = {"flag": "", "note": "", "updated": ""}
+
+
+class NotesStore:
+    """Per-trial notes in one CSV. The file is the only state: every save re-reads it, changes one row and
+    writes every other row back unchanged (it is shared with other sessions, rebuilds and Phase C)."""
+
+    def __init__(self, path: Path, valid_keys: Collection[str]):
+        self.path = Path(path)
+        self.valid_keys = frozenset(valid_keys)
+        self._lock = threading.Lock()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        if not self.path.exists():
+            self._write(pd.DataFrame(columns=list(NOTES_COLUMNS)))
+
+    def _read(self) -> pd.DataFrame:
+        df = pd.read_csv(self.path, dtype=str, keep_default_na=False)
+        for c in NOTES_COLUMNS:
+            if c not in df.columns:
+                df[c] = ""
+        return df[list(NOTES_COLUMNS)]
+
+    def _write(self, df: pd.DataFrame) -> None:
+        fd, tmp = tempfile.mkstemp(dir=self.path.parent, suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", newline="", encoding="utf-8") as fh:
+                df.to_csv(fh, index=False)
+            os.replace(tmp, self.path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+
+    def all(self) -> dict:
+        df = self._read()
+        return {r.trial_key: {"flag": r.flag, "note": r.note, "updated": r.updated}
+                for r in df.itertuples(index=False)}
+
+    def get(self, key: str) -> dict:
+        return dict(self.all().get(key, _NO_NOTE))
+
+    def save(self, key: str, flag: str, note: str) -> dict:
+        if not isinstance(key, str) or not isinstance(flag, str) or not isinstance(note, str):
+            raise TypeError("key, flag and note must be strings")
+        if key not in self.valid_keys:
+            raise ValueError(f"unknown trial key {key!r}")
+        if flag not in FLAGS:
+            raise ValueError(f"unknown flag {flag!r}; expected one of {FLAGS}")
+        if len(note) > MAX_NOTE_CHARS:
+            raise ValueError(f"note longer than {MAX_NOTE_CHARS} characters")
+        with self._lock:
+            df = self._read()
+            df = df[df["trial_key"] != key]
+            row = {"flag": flag, "note": note, "updated": datetime.now().isoformat(timespec="seconds")}
+            if flag or note:
+                df = pd.concat([df, pd.DataFrame([{"trial_key": key, **row}])], ignore_index=True)
+            else:
+                row = dict(_NO_NOTE)
+            self._write(df)
+        return row
+
+
+def config_payload() -> dict:
+    colors = {"per": fig_style.PER, "abd": fig_style.ABD, "text": fig_style.TEXT, "text2": fig_style.TEXT2,
+              "null": fig_style.NULL, "odor": fig_style.ODOR_SHADE}
+    return {"colors": colors,
+            "titles": {"trial": TRIAL_TITLE, "group": GROUP_TITLE, "data_rules": DATA_RULES},
+            "signals": [s._asdict() for s in SIGNALS],
+            "window": [float(cd.T[0]), float(cd.POST_S)], "fps": cd.FPS, "flags": list(FLAGS),
+            "floor": {"min_flies": MIN_FLIES, "min_trials": MIN_TRIALS},
+            "filters": list(FILTER_FIELDS), "tuck_classes": [{"value": v, "label": l} for v, l in TUCK_CLASSES]}
+
+
+def video_file(data: ExplorerData, key: str):
+    """``(path, reason)``: the file the ``/video`` route serves, or ``(None, why not)``."""
+    blk = video_block(data, key)
+    if not blk["available"]:
+        return None, blk["reason"]
+    r = data.trials.iloc[data.row(key)]
+    roots = RAW_ROOTS if data.raw_roots is None else data.raw_roots
+    path, _ = find_video(r["dataset"], r["batch"], r["phase"], int(r["trial_num"]), roots)
+    return (path, "") if path is not None else (None, "video file vanished")
+
+
+def _one(query: Mapping, name: str) -> str | None:
+    v = query.get(name)
+    return v[0] if v else None
+
+
+class ExplorerHandler(GuardedHandler):
+    def _send(self, obj, status: int = 200) -> None:
+        self.send_json(status, json_safe(obj))
+
+    def route_get(self, path: str, query: dict) -> None:
+        srv = self.server
+        data, notes = srv.explorer, srv.notes
+        if path == "/":
+            self.send_html((_HERE / "explorer.html").read_bytes())
+        elif path == "/static/explorer_core.js":
+            self.send_file(_HERE / "explorer_core.js", "application/javascript; charset=utf-8")
+        elif path == "/api/config":
+            self._send(config_payload())
+        elif path == "/api/facets":
+            self._send(facets(data, notes.all()))
+        elif path == "/api/trials":
+            note_rows = notes.all()
+            try:
+                mask = filter_mask(data, parse_filters(query), note_rows)
+            except ValueError as e:
+                raise HTTPError(400, str(e)) from None
+            self._send(list_payload(data, mask, note_rows))
+        elif path == "/api/trial":
+            key = _one(query, "key")
+            if not key:
+                raise HTTPError(400, "missing key")
+            try:
+                body = trial_payload(data, key)
+            except KeyError:
+                raise HTTPError(404, "unknown trial") from None
+            body["video"] = video_block(data, key)
+            body["note"] = notes.get(key)
+            self._send(body)
+        elif path == "/api/group":
+            raw_n = _one(query, "max_traces")
+            n = MAX_TRACES_DEFAULT
+            if raw_n is not None:
+                try:
+                    n = int(raw_n)
+                except ValueError:
+                    raise HTTPError(400, "max_traces must be an integer") from None
+                if n < 1:
+                    raise HTTPError(400, "max_traces must be at least 1")
+            try:
+                mask = filter_mask(data, parse_filters(query, extra=("max_traces",)), notes.all())
+            except ValueError as e:
+                raise HTTPError(400, str(e)) from None
+            self._send(group_payload(data, mask, max_traces=min(n, MAX_TRACES_CAP)))
+        elif path == "/api/notes":
+            self._send(notes.all())
+        elif path == "/video":
+            key = _one(query, "key")
+            try:
+                vpath, reason = video_file(data, key or "")
+            except KeyError:
+                vpath, reason = None, "unknown trial"
+            if vpath is None:
+                raise HTTPError(404, f"no video for this trial: {reason}")
+            self.send_file(vpath, "video/mp4")
+        else:
+            raise HTTPError(404, "not found")
+
+    def route_post(self, path: str, body: dict) -> None:
+        if path != "/api/note":
+            raise HTTPError(404, "not found")
+        try:
+            row = self.server.notes.save(body["key"], body["flag"], body["note"])
+        except (ValueError, KeyError, TypeError) as e:
+            raise HTTPError(400, f"bad note: {e}") from None
+        self._send(row)
+
+
+def make_explorer_server(data: ExplorerData, *, port: int = DEFAULT_PORT, host: str = "127.0.0.1",
+                         notes_path: Path = NOTES_CSV) -> GuardedServer:
+    try:
+        srv = GuardedServer((host, port), ExplorerHandler)
+    except OSError as e:
+        if e.errno == errno.EADDRINUSE:
+            raise SystemExit(f"port {port} is in use: pass --port (8777 is the tuck-review GUI)") from None
+        raise
+    srv.explorer = data
+    srv.notes = NotesStore(notes_path, set(data.trials["trial_key"]))
+    return srv

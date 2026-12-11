@@ -162,3 +162,33 @@ def fake_raw_tree(raw: Path, abd: Path, keys, *, video: Path | None = None, garb
             name.write_bytes(b"not a video")
         elif video is not None:
             shutil.copy(video, name)
+
+
+@pytest.fixture
+def live_server(tmp_path):
+    """The explorer on port 0 over ``fake_layer()``: K0 has a tiny mp4, tables and a two-motif table."""
+    import threading
+    from types import SimpleNamespace
+    from per_analysis import trial_explorer as te
+    t, tr, ev = fake_layer()
+    raw, abd = tmp_path / "raw", tmp_path / "abd"
+    tiny = write_tiny_mp4(tmp_path / "tiny.mp4")
+    fake_raw_tree(raw, abd, [K0], video=tiny)
+    mcsv = tmp_path / "motifs.csv"
+    pd.DataFrame([{"trial_key": K0, "start_s": 0.0, "end_s": 0.5, "motif": "3", "name": "abdomen curl"},
+                  {"trial_key": K0, "start_s": 1.0, "end_s": 2.0, "motif": "1", "name": "proboscis flick"},
+                  ]).to_csv(mcsv, index=False)
+    data = te.ExplorerData.from_frames(t, tr, ev, motifs=te.load_motifs(mcsv), raw_roots=(raw,),
+                                       abdomen_root=abd)
+    notes = tmp_path / "S" / "explorer_notes.csv"
+    srv = te.make_explorer_server(data, port=0, notes_path=notes)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        yield SimpleNamespace(srv=srv, port=srv.server_address[1], notes=notes,
+                              tiny=raw / K0.split("/")[0] / K0.split("/")[1] /
+                              next(p.name for p in (raw / K0.split("/")[0] / K0.split("/")[1]).glob("output_*.mp4")))
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=5)
