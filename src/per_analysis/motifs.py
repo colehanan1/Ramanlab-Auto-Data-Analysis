@@ -56,6 +56,7 @@ from scipy.ndimage import binary_erosion
 from scipy.signal import fftconvolve
 
 from per_analysis import coupling_data as cd
+from per_analysis import fly_stats as fs
 
 INPUTS = ("per_eu", "per_speed", "abd_bend_rel", "abd_dist", "tip_ap", "tip_dv", "abd_speed")
 FREQS_HZ = tuple(np.geomspace(0.5, 10.0, 10))
@@ -77,6 +78,9 @@ CHUNK_TRIALS = 64
 N_BOOT = 20
 STABLE_JACCARD = 0.75
 EVAL_PER_FLY = 2
+HELDOUT_FRAC = 0.2
+N_SHUFFLE_BOOT = 5
+SCAN_GRID = tuple((f, m) for f in (0.0025, 0.005, 0.01) for m in (25, 50, 100))
 PLANTED_STATES = ("rest", "PER out", "abdomen 2 Hz rhythm", "abdomen twitch")
 
 
@@ -602,3 +606,130 @@ def run_bootstrap(boot_dir: Path, params: Mapping, refit: Callable[[int], dict],
             os.replace(tmp, path)
         out.append(res)
     return out
+
+
+# --- Task 5: held-out flies, the chunk-shuffle control and the parameter scan -------------------
+#
+# Three outside judges, each answering one question and no other.  Held-out flies ask whether
+# motifs found on some flies describe other flies: a model (M80) fitted on 80 % of the flies is
+# compared with the reference on the 20 % it never saw.  The 250 ms chunk shuffle keeps every
+# frame's values and the joint values inside each chunk but destroys their order beyond 250 ms,
+# so whatever survives it is instantaneous posture rather than movement over time.  The planted
+# test (Task 3) checks recovery when the truth is known.  None of them shows the motifs are
+# behaviourally meaningful; the exemplar gallery and the outside-judge tables do that work.
+
+
+def trial_usage(labels: np.ndarray, n_motifs: int, frames: slice | np.ndarray | None = None, *,
+                min_labelled_frac: float = 0.0) -> np.ndarray:
+    """(n_trials, n_motifs): each trial's share of its labelled frames in each motif.
+
+    ``frames`` (a slice or boolean mask on the frame axis) restricts the frames counted.  A trial
+    with no labelled frame there, or whose labelled share of those frames is below
+    ``min_labelled_frac``, is a NaN row.
+    """
+    lab = np.asarray(labels)
+    sub = lab if frames is None else lab[:, frames]
+    n_all = sub.shape[1]
+    ok = sub >= 0
+    n_lab = ok.sum(axis=1).astype(float)
+    out = np.full((sub.shape[0], n_motifs), np.nan)
+    for m in range(n_motifs):
+        out[:, m] = (sub == m).sum(axis=1) / np.where(n_lab > 0, n_lab, np.nan)
+    bad = (n_lab == 0) | (n_lab / max(n_all, 1) < min_labelled_frac)
+    out[bad] = np.nan
+    return out
+
+
+def heldout_split(trial_fly: np.ndarray, trial_cohort: np.ndarray, rows: np.ndarray,
+                  frac: float = HELDOUT_FRAC, *, rng: np.random.Generator) -> tuple[np.ndarray, np.ndarray]:
+    """(train_rows, heldout_rows): whole flies, ``max(1, round(frac * n_flies))`` per cohort held out."""
+    trial_fly = np.asarray(trial_fly)
+    trial_cohort = np.asarray(trial_cohort)
+    rows = np.asarray(rows, dtype=np.int64)
+    held: list = []
+    for c in np.unique(trial_cohort[rows]):
+        flies = np.unique(trial_fly[rows][trial_cohort[rows] == c])
+        k = min(len(flies), max(1, int(round(frac * len(flies)))))
+        held.extend(rng.choice(flies, size=k, replace=False).tolist())
+    is_ho = np.isin(trial_fly[rows], np.array(held, dtype=trial_fly.dtype))
+    return np.sort(rows[~is_ho]), np.sort(rows[is_ho])
+
+
+def _pooled_usage(u: np.ndarray, flies: np.ndarray, col: int, n_boot: int, seed: int):
+    """Mean over trials of one column, with the hierarchical interval; NaN trials dropped."""
+    v = u[:, col]
+    ok = np.isfinite(v)
+    if not ok.any():
+        return float("nan"), float("nan"), float("nan")
+    lo, hi = fs.hier_ci(v[ok], np.asarray(flies)[ok], n_boot=n_boot, seed=seed)
+    return float(v[ok].mean()), float(lo), float(hi)
+
+
+def heldout_table(ref_ho, m80_ho, m80_train, n_ref: int, n_80: int, flies_ho, flies_train, *,
+                  n_boot: int = 2000, seed: int = 0) -> pd.DataFrame:
+    """One row per reference motif: how M80 (fitted on the training flies) reproduces it on held-out flies."""
+    ref_ho, m80_ho, m80_train = (np.asarray(a) for a in (ref_ho, m80_ho, m80_train))
+    flies_ho, flies_train = np.asarray(flies_ho), np.asarray(flies_train)
+    J = jaccard_matrix(ref_ho, m80_ho, n_ref, n_80)
+    partner = match_partners(J)
+    u_ref = trial_usage(ref_ho, n_ref)
+    u_80h = trial_usage(m80_ho, n_80)
+    u_80t = trial_usage(m80_train, n_80)
+    recs = []
+    for m in range(n_ref):
+        p = int(partner[m])
+        r = dict(motif=m, m80_partner=p,
+                 jaccard_ref_vs_80=float(J[m, p]) if p >= 0 else 0.0)
+        for name, u, fl, col in (("usage_ref_heldout", u_ref, flies_ho, m),
+                                 ("usage_80_heldout", u_80h, flies_ho, p),
+                                 ("usage_80_train", u_80t, flies_train, p)):
+            if col < 0:
+                est = lo = hi = float("nan")
+            else:
+                est, lo, hi = _pooled_usage(u, fl, col, n_boot, seed)
+            r[name], r[name + "_lo"], r[name + "_hi"] = est, lo, hi
+        recs.append(r)
+    t = pd.DataFrame(recs, columns=["motif", "m80_partner", "jaccard_ref_vs_80",
+                                    *(c for n in ("usage_ref_heldout", "usage_80_heldout", "usage_80_train")
+                                      for c in (n, n + "_lo", n + "_hi"))])
+    paired = t["m80_partner"] >= 0
+    tvd_ref = 0.5 * float((t.loc[paired, "usage_ref_heldout"] - t.loc[paired, "usage_80_heldout"]).abs().sum())
+    tvd_ho = 0.5 * float((t.loc[paired, "usage_80_heldout"] - t.loc[paired, "usage_80_train"]).abs().sum())
+    t["tvd_ref_vs_80"] = tvd_ref if paired.any() else float("nan")
+    t["tvd_heldout_vs_train"] = tvd_ho if paired.any() else float("nan")
+    t["n_trials_heldout"] = int(len(ref_ho))
+    t["n_flies_heldout"] = int(len(np.unique(flies_ho)))
+    t["n_trials_train"] = int(len(m80_train))
+    t["n_flies_train"] = int(len(np.unique(flies_train)))
+    return t
+
+
+def control_row(variant: str, metrics: Mapping, matched: np.ndarray | None) -> dict:
+    """One row of the shuffle-control table: structure metrics plus bootstrap stability."""
+    row = dict(variant=variant, **dict(metrics))
+    m = None if matched is None else np.asarray(matched, dtype=float)
+    if m is None or m.size == 0:
+        row.update(median_jaccard=float("nan"), n_stable=0, n_refits=0 if m is None else int(len(m)))
+    else:
+        row.update(median_jaccard=float(np.median(m)),
+                   n_stable=int((np.median(m, axis=0) >= STABLE_JACCARD).sum()), n_refits=int(len(m)))
+    return row
+
+
+def param_scan(embedding: np.ndarray, ref_cluster: np.ndarray, *, grid=SCAN_GRID, workers: int = 4) -> pd.DataFrame:
+    """HDBSCAN alone on the reference embedding over the grid; ARI against the reference clusters."""
+    from sklearn.metrics import adjusted_rand_score
+    emb = np.asarray(embedding)
+    ref = np.asarray(ref_cluster)
+    recs = []
+    for f, ms in grid:
+        mcs = max(10, int(round(f * len(emb))))
+        raw = np.asarray(_cluster(emb, min_cluster_size=mcs, min_samples=ms, workers=workers))
+        both = (raw >= 0) & (ref >= 0)
+        ari = float(adjusted_rand_score(ref[both], raw[both])) if both.any() else float("nan")
+        recs.append(dict(min_cluster_frac=f, min_samples=ms, min_cluster_size=mcs,
+                         n_motifs=int(len(np.unique(raw[raw >= 0]))),
+                         noise_frac=float((raw < 0).mean()) if len(raw) else float("nan"),
+                         ari_vs_reference=ari,
+                         is_reference=bool(f == MIN_CLUSTER_FRAC and ms == MIN_SAMPLES)))
+    return pd.DataFrame(recs)

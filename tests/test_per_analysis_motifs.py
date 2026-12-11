@@ -265,3 +265,64 @@ def test_bootstrap_refuses_mismatched_checkpoint(tmp_path):                   # 
     motifs.run_bootstrap(tmp_path, dict(n_points=200_000, seed=0), _fake_refit([]), n_boot=2)
     with pytest.raises(motifs.CheckpointMismatch, match=r"n_points.*--fresh"):
         motifs.run_bootstrap(tmp_path, dict(n_points=100_000, seed=0), _fake_refit([]), n_boot=2)
+
+
+# --- Task 5: held-out flies, chunk-shuffle control, parameter scan ------------------------------
+
+def test_trial_usage_is_the_share_of_labelled_frames():
+    lab = np.array([[0, 0, 1, -1, -1, -1], [-1] * 6])
+    u = motifs.trial_usage(lab, 3)
+    assert u[0].tolist() == pytest.approx([2 / 3, 1 / 3, 0]) and np.isnan(u[1]).all()
+    assert np.isnan(motifs.trial_usage(lab, 3, min_labelled_frac=0.6)[0]).all()         # 3 of 6 frames labelled
+    assert motifs.trial_usage(lab, 3, frames=slice(0, 3))[0].tolist() == pytest.approx([2 / 3, 1 / 3, 0])
+
+
+def test_heldout_split_holds_out_whole_flies_per_cohort():
+    flies = np.repeat([f"f{i}" for i in range(15)], 3)
+    cohort = np.where(np.arange(45) < 30, "odor10sp", "sensitivity")                      # 10 flies and 5 flies
+    tr, ho = motifs.heldout_split(flies, cohort, np.arange(45), rng=np.random.default_rng(0))
+    assert set(flies[tr]).isdisjoint(flies[ho]) and sorted(np.r_[tr, ho]) == list(range(45))
+    assert len(set(flies[ho][cohort[ho] == "odor10sp"])) == 2
+    assert len(set(flies[ho][cohort[ho] == "sensitivity"])) == 1
+
+
+def test_heldout_table_pairs_m80_motifs_with_the_reference():
+    ref_ho = np.array([[0] * 10 + [1] * 10])
+    m80_ho = np.array([[1] * 10 + [0] * 10])                                              # same split, other numbers
+    m80_tr = np.array([[1] * 15 + [0] * 5] * 2)
+    t = motifs.heldout_table(ref_ho, m80_ho, m80_tr, 2, 2, np.array(["h"]), np.array(["a", "b"]), n_boot=50)
+    assert t["m80_partner"].tolist() == [1, 0] and t["jaccard_ref_vs_80"].tolist() == pytest.approx([1, 1])
+    assert t["usage_ref_heldout"].tolist() == pytest.approx([0.5, 0.5])
+    assert t["usage_80_heldout"].tolist() == pytest.approx([0.5, 0.5])
+    assert t["usage_80_train"].tolist() == pytest.approx([0.75, 0.25])                    # partner of motif 0 is M80's 1
+    assert t["tvd_ref_vs_80"].iloc[0] == pytest.approx(0.0)
+    assert t["tvd_heldout_vs_train"].iloc[0] == pytest.approx(0.25)
+
+
+def test_control_row_summarises_matched_jaccard():
+    m = dict(n_motifs=3, noise_frac=0.1, oob_acc=0.9, median_run_s=1.2, persistence=0.98)
+    r = motifs.control_row("real", m, np.array([[0.9, 0.2, 0.8], [0.7, 0.4, 0.8]]))
+    assert r["variant"] == "real" and r["n_refits"] == 2 and r["n_stable"] == 2
+    assert r["median_jaccard"] == pytest.approx(0.75) and r["persistence"] == 0.98
+    assert np.isnan(motifs.control_row("chunk-shuffled", m, None)["median_jaccard"])
+
+
+def test_param_scan_reports_each_grid_point(monkeypatch):
+    calls = []
+    def fake_cluster(emb, *, min_cluster_size, min_samples, workers):
+        calls.append((min_cluster_size, min_samples))
+        return (emb[:, 0] > 0).astype(int) if min_samples < 100 else np.zeros(len(emb), int)
+    monkeypatch.setattr(motifs, "_cluster", fake_cluster)
+    emb = np.random.default_rng(0).normal(size=(4000, 2)).astype(np.float32)
+    s = motifs.param_scan(emb, (emb[:, 0] > 0).astype(np.int16), workers=1)
+    assert len(s) == 9 and s["is_reference"].sum() == 1 and (20, 50) in calls
+    assert s.loc[s.min_samples < 100, "ari_vs_reference"].tolist() == pytest.approx([1.0] * 6)
+    assert (s.loc[s.min_samples == 100, "n_motifs"] == 1).all()
+
+
+def test_chunk_shuffle_collapses_planted_run_structure(planted):             # spec §13 control
+    shuf = motifs.planted_check(shuffle_chunks=motifs.CHUNK_FRAMES)
+    print(f"median run: planted {planted['median_run_s']:.2f} s, chunk-shuffled {shuf['median_run_s']:.2f} s; "
+          f"persistence {planted['persistence']:.3f} vs {shuf['persistence']:.3f}")
+    assert planted["median_run_s"] >= 1.0 and shuf["median_run_s"] <= 0.5
+    assert shuf["persistence"] < planted["persistence"]
