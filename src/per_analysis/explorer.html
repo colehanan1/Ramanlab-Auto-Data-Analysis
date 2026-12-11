@@ -84,7 +84,7 @@ var $ = function (id) { return document.getElementById(id); };
 var cfg = null, facets = null, listData = null, current = null, curVideo = null;
 var filters = {}, view = "trial", playT = 0, pendingT = null, lastClickT = null, tRelWanted = 0;
 var AX = {left: 140, width: 830, tMin: -10, tMax: 35};
-var PANEL_H = 118, TITLE_H = 22, LANE_H = 12;
+var PANEL_H = 118, TITLE_H = 22, LANE_H = 12, SPAN_H = 5;
 var FIELD_TITLES = {cohort: "Cohort", group: "Group", dataset: "Dataset", odor: "Odor", phase: "Phase",
   sens_set: "Sensitivity set", fly: "Fly", score: "Score", responded: "Responded", tuck: "Tuck", flag: "Note flag"};
 
@@ -297,8 +297,8 @@ function drawTrial(p) {
     var y = panelFrame(svg, top, YLABEL[s.key] || (s.label + " (" + s.unit + ")"), yr, zero);
     ys[s.key] = {y: y, top: top};
     odorBands(svg, top, [{from: 0, to: nominal, opacity: 1}]);
-    if (i === 0) svg.appendChild(sv("text", {x: AX.left + 6, y: top + 15, "font-size": 12, fill: cfg.colors.text2},
-      "odor (" + nominal + " s nominal, " + fmt(p.odor.measured_s, 2) + " s measured)"));
+    if (i === 0) svg.appendChild(sv("text", {id: "odor-label", x: AX.left + AX.width, y: top - 7, "text-anchor": "end", "font-size": 12,
+      fill: cfg.colors.text2}, "odor band: " + nominal + " s nominal, " + fmt(p.odor.measured_s, 2) + " s measured"));
     var noAbd = s.entity === "abd" && (!m.has_abdomen || vals.every(function (v) { return v === null; }));
     if (noAbd) {
       svg.appendChild(sv("text", {x: AX.left + AX.width / 2, y: top + PANEL_H / 2 + 4, "text-anchor": "middle", "font-size": 13,
@@ -309,11 +309,13 @@ function drawTrial(p) {
     p.events.forEach(function (e) {
       var x0 = C.timeToX(Math.max(e.onset_s, AX.tMin), AX), x1 = C.timeToX(Math.min(e.end_s, AX.tMax), AX);
       if (s.key === "per_eu" && (e.kind === "extension" || e.kind === "tuck")) {
-        svg.appendChild(sv("rect", {x: x0, y: top, width: Math.max(x1 - x0, 1), height: PANEL_H, fill: cfg.colors.per, "fill-opacity": 0.12}));
-        svg.appendChild(sv("text", {x: x0, y: top + PANEL_H - 4, "font-size": 12, fill: cfg.colors.per}, e.kind === "extension" ? "▲" : "▼"));
+        svg.appendChild(sv("rect", {"class": "event-span", x: x0, y: top + PANEL_H - SPAN_H, width: Math.max(x1 - x0, 1), height: SPAN_H,
+          fill: cfg.colors.per, "fill-opacity": 0.45}));
+        svg.appendChild(sv("text", {x: x0, y: top + PANEL_H - SPAN_H - 3, "font-size": 12, fill: cfg.colors.per}, e.kind === "extension" ? "▲" : "▼"));
       } else if (s.entity === "abd" && e.kind === "abd_move") {
-        svg.appendChild(sv("rect", {x: x0, y: top, width: Math.max(x1 - x0, 1), height: PANEL_H, fill: cfg.colors.abd, "fill-opacity": 0.12}));
-        svg.appendChild(sv("text", {x: x0, y: top + 13, "font-size": 12, fill: cfg.colors.abd}, e.direction === "down" ? "↓" : "↑"));
+        svg.appendChild(sv("rect", {"class": "event-span", x: x0, y: top, width: Math.max(x1 - x0, 1), height: SPAN_H,
+          fill: cfg.colors.abd, "fill-opacity": 0.45}));
+        svg.appendChild(sv("text", {x: x0, y: top + SPAN_H + 11, "font-size": 12, fill: cfg.colors.abd}, e.direction === "down" ? "↓" : "↑"));
       }
     });
   });
@@ -395,6 +397,7 @@ function drawTrialHead(p) {
   box.appendChild(el("div", {"class": "ident"}, bits.join(" · ")));
   box.appendChild(el("div", {"class": "sub"}, "1 trial · PER = proboscis above the fly's pre-odor rest (eye widths, production tracking) · " +
     "abdomen from the geometry model · 40 fps, unsmoothed"));
+  box.appendChild(el("div", {"class": "sub", id: "motif-status"}, cfg.motif_status || ""));
   if (!m.has_abdomen) box.appendChild(el("div", {"class": "warn"}, "no abdomen tracking for this trial" +
     (m.abdomen_unusable ? ": " + m.abdomen_unusable : "")));
   var lg = $("legend"); lg.textContent = "";
@@ -402,7 +405,14 @@ function drawTrialHead(p) {
     var s = el("span"); var sw = el("span", {"class": "sw"}); sw.style.background = x[1];
     s.appendChild(sw); s.appendChild(document.createTextNode(x[0])); lg.appendChild(s);
   });
-  lg.appendChild(document.createTextNode("   ▲ extension · ▼ tuck · ↑/↓ abdomen movement · shaded = odor"));
+  [["▲ extension, ▼ tuck (markers); green strip = how long it lasts", cfg.colors.per],
+   ["↑/↓ abdomen movement (markers); purple strip = how long it lasts", cfg.colors.abd]].forEach(function (x) {
+    var s = el("span"); var sw = el("span", {"class": "sw"}); sw.style.background = x[1]; sw.style.height = "5px";
+    s.appendChild(sw); s.appendChild(document.createTextNode(x[0])); lg.appendChild(s);
+  });
+  var os = el("span"); var osw = el("span", {"class": "sw"});
+  osw.style.background = cfg.colors.odor; osw.style.height = "10px"; osw.style.border = "1px solid #ccc";
+  os.appendChild(osw); os.appendChild(document.createTextNode("beige band = odor on")); lg.appendChild(os);
 }
 
 // ---- video ---------------------------------------------------------------------------------------

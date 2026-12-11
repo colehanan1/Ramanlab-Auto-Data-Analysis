@@ -160,6 +160,22 @@ def load_motifs(path: Path | None, names_path: Path | None = None) -> pd.DataFra
     return out.reset_index(drop=True)
 
 
+MOTIFS_PATH = tuck_data.RESULTS_ROOT / "_data" / "P_runs.parquet"            # P's own outputs, read-only (ruling R1)
+MOTIF_NAMES_PATH = tuck_data.RESULTS_ROOT / "P_motifs" / "P_motifs.csv"
+
+
+def motif_status(motifs: pd.DataFrame | None, path: Path | None, names_path: Path | None = None) -> str:
+    """One line saying whether the motif overlay is on, for ``/api/config``, the trial view and the serve banner."""
+    if motifs is None:
+        return f"motif overlay off: P's files not found ({path})" if path is not None else \
+            "motif overlay off: no motif file given"
+    n = len(motifs)
+    msg = f"motif overlay on: {n} segment{'s' if n != 1 else ''}" + (f" from {path}" if path is not None else "")
+    if names_path is not None and not Path(names_path).exists() and (motifs["name"] == motifs["motif"]).all():
+        msg += f" (names file not found, motif ids shown: {names_path})"
+    return msg
+
+
 def _motif_sort_key(m: str):
     return (0, int(m), "") if m.lstrip("-").isdigit() else (1, 0, m)
 
@@ -173,13 +189,15 @@ class ExplorerData:
     motifs: pd.DataFrame | None = None
     raw_roots: tuple | None = None
     abdomen_root: Path | None = None
+    motif_status: str = ""
     _static: pd.DataFrame = field(default=None, init=False, repr=False)
     _video_cache: dict = field(default_factory=dict, init=False, repr=False)
     _video_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _pos: dict = field(default_factory=dict, init=False, repr=False)
 
     @classmethod
-    def from_frames(cls, trials, traces: Mapping, events, *, motifs=None, raw_roots=None, abdomen_root=None):
+    def from_frames(cls, trials, traces: Mapping, events, *, motifs=None, raw_roots=None, abdomen_root=None,
+                    motif_status_text: str | None = None):
         missing = [c for c in REQUIRED_COLUMNS if c not in trials.columns]
         if missing:
             raise ValueError(f"trial table is missing columns {missing}")
@@ -196,7 +214,8 @@ class ExplorerData:
                 raise ValueError(f"traces are missing signal {s!r}")
             tr[s] = np.asarray(traces[s])[sel]
         ev = events[events["trial_key"].isin(set(t["trial_key"]))].reset_index(drop=True)
-        self = cls(t, tr, ev, motifs, tuple(raw_roots) if raw_roots is not None else None, abdomen_root)
+        self = cls(t, tr, ev, motifs, tuple(raw_roots) if raw_roots is not None else None, abdomen_root,
+                   motif_status_text if motif_status_text is not None else motif_status(motifs, None))
         self._pos = {k: i for i, k in enumerate(t["trial_key"])}
         self._static = _static_facets(t, ev)
         return self
@@ -212,7 +231,9 @@ class ExplorerData:
         traces = cd.load_traces(keys=trials["trial_key"].tolist(), signals=list(SIGNAL_KEYS))
         events = cd.load_events()
         events = events[events["trial_key"].isin(set(trials["trial_key"]))]
-        return cls.from_frames(trials, traces, events, motifs=load_motifs(motifs_path, motif_names_path))
+        motifs = load_motifs(motifs_path, motif_names_path)
+        return cls.from_frames(trials, traces, events, motifs=motifs,
+                               motif_status_text=motif_status(motifs, motifs_path, motif_names_path))
 
     def row(self, key: str) -> int:
         try:
@@ -435,18 +456,22 @@ def _listing(directory: str) -> tuple:
 
 
 def find_video(dataset: str, batch: str, phase: str, trial_num: int, roots: Sequence[Path] | None = None):
-    """``(path, n_candidates)``: the largest matching mp4 in the first root that has any, else ``(None, 0)``."""
+    """``(path, n_candidates)``: the FIRST SORTED matching mp4 in the first root that has any, else ``(None, 0)``.
+
+    Ruling R2: the same rule as ``tuck_review._video_for``, which is called read-only for the default roots;
+    explicit roots (tests, ``ExplorerData.raw_roots``) apply the identical rule. ``n_candidates`` counts the
+    matches in the chosen root.
+    """
     pattern = VIDEO_GLOB.format(phase=phase, num=int(trial_num))
-    for root in (RAW_ROOTS if roots is None else roots):
+    use_roots = tuple(RAW_ROOTS) if roots is None else tuple(roots)
+    for root in use_roots:
         d = Path(root) / dataset / batch
         hits = [d / n for n in _listing(str(d)) if fnmatch.fnmatchcase(n, pattern)]
         if hits:
-            def size(p):
-                try:
-                    return p.stat().st_size
-                except OSError:
-                    return -1
-            return max(hits, key=lambda p: (size(p), p.name)), len(hits)
+            if roots is None:
+                from . import tuck_review
+                return tuck_review._video_for(dataset, batch, phase, int(trial_num)), len(hits)
+            return hits[0], len(hits)
     return None, 0
 
 
@@ -675,7 +700,7 @@ class ExplorerHandler(GuardedHandler):
         elif path == "/static/explorer_core.js":
             self.send_file(_HERE / "explorer_core.js", "application/javascript; charset=utf-8")
         elif path == "/api/config":
-            self._send(config_payload())
+            self._send({**config_payload(), "motif_status": data.motif_status})
         elif path == "/api/facets":
             self._send(facets(data, notes.all()))
         elif path == "/api/trials":

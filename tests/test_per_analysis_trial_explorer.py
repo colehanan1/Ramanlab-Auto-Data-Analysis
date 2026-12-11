@@ -194,19 +194,27 @@ def test_find_video_matches_phase_and_number_exactly(tmp_path):
     assert te.find_video("DS", "b_rig_2", "testing", 2, roots=(tmp_path,)) == (None, 0)
     assert te.find_video("DS", "b_rig_2", "testing", 1, roots=(tmp_path / "missing",)) == (None, 0)
 
-def test_find_video_prefers_the_largest_duplicate_and_the_first_root(tmp_path):    # Review Focus 1
+def test_find_video_takes_the_first_sorted_hit_in_the_first_root(tmp_path):         # ruling R2
     a, b = tmp_path / "r1" / "DS" / "b", tmp_path / "r2" / "DS" / "b"
     a.mkdir(parents=True); b.mkdir(parents=True)
     (a / "output_b_testing_1_X-1_20261201_110000.mp4").write_bytes(b"x" * 100)
     (a / "output_b_testing_1_X-1_20261201_120000.mp4").write_bytes(b"x" * 5000)
-    (b / "output_b_testing_1_X-1_20261201_130000.mp4").write_bytes(b"x" * 9000)
+    (b / "output_b_testing_1_X-1_20261201_090000.mp4").write_bytes(b"x" * 9000)
     path, n = te.find_video("DS", "b", "testing", 1, roots=(tmp_path / "r1", tmp_path / "r2"))
-    assert path.name.endswith("120000.mp4") and n == 2
+    assert path.name.endswith("110000.mp4") and n == 2          # sorted-first, not the largest; r2 never consulted
 
-def test_find_video_uses_the_tuck_review_glob():
-    from per_analysis import tuck_review
-    import inspect
-    assert "output_*_{phase}_{num}_*.mp4" in inspect.getsource(tuck_review._video_for)
+def test_find_video_equals_tuck_review_video_for(tmp_path, monkeypatch):            # ruling R2, behaviour not source
+    from per_analysis import config, tuck_review
+    d = tmp_path / "DS" / "b"; d.mkdir(parents=True)
+    (d / "output_b_testing_1_X-1_20261201_100000.mp4").write_bytes(b"x" * 10)        # sorted first, smallest
+    (d / "output_b_testing_1_X-1_20261201_150000.mp4").write_bytes(b"x" * 9000)      # largest
+    monkeypatch.setattr(config, "RAW_ROOTS", (tmp_path,))
+    monkeypatch.setattr(te, "RAW_ROOTS", (tmp_path,))
+    te._listing.cache_clear()
+    for roots in (None, (tmp_path,)):
+        got, n = te.find_video("DS", "b", "testing", 1, roots=roots)
+        assert got == tuck_review._video_for("DS", "b", "testing", 1) and got.name.endswith("100000.mp4") and n == 2
+    assert te.find_video("DS", "b", "testing", 2) == (None, 0)
 
 def test_sync_params_use_the_video_container_rate():                               # Review Focus 1
     s = te.sync_params(odor_on_s=29.425, fps=40.0, video_fps=39.052531)            # rig-3 container rate

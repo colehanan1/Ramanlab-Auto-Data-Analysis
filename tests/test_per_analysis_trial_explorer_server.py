@@ -152,3 +152,10 @@ def test_port_in_use_gives_a_clear_message(tmp_path):
         with pytest.raises(SystemExit, match="in use"):
             te.make_explorer_server(te.ExplorerData.from_frames(*fake_layer()), port=sk.getsockname()[1],
                                     notes_path=tmp_path / "n.csv")
+
+
+def test_api_config_carries_the_motif_status(live_server):
+    c = _json(_get(live_server, "/api/config")[2])
+    assert c["motif_status"] == live_server.srv.explorer.motif_status and c["motif_status"] == "motif overlay on: 2 segments"
+    live_server.srv.explorer.motif_status = "motif overlay off: P's files not found (/x/P_runs.parquet)"
+    assert _json(_get(live_server, "/api/config")[2])["motif_status"] == "motif overlay off: P's files not found (/x/P_runs.parquet)"

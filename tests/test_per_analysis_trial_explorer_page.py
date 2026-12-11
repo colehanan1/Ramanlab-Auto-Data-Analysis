@@ -67,6 +67,10 @@ def test_page_renders_in_headless_chrome_without_console_errors(tmp_path, live_s
     assert len(re.findall(r"<tr[^>]*data-key=", dom)) == 30 and "<polyline" in dom
     assert te.TRIAL_TITLE in dom                                                   # §18.1 plain-words title
     assert dom.count('class="motif-label"') == 2 and "abdomen curl" in dom        # labelled lanes, no colour code
+    assert "motif overlay on: 2 segments" in dom                                  # ruling R1: the page says its overlay state
+    for text in ("green strip = how long it lasts", "purple strip = how long it lasts", "beige band = odor on"):
+        assert text in dom, text                                                  # §18.3: the legend explains every mark
+    assert 'class="event-span"' in dom and "odor band:" in dom                    # spans are strips, label sits above panel
 
 def test_group_view_shows_title_rules_and_phase_split(tmp_path, live_server):     # §18.1, user decision D1
     dom = _chrome(tmp_path, f"http://127.0.0.1:{live_server.port}/#view=group")

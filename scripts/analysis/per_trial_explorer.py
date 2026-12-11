@@ -32,7 +32,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--host", default="127.0.0.1")
     s.add_argument("--cohorts", nargs="+", choices=cohorts, default=None)
     s.add_argument("--notes", type=Path, default=te.NOTES_CSV)
-    s.add_argument("--motifs", type=Path, default=None)
+    s.add_argument("--motifs", type=Path, default=te.MOTIFS_PATH,
+                   help="P's P_runs.parquet (read-only); overlay is off, and says so, when the file is missing")
+    s.add_argument("--motif-names", type=Path, default=te.MOTIF_NAMES_PATH, help="P's P_motifs.csv (motif id -> name)")
     c = sub.add_parser("check", help="write the video coverage and frame-rate tables")
     c.add_argument("--cohorts", nargs="+", choices=cohorts, default=None)
     c.add_argument("--workers", type=int, default=4)
@@ -41,12 +43,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _serve(a) -> None:
-    data = te.ExplorerData.load(a.cohorts, motifs_path=a.motifs)
+    data = te.ExplorerData.load(a.cohorts, motifs_path=a.motifs, motif_names_path=a.motif_names)
     srv = te.make_explorer_server(data, port=a.port, host=a.host, notes_path=a.notes)
     port = srv.server_address[1]
     cohorts = ", ".join(sorted(data.trials["cohort"].unique()))
     print(f"[explorer] {len(data.trials)} trials, {data.trials['fly_id'].nunique()} flies ({cohorts}): "
           f"open http://{a.host}:{port}/  (notes -> {a.notes})", flush=True)
+    print(f"[explorer] {data.motif_status}", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
