@@ -34,6 +34,7 @@ import os
 import re
 import subprocess
 import sys
+import textwrap
 import warnings
 import zlib
 from dataclasses import asdict, dataclass
@@ -44,6 +45,7 @@ from typing import Sequence
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 
+import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
@@ -494,6 +496,379 @@ def analyze(atr: pd.DataFrame, ev: pd.DataFrame, traces: dict, *, out_dir: Path,
     return out
 
 
+# ---------------------------------------------------------------------------------------------- figures
+TRIGGER_WORDS = {"extension": "a proboscis extension", "tuck": "a proboscis tuck", "abd_up": "an abdomen curl-up",
+                 "abd_down": "an abdomen bend-down"}
+SIGNAL_WORDS = {"abd_bend_rel": "the abdomen bend", "abd_dist": "the abdomen tip", "abd_speed": "the abdomen speed",
+                "per_eu": "the proboscis", "per_speed": "the proboscis speed"}
+SIGNAL_AXIS = {"abd_bend_rel": "abdomen bend from rest (deg; + = toward proboscis side)",
+               "abd_dist": "abdomen tip displacement (eye distances)", "abd_speed": "abdomen speed (deg/s)",
+               "per_eu": "proboscis extension (eye distances)", "per_speed": "proboscis speed (eye distances/s)"}
+SIGNAL_UNIT = {"abd_bend_rel": "deg", "abd_dist": "eye distances", "abd_speed": "deg/s", "per_eu": "eye distances",
+               "per_speed": "eye distances/s"}
+_ZERO_LINE = ("abd_bend_rel", "per_eu")
+_TRIGGER_AXIS = {"extension": "extension", "tuck": "tuck", "abd_up": "curl-up", "abd_down": "bend-down"}
+_QUESTION_HEAD = {"extension": "What does the abdomen do around a PER extension", "tuck": "What does the abdomen do around a PER tuck",
+                  "abd_up": "What does the proboscis do when the abdomen starts to curl up",
+                  "abd_down": "What does the proboscis do when the abdomen starts to bend down"}
+_QUESTION_TAIL = {"groups": ": starved vs unstarved flies?", "trained_vs_control": ": Odor10sP trained vs control?",
+                  "window": ", in each odor window?", "odor": ", odor by odor?"}
+WINDOW_LABEL = {"before": "before odor (-8 to 0 s)", "onset_0_3": "odor onset (0-3 s)",
+                "during": "rest of odor (3-10 s)", "after": "after the odor"}
+_GROUP_SHORT = {"odor10sp": "Odor10sP", "3oct_july": "3Oct July", "odor10sp_control": "Odor10sP control only",
+                "trained": "trained", "control": "control", "sensitivity_pre": "Sensitivity pre",
+                "sensitivity_post": "Sensitivity post", "sensitivity_pooled": "Sensitivity pooled"}
+_FIG_ORDER = [*tg.GROUP_ORDER, "trained", "control"]
+_PANEL_W, _MIN_H, _HEAD_IN = 3.55, 8.8, 1.6
+_SENS_NOTE = ("unstarved = Sensitivity pre-test (naive), post-exposure test, both pooled; Odor10sP has no pre-test, "
+              "so its pre comparison is trained-starved vs naive-unstarved")
+_FLOOR = "<8 flies or <20 events: greyed, not tested"
+
+
+def primary_figure_name() -> str:
+    return f"L0_primary_{PRIMARY[0]}_{PRIMARY[1]}.png"
+
+
+def group_color(group: str) -> str:
+    from per_analysis import fig_style as st
+    return st.GROUP["sensitivity" if group in tg.SENS_GROUPS else group]
+
+
+def group_label(group: str) -> str:
+    if group in tg.SENS_GROUPS:
+        return cd.SENSITIVITY_SET_LABELS[tg.SENS_GROUPS[group]]
+    if group in cd.COHORTS:
+        return cd.COHORTS[group].label
+    return {"trained": "Odor10sP trained", "control": "Odor10sP control"}[group]
+
+
+def null_color(group: str) -> str:
+    from per_analysis import fig_style as st
+    return st.TEXT2 if group in ("trained", "control") else st.NULL
+
+
+def _wrap(s: str, n: int = 34) -> str:
+    return "\n".join(textwrap.wrap(s, n))
+
+
+def _fmt_p(p: float, name: str = "p_holm") -> str:
+    return f"{name} < 0.001" if p < 0.001 else f"{name} = {p:.3f}"
+
+
+def _index(curves: pd.DataFrame) -> dict:
+    keys = ["trigger", "split", "group", "stratum", "signal", "curve"]
+    return {k: g.sort_values("t_s") for k, g in curves.groupby(keys, sort=False)}
+
+
+def _test_lookup(tests: pd.DataFrame) -> dict:
+    t = tests[tests["comparison"].isin(["vs_shuffle_null", "vs_jitter_null"])]
+    return {(r.trigger, r.split, r.group_a, r.stratum, r.signal, r.comparison): r for r in t.itertuples()}
+
+
+def _groups_of(curves: pd.DataFrame, split: str) -> list[str]:
+    have = set(curves.loc[curves["split"] == split, "group"])
+    return [g for g in _FIG_ORDER if g in have]
+
+
+def _draw_panel(ax, idx, tl, trigger, split, group, stratum, signal, *, show_nulls=True, head=None, bar=True,
+                omitted=False):
+    """One panel (observed + band + nulls, greyed when underpowered). Returns the y-range of what it drew."""
+    from per_analysis import fig_style as st
+    ax.set_gid(group)
+    st.style_axes(ax)
+    obs = idx.get((trigger, split, group, stratum, signal, "observed"))
+    head = head if head is not None else _wrap(group_label(group))
+    if obs is None:
+        ax.axis("off")
+        ax.set_title(head, loc="left", fontsize=9)
+        return None
+    r0 = obs.iloc[0]
+    e, t, f, powered = int(r0["n_events"]), int(r0["n_trials"]), int(r0["n_flies"]), bool(r0["powered"])
+    tau = obs["t_s"].to_numpy(float)
+    ax.set_xlim(-2, 3)
+    if omitted:
+        ax.axis("off")
+        ax.text(0.5, 0.5, f"omitted: {e} events, {f} flies\n(floor: 20 events, 8 flies)", transform=ax.transAxes,
+                ha="center", va="center", fontsize=9, color=st.TEXT2)
+        ax.set_title(f"{head}\n{e} events in {t} trials, {f} flies", loc="left", fontsize=9)
+        return None
+    ax.axvline(0, color=st.GRID, lw=1.2, zorder=1)
+    if signal in _ZERO_LINE:
+        ax.axhline(0, color=st.GRID, lw=1.2, zorder=1)
+    lows, highs = [], []
+    mean = obs["mean"].to_numpy(float)
+    if not powered:
+        ax.set_facecolor("#f4f4f4")
+        ax.plot(tau, mean, color=st.TEXT2, lw=1, gid="observed", zorder=3)
+        ax.set_title(f"{head}\n{e} events in {t} trials, {f} flies\nunderpowered (n = {e} events, {f} flies): not tested",
+                     loc="left", fontsize=9)
+        lows.append(np.nanmin(mean) if np.isfinite(mean).any() else np.nan)
+        highs.append(np.nanmax(mean) if np.isfinite(mean).any() else np.nan)
+    else:
+        col = group_color(group)
+        ax.fill_between(tau, obs["lo"], obs["hi"], color=col, alpha=0.2, lw=0, zorder=2, gid="observed_band")
+        ax.plot(tau, mean, color=col, lw=2, gid="observed", zorder=4)
+        lows += [np.nanmin(obs["lo"])]
+        highs += [np.nanmax(obs["hi"])]
+        nc = null_color(group)
+        sh = idx.get((trigger, split, group, stratum, signal, "shuffle_null")) if show_nulls else None
+        if sh is not None:
+            ax.fill_between(tau, sh["lo"], sh["hi"], facecolor="none", edgecolor=nc, hatch="////", lw=0.6, zorder=2.5,
+                            gid="shuffle_null_band")
+            ax.plot(tau, sh["mean"], color=nc, linestyle="--", lw=1.5, gid="shuffle_null", zorder=3.5)
+            lows.append(np.nanmin(sh["lo"]))
+            highs.append(np.nanmax(sh["hi"]))
+        jt = idx.get((trigger, split, group, stratum, signal, "jitter_null")) if show_nulls else None
+        if jt is not None:
+            ax.plot(tau, jt["mean"], color=nc, linestyle=":", lw=1.5, gid="jitter_null", zorder=3.5)
+            lows.append(np.nanmin(jt["mean"]))
+            highs.append(np.nanmax(jt["mean"]))
+        ax.set_title(f"{head}\n{e} events in {t} trials, {f} flies", loc="left", fontsize=9)
+        v = tl.get((trigger, split, group, stratum, signal, "vs_shuffle_null")) if bar else None
+        if v is not None and np.isfinite(v.p_holm) and v.p_holm < 0.05 and np.isfinite(v.best_start_s):
+            ax.plot([v.best_start_s, v.best_stop_s], [0.03, 0.03], transform=ax.get_xaxis_transform(), color="black",
+                    lw=4, solid_capstyle="butt", zorder=5, gid="significance_bar")
+            ax.text(v.best_stop_s + 0.05 if v.best_stop_s < 2.0 else v.best_start_s - 0.05, 0.03,
+                    _fmt_p(v.p_holm), transform=ax.get_xaxis_transform(), fontsize=9, va="center",
+                    ha="left" if v.best_stop_s < 2.0 else "right", color="black", zorder=5)
+    lo, hi = np.nanmin(lows) if np.isfinite(lows).any() else np.nan, np.nanmax(highs) if np.isfinite(highs).any() else np.nan
+    return (lo, hi) if np.isfinite(lo) and np.isfinite(hi) else None
+
+
+def _set_ylim(axes, ranges, head: float = 0.0):
+    r = [x for x in ranges if x is not None]
+    if not r:
+        return
+    lo, hi = min(x[0] for x in r), max(x[1] for x in r)
+    pad = (hi - lo) * 0.08 if hi > lo else 1.0
+    span = (hi + pad) - (lo - pad)
+    for ax in axes:
+        ax.set_ylim(lo - pad - 0.06 * span, hi + pad + head * span)
+
+
+def _legend_handles(c1: bool = False):
+    from matplotlib.lines import Line2D
+    from matplotlib.patches import Patch
+    from per_analysis import fig_style as st
+    h = [(Line2D([], [], color=st.TEXT, lw=2), "observed (band: 95 % fly bootstrap)"),
+         ((Patch(facecolor="none", edgecolor=st.TEXT2, hatch="////", lw=0.6), Line2D([], [], color=st.TEXT2, ls="--", lw=1.5)),
+          "matched-shuffle null (dashed; hatched band: 95 %)")]
+    if not c1:
+        h.append((Line2D([], [], color=st.TEXT2, ls=":", lw=1.5), "interval-jitter null (dotted)"))
+    else:
+        h += [(Line2D([], [], color="black", lw=0.8), "Part C1's method (band: event SEM)"),
+              (Line2D([], [], color="black", ls=":", lw=1.2), "C1's circular-shift null")]
+    return h
+
+
+def _new_figure(ncols: int, nrows: int, title: str, subtitle: str, *, c1: bool = False, row_h: float = 2.9):
+    from matplotlib.legend_handler import HandlerTuple
+    from per_analysis import fig_style as st
+    row_h = max(row_h, (_MIN_H - _HEAD_IN - 0.9) / nrows)
+    w, h = _PANEL_W * max(ncols, 4) + 1.1, _HEAD_IN + row_h * nrows + 0.9
+    h = max(h, _MIN_H)
+    fig = plt.figure(figsize=(w, h))
+    st.figure_header(fig, title, subtitle, width=int(max(150, min(220, (w - 0.6) / 0.078))))   # ~0.078 in per character at 10 pt
+    hs = _legend_handles(c1)
+    leg_y = 1 - (0.055 * h + 0.62) / h
+    fig.legend([a for a, _ in hs], [b for _, b in hs], loc="upper left", bbox_to_anchor=(0.01, leg_y), ncol=len(hs),
+               frameon=False, fontsize=9, handler_map={tuple: HandlerTuple(ndivide=None)})
+    top = 1 - (0.055 * h + _HEAD_IN) / h
+    axes = fig.subplots(nrows, ncols, squeeze=False,
+                        gridspec_kw=dict(top=top, bottom=0.75 / h, left=0.9 / w, right=(0.9 + _PANEL_W * ncols) / w, hspace=0.62,
+                                         wspace=0.22))
+    return fig, axes
+
+
+def _subtitle(*parts: str) -> str:
+    return "; ".join(parts) + "."
+
+
+_BASE = "pooled mean over events, 40 fps, 75 ms median filter, band = 95 % bootstrap (flies, then events)"
+
+
+def _bar_note(family: str) -> str:
+    return f"black bar = best cluster vs shuffle null at p_holm < 0.05 ({family}); {_FLOOR}"
+
+
+def _title(trigger: str, split: str) -> str:
+    return _QUESTION_HEAD[trigger] + _QUESTION_TAIL[split]
+
+
+def fig_primary(curves: pd.DataFrame, tests: pd.DataFrame):
+    from per_analysis import fig_style as st
+    trig, sig = PRIMARY
+    idx, tl = _index(curves), _test_lookup(tests)
+    groups = [g for g in PRIMARY_GROUPS if (trig, "groups", g, "all", sig, "observed") in idx]
+    title = f"Does {SIGNAL_WORDS[sig]} change around {TRIGGER_WORDS[trig]} more than chance?"
+    sub = _subtitle(_BASE, f"effect = mean over 0-3 s ({SIGNAL_UNIT[sig]}) minus the shuffle null, 95 % CI; shuffle-null p_holm over "
+                    f"the {len(PRIMARY_GROUPS)} primary tests, jitter-null p exploratory", _SENS_NOTE)
+    fig, axes = _new_figure(len(groups), 1, title, sub)
+    axes = axes[0]
+    ranges = []
+    for ax, g in zip(axes, groups):
+        ranges.append(_draw_panel(ax, idx, tl, trig, "groups", g, "all", sig))
+        ax.set_xlabel(f"time from {_TRIGGER_AXIS[trig]} onset (s)", fontsize=9)
+        lines = []
+        v, j = (tl.get((trig, "groups", g, "all", sig, c)) for c in ("vs_shuffle_null", "vs_jitter_null"))
+        if v is None:
+            lines.append("not tested (underpowered)")
+        else:
+            lines.append(f"vs shuffle null: {_fmt_p(v.p_holm)}")
+            lines.append(f"effect {v.effect:+.2f} [{v.effect_lo:+.2f}, {v.effect_hi:+.2f}] {SIGNAL_UNIT[sig]}")
+            if j is not None:
+                lines.append(f"vs jitter null: {_fmt_p(j.p, 'p')} (exploratory)")
+        if g == "odor10sp":
+            c = tl.get((trig, "trained_vs_control", "control", "all", sig, "vs_shuffle_null"))
+            if c is not None:
+                lines.append(f"control flies only: {_fmt_p(c.p_holm)}")
+        ax.text(0.0, -0.2, "\n".join(lines), transform=ax.transAxes, fontsize=9, va="top", color=st.TEXT)
+    _set_ylim(axes, ranges)
+    fig.subplots_adjust(bottom=2.1 / fig.get_figheight())            # room for the statistics under each panel
+    axes[0].set_ylabel(SIGNAL_AXIS[sig], fontsize=9)
+    return fig
+
+
+def _between_notes(tests: pd.DataFrame, figure: str, signal: str) -> dict:
+    b = tests[(tests["comparison"] == "between_groups") & (tests["figure"] == figure) & (tests["signal"] == signal)
+              & (tests["stratum"] == "all")]
+    out: dict = {}
+    for r in b.itertuples():
+        out.setdefault(r.group_b, []).append(f"vs {_GROUP_SHORT.get(r.group_a, r.group_a)}: {_fmt_p(r.p_holm)}")
+    return out
+
+
+def fig_groups(curves: pd.DataFrame, tests: pd.DataFrame, trigger: str, split: str):
+    idx, tl = _index(curves), _test_lookup(tests)
+    sub_c = curves[(curves["trigger"] == trigger)]
+    groups = _groups_of(sub_c, split)
+    fig_name = FIGURE[split].format(trigger=trigger)
+    rows = [tg.CONTEXT[trigger], *tg.RESPONSES[trigger]]
+    sens = split == "groups"
+    sub = _subtitle(_BASE, _bar_note("Holm within figure"),
+                    "panel text = group test (fly-label permutation)" + ("; " + _SENS_NOTE if sens else ""))
+    fig, axes = _new_figure(len(groups), len(rows), _title(trigger, split), sub)
+    for i, sig in enumerate(rows):
+        notes = {} if i == 0 else _between_notes(tests, fig_name, sig)
+        ranges = []
+        for j, g in enumerate(groups):
+            ax = axes[i][j]
+            ranges.append(_draw_panel(ax, idx, tl, trigger, split, g, "all", sig, show_nulls=i > 0, bar=i > 0))
+            if notes.get(g):
+                ax.text(0.02, 0.98, "\n".join(notes[g]), transform=ax.transAxes, fontsize=9, va="top", ha="left",
+                        bbox=dict(facecolor="white", edgecolor="none", alpha=0.75, pad=1.5), zorder=6)
+            if i == len(rows) - 1:
+                ax.set_xlabel(f"time from {_TRIGGER_AXIS[trigger]} onset (s)", fontsize=9)
+        _set_ylim(list(axes[i]), ranges, head=0.3 if notes else 0.0)
+        ylab = SIGNAL_AXIS[sig] + (" (context, not tested)" if i == 0 else "")
+        axes[i][0].set_ylabel(_wrap(ylab, 30), fontsize=9)
+    return fig
+
+
+def fig_strata(curves: pd.DataFrame, tests: pd.DataFrame, underpowered: pd.DataFrame, trigger: str, split: str):
+    """L3 (``split == "window"``) and L4 (``"odor"``): the main signal, groups in rows, strata in columns."""
+    idx, tl = _index(curves), _test_lookup(tests)
+    sig = tg.MAIN[trigger]
+    sub_c = curves[(curves["trigger"] == trigger) & (curves["split"] == split) & (curves["signal"] == sig)]
+    groups = [g for g in _FIG_ORDER if g in set(sub_c["group"])]
+    obs = sub_c[sub_c["curve"] == "observed"].drop_duplicates(["group", "stratum"])
+    om = underpowered[(underpowered["trigger"] == trigger) & (underpowered["split"] == split)
+                      & underpowered["action"].astype(str).str.startswith("omitted")]
+    omitted = set(zip(om["group"], om["stratum"]))
+    if split == "window":
+        strata = [w for w in tg.WINDOWS if w in set(obs["stratum"])]
+        names = {w: WINDOW_LABEL[w] for w in strata}
+        extra = "after = 10-32 s (Odor10sP), 30-32 s (others)"
+        none_note = ""
+    else:
+        powered_odors = set(obs.loc[obs["powered"].astype(bool), "stratum"])
+        strata = sorted(powered_odors) or sorted(set(obs["stratum"]))     # none powered: show every odor, omitted
+        names = {o: cd.ODOR_LABELS.get(o, o) for o in strata}
+        none = sorted(set(obs["stratum"]) - powered_odors) if powered_odors else []
+        extra = "IAA = Odor10sP trials 1, 9; paraffin = first pre-test, last post-test trial"
+        none_note = ("no powered cell: " + ", ".join(cd.ODOR_LABELS.get(o, o) for o in none)) if none else ""
+    sub = _subtitle(_BASE, _bar_note("Holm within figure"), extra + (f" ({none_note})" if none_note else ""), _SENS_NOTE)
+    fig, axes = _new_figure(max(len(strata), 1), max(len(groups), 1), _title(trigger, split), sub)
+    ranges = []
+    for i, g in enumerate(groups):
+        for j, s in enumerate(strata):
+            ax = axes[i][j]
+            om_cell = (g, s) in omitted
+            ranges.append(_draw_panel(ax, idx, tl, trigger, split, g, s, sig,
+                                      head=f"{names[s]} - {_wrap(group_label(g), 30)}", omitted=om_cell))
+            if i == len(groups) - 1:
+                ax.set_xlabel(f"time from {_TRIGGER_AXIS[trigger]} onset (s)", fontsize=9)
+        axes[i][0].set_ylabel(_wrap(SIGNAL_AXIS[sig], 30), fontsize=9)
+    _set_ylim([a for row in axes for a in row], ranges)
+    return fig
+
+
+def fig_c1(curves: pd.DataFrame, table: pd.DataFrame):
+    from per_analysis import fig_style as st
+    idx = _index(curves)
+    cols = [("trained_vs_control", "trained"), ("trained_vs_control", "control"),
+            *[("groups", g) for g in tg.SENS_GROUPS]]
+    rows = ("tuck", "extension")
+    sig = "abd_bend_rel"
+    title = "Tuck- and extension-triggered abdomen bend: this analysis vs Part C1's method on the same events"
+    sub = _subtitle("L: pooled mean over events, 40 fps, 75 ms median filter, bend re-baselined to -1.0 to -0.2 s, band = 95 % fly "
+                    "bootstrap; C1: each event minus its -2.0 to -0.5 s mean, event SEM band, circular-shift null",
+                    _SENS_NOTE, "no test here; see L5_comparison_with_C1.csv")
+    fig, axes = _new_figure(len(cols), len(rows), title, sub, c1=True)
+    ranges = []
+    for i, trig in enumerate(rows):
+        rr = []
+        for j, (split, g) in enumerate(cols):
+            ax = axes[i][j]
+            r = _draw_panel(ax, idx, {}, trig, split, g, "all", sig, show_nulls=True, bar=False)
+            rr.append(r)
+            lo_hi = []
+            m = idx.get((trig, split, g, "all", "abd_bend", "c1_method"))
+            if m is not None and np.isfinite(m["mean"]).any():
+                ax.fill_between(m["t_s"], m["lo"], m["hi"], color="black", alpha=0.08, lw=0, zorder=2, gid="c1_band")
+                ax.plot(m["t_s"], m["mean"], color="black", lw=0.8, gid="c1_method", zorder=5)
+                lo_hi += [np.nanmin(m["lo"]), np.nanmax(m["hi"])]
+            nl = idx.get((trig, split, g, "all", "abd_bend", "c1_circular_null"))
+            if nl is not None and np.isfinite(nl["mean"]).any():
+                ax.plot(nl["t_s"], nl["mean"], color="black", ls=":", lw=1.2, gid="c1_circular_null", zorder=5)
+                lo_hi += [np.nanmin(nl["mean"]), np.nanmax(nl["mean"])]
+            if lo_hi:
+                rr.append((min(lo_hi), max(lo_hi)))
+            row = table[(table["trigger"] == trig) & (table["l_group"] == g)]
+            if len(row):
+                x = row.iloc[0]
+                txt = f"C1: {int(x.c1_n_events)} events; L's band is {x.band_width_ratio:.1f}x C1's" \
+                    if np.isfinite(x.band_width_ratio) else f"C1: {int(x.c1_n_events)} events"
+                ax.text(0.02, 0.97, txt, transform=ax.transAxes, fontsize=9, va="top", color=st.TEXT,
+                        bbox=dict(facecolor="white", edgecolor="none", alpha=0.75, pad=1.5), zorder=6)
+            if i == len(rows) - 1:
+                ax.set_xlabel(f"time from {_TRIGGER_AXIS[trig]} onset (s)", fontsize=9)
+        _set_ylim(list(axes[i]), [x for x in rr if x is not None], head=0.12)
+        axes[i][0].set_ylabel(f"{_TRIGGER_AXIS[trig]}-triggered\n" + _wrap(SIGNAL_AXIS[sig], 30), fontsize=9)
+    return fig
+
+
+def plot(out_dir: Path) -> list[Path]:
+    """Draw every figure from the CSVs in ``out_dir`` (PNG, 200 dpi). L5 only when its table exists."""
+    import matplotlib
+    matplotlib.use("Agg")
+    from per_analysis import fig_style as st
+    out_dir = Path(out_dir)
+    curves = pd.read_csv(out_dir / "L_curves.csv")
+    tests = pd.read_csv(out_dir / "L_tests.csv")
+    under = pd.read_csv(out_dir / "L_underpowered_cells.csv")
+    paths = [st.save(fig_primary(curves, tests), out_dir / primary_figure_name())]
+    for trig in tg.TRIGGERS:
+        for split in FIGURE:
+            fig = (fig_groups(curves, tests, trig, split) if split in ("groups", "trained_vs_control")
+                   else fig_strata(curves, tests, under, trig, split))
+            paths.append(st.save(fig, out_dir / (FIGURE[split].format(trigger=trig) + ".png")))
+    c1 = out_dir / "L5_comparison_with_C1.csv"
+    if c1.exists():
+        paths.append(st.save(fig_c1(curves, pd.read_csv(c1)), out_dir / (C1_FIGURE + ".png")))
+    return paths
+
+
 # ---------------------------------------------------------------------------------------------- commands
 def _params(a, data_meta: str = "") -> Params:
     return Params(n_boot=a.n_boot, n_null=a.n_null, n_perm=a.n_perm, seed=a.seed, data_meta=data_meta)
@@ -521,7 +896,10 @@ def cmd_analyze(a) -> None:
 
 
 def cmd_plot(a) -> None:
-    raise SystemExit("plot is added with the figures (Task 4)")
+    if not (OUT / "L_curves.csv").exists():
+        raise SystemExit("run per_triggered.py analyze first")
+    paths = plot(OUT)
+    print(f"[plot] {len(paths)} figures -> {OUT}")
 
 
 def cmd_all(a) -> None:

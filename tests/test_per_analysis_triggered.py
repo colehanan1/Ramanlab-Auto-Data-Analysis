@@ -1,11 +1,15 @@
 """Tests for per_analysis.triggered (branch L: event-triggered averages at 40 fps)."""
 import json
 
+import matplotlib.colors
+import matplotlib.pyplot as plt
+import matplotlib.text
 import numpy as np
 import pandas as pd
 import pytest
 
 from per_analysis import coupling_data as cd
+from per_analysis import fig_style as st
 from per_analysis import triggered as tg
 from scripts.analysis import per_triggered as pt
 
@@ -407,3 +411,85 @@ def test_between_tests_add_the_control_only_check_to_l1():
     assert sorted(ctl["group_b"]) == sorted(tg.SENS_GROUPS) and ctl["family"].eq(l1).all()
     assert out["figure"].eq(l1).sum() == 6                     # Odor10sP and its control, each vs the three sets
     assert out["figure"].eq(pt.FIGURE["trained_vs_control"].format(trigger=trig)).sum() == 1
+
+
+# ---------------------------------------------------------------------------------------------- Task 4: figures
+def _expected_figures():                     # a function: pt.primary_figure_name does not exist before Task 4
+    return ({pt.primary_figure_name(), "L5_comparison_with_C1.png"} |
+            {pt.FIGURE[s].format(trigger=t) + ".png" for s in pt.FIGURE for t in tg.TRIGGERS})
+
+
+def _all_text(fig):
+    return " ".join(t.get_text() for t in fig.findobj(matplotlib.text.Text))
+
+
+def test_plot_writes_every_figure_from_a_synthetic_run(tmp_path):
+    atr, ev, traces, kw = _run(tmp_path, n_sens=5)
+    pt.analyze(atr, ev, traces, **{**kw, "c1_events": _c1_events(ev)})
+    paths = pt.plot(tmp_path / "out")
+    want = _expected_figures()
+    assert {p.name for p in paths} == want and len(want) == 18
+    assert all(p.stat().st_size > 10_000 for p in paths)
+    up = pd.read_csv(tmp_path / "out" / "L_underpowered_cells.csv")
+    assert (up.loc[up["split"].eq("odor"), "action"] == "omitted (odor below floor)").all()
+
+
+def test_figure_text_is_at_least_9pt_and_compared_panels_share_y(tmp_path):
+    atr, ev, traces, kw = _run(tmp_path)
+    r = pt.analyze(atr, ev, traces, **kw)
+    fig = pt.fig_groups(r["L_curves"], r["L_tests"], "tuck", "groups")
+    assert min(t.get_fontsize() for t in fig.findobj(matplotlib.text.Text) if t.get_text()) >= 9
+    n = len(tg.split_groups(atr, "groups"))                                  # Odor10sP + the three Sensitivity sets
+    axes = [a for a in fig.axes if a.get_visible()]
+    assert n == 4 and len(axes) % n == 0
+    for row in range(len(axes) // n):
+        assert len({axes[n * row + i].get_ylim() for i in range(n)}) == 1
+    plt.close("all")
+
+
+def test_underpowered_panel_is_greyed_and_labelled(tmp_path):
+    atr, ev, traces, kw = _run(tmp_path, n_sens=5)                           # 20 tucks per pre / post set, 5 flies
+    r = pt.analyze(atr, ev, traces, **kw)
+    fig = pt.fig_groups(r["L_curves"], r["L_tests"], "tuck", "groups")
+    assert any("underpowered (n = 20 events, 5 flies)" in a.get_title(loc="left") for a in fig.axes)
+    plt.close("all")
+
+
+def test_null_lines_carry_a_validated_grey_and_a_line_style(tmp_path, monkeypatch):
+    # dataviz validator, 2026-12-11: node <dataviz base>/scripts/validate_palette.js "<colours>" --mode light --pairs all
+    # (CVD separation / normal-vision floor lines; worst all-pairs dE):
+    #   "#e87ba4,#9a9a9a"          CVD 3.6 (deutan) FAIL, normal 14.4 FAIL  -> trained panels cannot use NULL
+    #   "#4f9fe0,#9a9a9a"          CVD 10.6 (protan) PASS, normal 12.5 FAIL -> control panels cannot use NULL
+    #   "#e87ba4,#666666,#000000"  CVD 15.2 (protan) PASS, normal 25.0 PASS (trained: TEXT2 nulls, black bar / C1 line)
+    #   "#4f9fe0,#666666,#000000"  CVD 19.8 (deutan) PASS, normal 21.1 PASS (control)
+    #   "#1f6fb2,#666666"          CVD 12.1 (protan) PASS, normal 13.0 FAIL -> Odor10sP keeps NULL
+    #   "#9f003e,#666666"          CVD 6.7 (deutan) WARN, normal 19.0 PASS  -> 3Oct July keeps NULL
+    #   "#1f6fb2,#9a9a9a,#000000"  CVD 16.9 (protan) PASS, normal 20.3 PASS (Odor10sP)
+    #   "#c4541a,#9a9a9a,#000000"  CVD 14.9 (deutan) PASS, normal 18.9 PASS (the Sensitivity sets, also in L5)
+    #   "#9f003e,#9a9a9a,#000000"  CVD 22.9 (deutan) PASS, normal 29.7 PASS (3Oct July)
+    # Every run ends "FAILED" only through the neutrals' chroma-floor FAIL (#9a9a9a, #666666, #000000) and #000000's
+    # lightness-band FAIL, expected for greys and black; contrast WARN (< 3:1) for #e87ba4 2.69, #4f9fe0 2.85 and
+    # #9a9a9a 2.81 is met by the group-labelled panel titles and the legend naming each null by its line style.
+    assert pt.null_color("trained") == pt.null_color("control") == st.TEXT2
+    assert all(pt.null_color(g) == st.NULL for g in ("odor10sp", "3oct_july", *tg.SENS_GROUPS))
+    atr, ev, traces, kw = _run(tmp_path)
+    r = pt.analyze(atr, ev, traces, **{**kw, "c1_events": _c1_events(ev)})
+    figs = [pt.fig_primary(r["L_curves"], r["L_tests"]),
+            pt.fig_groups(r["L_curves"], r["L_tests"], "tuck", "groups"),
+            pt.fig_groups(r["L_curves"], r["L_tests"], "tuck", "trained_vs_control"),
+            pt.fig_c1(r["L_curves"], r["L5_comparison_with_C1"])]
+    style, seen = {"shuffle_null": "--", "jitter_null": ":"}, set()
+    for fig in figs:
+        for ax in fig.axes:
+            for line in (ln for ln in ax.lines if ln.get_gid() in style):
+                assert matplotlib.colors.to_hex(line.get_color()) == pt.null_color(ax.get_gid())
+                assert line.get_linestyle() == style[line.get_gid()]
+                seen.add((ax.get_gid(), line.get_gid()))
+            assert all(c.get_hatch() for c in ax.collections if c.get_gid() == "shuffle_null_band")
+    assert {("trained", "shuffle_null"), ("control", "jitter_null"), ("odor10sp", "shuffle_null"),
+            ("sensitivity_pre", "jitter_null")} <= seen
+    assert pt.TRIGGER_WORDS[pt.PRIMARY[0]] in _all_text(figs[0])
+    monkeypatch.setattr(pt, "PRIMARY", ("extension", "abd_dist"))             # the one switch renames L0
+    assert pt.primary_figure_name() == "L0_primary_extension_abd_dist.png"
+    assert "a proboscis extension" in _all_text(pt.fig_primary(r["L_curves"], r["L_tests"]))
+    plt.close("all")
