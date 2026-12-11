@@ -493,3 +493,21 @@ def test_null_lines_carry_a_validated_grey_and_a_line_style(tmp_path, monkeypatc
     assert pt.primary_figure_name() == "L0_primary_extension_abd_dist.png"
     assert "a proboscis extension" in _all_text(pt.fig_primary(r["L_curves"], r["L_tests"]))
     plt.close("all")
+
+
+def test_significance_label_stays_inside_the_axes_for_a_late_wide_cluster():
+    # real-data review (Task 5): a cluster of 0..3 s put its p label left of the bar, past the y axis and over its ticks
+    import types
+    tau = np.linspace(-2, 3, 201)
+    z = np.zeros(201)
+    idx = {("tuck", "groups", "odor10sp", "all", "abd_dist", "observed"): pd.DataFrame(
+        dict(t_s=tau, mean=z, lo=z - 1, hi=z + 1, n_events=30, n_trials=30, n_flies=12, powered=True))}
+    v = types.SimpleNamespace(p_holm=0.019, best_start_s=-0.4, best_stop_s=3.0)
+    tl = {("tuck", "groups", "odor10sp", "all", "abd_dist", "vs_shuffle_null"): v}
+    fig, ax = plt.subplots(figsize=(3, 3))
+    pt._draw_panel(ax, idx, tl, "tuck", "groups", "odor10sp", "all", "abd_dist")
+    fig.canvas.draw()
+    box = ax.get_window_extent()
+    txt = [t for t in ax.texts if "p_holm" in t.get_text()][0]
+    assert txt.get_window_extent().x0 >= box.x0 - 1
+    plt.close("all")

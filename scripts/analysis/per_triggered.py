@@ -628,9 +628,15 @@ def _draw_panel(ax, idx, tl, trigger, split, group, stratum, signal, *, show_nul
         if v is not None and np.isfinite(v.p_holm) and v.p_holm < 0.05 and np.isfinite(v.best_start_s):
             ax.plot([v.best_start_s, v.best_stop_s], [0.03, 0.03], transform=ax.get_xaxis_transform(), color="black",
                     lw=4, solid_capstyle="butt", zorder=5, gid="significance_bar")
-            ax.text(v.best_stop_s + 0.05 if v.best_stop_s < 2.0 else v.best_start_s - 0.05, 0.03,
-                    _fmt_p(v.p_holm), transform=ax.get_xaxis_transform(), fontsize=9, va="center",
-                    ha="left" if v.best_stop_s < 2.0 else "right", color="black", zorder=5)
+            w = 1.7                                    # label width in s on a 5 s axis (9 pt, 4-column figures)
+            if v.best_stop_s + 0.05 + w <= 3.0:
+                x, y, ha = v.best_stop_s + 0.05, 0.03, "left"
+            elif v.best_start_s - 0.05 - w >= -2.0:
+                x, y, ha = v.best_start_s - 0.05, 0.03, "right"
+            else:                                      # no room beside the bar: above its right end, inside the axes
+                x, y, ha = 2.95, 0.10, "right"
+            ax.text(x, y, _fmt_p(v.p_holm), transform=ax.get_xaxis_transform(), fontsize=9, va="center", ha=ha,
+                    color="black", zorder=5)
     lo, hi = np.nanmin(lows) if np.isfinite(lows).any() else np.nan, np.nanmax(highs) if np.isfinite(highs).any() else np.nan
     return (lo, hi) if np.isfinite(lo) and np.isfinite(hi) else None
 
