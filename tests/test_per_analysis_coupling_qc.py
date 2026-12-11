@@ -192,3 +192,11 @@ def test_cli_check_exits_1_when_a_gating_check_fails(monkeypatch, tmp_path):
     with pytest.raises(SystemExit) as e:
         cli.main(["check"])
     assert e.value.code == 1 and (tmp_path / "coupling_checks.csv").exists()
+
+
+def test_window_info_row_compares_window_objects_without_iterating_them():
+    """The real-data run crashed on tuple(Window): a Window is a dataclass, not a pair."""
+    from scripts.analysis import per_coupling_data as cli
+    row = cli.window_info_row()
+    assert row["check"] == "info J2 window" and row["gating"] is False and row["passed"] is True
+    assert row["observed"] in ("True", "False") and "09:40" in row["detail"]

@@ -80,11 +80,16 @@ def run_checks() -> list[dict]:
     top = off[off["n_off_nominal"] > 0].sort_values("n_off_nominal", ascending=False).head(8)
     out.append(qc._row("info odor_dur_s off nominal", "reported, not gated", f"{n_off} of {len(trials)} trials", True,
                        False, "; ".join(f"{r.cohort}/{r.odor}: {r.n_off_nominal}/{r.n_trials}" for r in top.itertuples())))
-    cfg_w = config.load_windows(cd.operative_config())[0]
-    same = tuple(config.load_windows()[0]) == tuple(cfg_w)
-    out.append(qc._row("info J2 window", "J2's config window equals the operative config's", str(same), True, False,
-                       f"J2 reads {config.load_windows()[0]}; operative {cfg_w}"))
+    out.append(window_info_row())
     return out
+
+
+def window_info_row() -> dict:
+    """Info row: does J2's own config window (module default) equal the operative config's day window?"""
+    j2_w = cd._tuple_window(config.load_windows()[0])
+    cfg_w = cd._tuple_window(config.load_windows(cd.operative_config())[0])
+    return qc._row("info J2 window", "J2's config window equals the operative config's", str(j2_w == cfg_w), True,
+                   False, f"J2 reads {j2_w}; operative {cfg_w}")
 
 
 def cmd_check(a=None) -> None:
