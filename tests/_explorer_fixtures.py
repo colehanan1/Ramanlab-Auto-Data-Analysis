@@ -1,6 +1,12 @@
 """Synthetic data layer for the explorer tests (plan S Task 2): small, pinned, no real data."""
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
+import pytest
 
 from per_analysis import coupling_data as cd
 
@@ -115,3 +121,44 @@ def _keys():
 _K = _keys()
 K0, K1, K2, K3 = _K[0], _K[1], _K[2], _K[3]
 KS_PRE = _K[30]
+
+
+def _ffmpeg():
+    return shutil.which("ffmpeg") or str(Path(sys.executable).with_name("ffmpeg"))
+
+
+def write_tiny_mp4(path: Path) -> Path:
+    """64x48 at 40 fps, 40 frames (1 s)."""
+    exe = _ffmpeg()
+    if not Path(exe).exists():
+        pytest.skip("ffmpeg not available")
+    subprocess.run([exe, "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=64x48:rate=40",
+                    "-t", "1", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(path)], check=True)
+    return Path(path)
+
+
+def fake_raw_tree(raw: Path, abd: Path, keys, *, video: Path | None = None, garbage: bool = False) -> None:
+    """Per key: a production distances parquet, a matching abdomen geometry parquet and (optionally) a video."""
+    from per_analysis import tuck_data
+    t, _, _ = fake_layer()
+    by_key = t.set_index("trial_key")
+    for key in keys:
+        r = by_key.loc[key]
+        ds, batch, phase, n, fly = r["dataset"], r["batch"], r["phase"], int(r["trial_num"]), str(r["fly_number"])
+        stem = f"{batch}_{phase}_{n}"
+        d = Path(raw) / ds / batch / stem
+        d.mkdir(parents=True, exist_ok=True)
+        cols = {c: np.full(10, np.nan) for c in tuck_data.SIGNAL_COLS}
+        cols.update(x_class0=np.full(10, 40.0), y_class0=np.full(10, 20.0), eye_live_x=np.full(10, 40.0),
+                    eye_live_y=np.full(10, 20.0), x_class1=np.full(10, 41.0), y_class1=np.full(10, 30.0))
+        pd.DataFrame(cols).to_parquet(d / f"{stem}_fly{fly}_distances.parquet")
+        g = Path(abd) / ds / batch / "geometry" / stem
+        g.mkdir(parents=True, exist_ok=True)
+        pd.DataFrame({"eye_x": np.full(10, 40.5), "eye_y": np.full(10, 20.5), "abdomen_x": np.full(10, 20.0),
+                      "abdomen_y": np.full(10, 22.0), "tip_x": np.full(10, 10.0),
+                      "tip_y": np.full(10, 30.0)}).to_parquet(g / f"{stem}_fly{fly}_geometry.parquet")
+        name = Path(raw) / ds / batch / f"output_{stem}_Odor-1_20261201_115222.mp4"
+        if garbage:
+            name.write_bytes(b"not a video")
+        elif video is not None:
+            shutil.copy(video, name)

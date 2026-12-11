@@ -6,8 +6,18 @@ sets (user decision D1) come from ``coupling_data.sensitivity_set_mask``, read a
 """
 from __future__ import annotations
 
+import fnmatch
+import functools
+import json
 import math
+import os
+import shutil
+import subprocess
+import sys
+import threading
 import warnings
+from fractions import Fraction
+from urllib.parse import quote
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -159,6 +169,8 @@ class ExplorerData:
     raw_roots: tuple | None = None
     abdomen_root: Path | None = None
     _static: pd.DataFrame = field(default=None, init=False, repr=False)
+    _video_cache: dict = field(default_factory=dict, init=False, repr=False)
+    _video_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _pos: dict = field(default_factory=dict, init=False, repr=False)
 
     @classmethod
@@ -402,3 +414,144 @@ def group_payload(data: ExplorerData, mask, *, max_traces: int = MAX_TRACES_DEFA
     return json_safe({**comp, "t": trace_list(t, 5), "odor_durations": odor_durations, "caveats": caveats,
                       "underpowered": comp["n_flies"] < MIN_FLIES or comp["n_trials"] < MIN_TRIALS,
                       "keys_shown": [sel["trial_key"].iloc[j] for j in shown], "signals": signals})
+
+
+# --- video: lookup, container-rate sync, crop box (plan S Task 3) -----------------------------------------
+VIDEO_GLOB = "output_*_{phase}_{num}_*.mp4"       # the same glob as tuck_review._video_for (ruling R2)
+FFPROBE_TIMEOUT_S = 20
+
+
+@functools.lru_cache(maxsize=512)
+def _listing(directory: str) -> tuple:
+    try:
+        return tuple(sorted(os.listdir(directory)))
+    except OSError:
+        return ()
+
+
+def find_video(dataset: str, batch: str, phase: str, trial_num: int, roots: Sequence[Path] | None = None):
+    """``(path, n_candidates)``: the largest matching mp4 in the first root that has any, else ``(None, 0)``."""
+    pattern = VIDEO_GLOB.format(phase=phase, num=int(trial_num))
+    for root in (RAW_ROOTS if roots is None else roots):
+        d = Path(root) / dataset / batch
+        hits = [d / n for n in _listing(str(d)) if fnmatch.fnmatchcase(n, pattern)]
+        if hits:
+            def size(p):
+                try:
+                    return p.stat().st_size
+                except OSError:
+                    return -1
+            return max(hits, key=lambda p: (size(p), p.name)), len(hits)
+    return None, 0
+
+
+def _ffprobe() -> str:
+    return shutil.which("ffprobe") or str(Path(sys.executable).with_name("ffprobe"))
+
+
+def video_info(path: Path) -> dict | None:
+    try:
+        st = Path(path).stat()
+    except OSError:
+        return None
+    return _video_info_cached(str(path), st.st_size, st.st_mtime_ns)
+
+
+@functools.lru_cache(maxsize=1024)
+def _video_info_cached(path: str, _size: int, _mtime_ns: int) -> dict | None:
+    try:
+        out = subprocess.run(
+            [_ffprobe(), "-v", "error", "-select_streams", "v:0", "-show_entries",
+             "stream=width,height,avg_frame_rate,r_frame_rate,nb_frames", "-of", "json", path],
+            capture_output=True, text=True, timeout=FFPROBE_TIMEOUT_S, check=True)
+        st = json.loads(out.stdout)["streams"][0]
+        rate = st.get("avg_frame_rate") or "0/0"
+        if Fraction(rate) == 0:
+            rate = st.get("r_frame_rate") or "0/0"
+        fps = float(Fraction(rate))
+        if not fps > 0:
+            return None
+        nb = st.get("nb_frames")
+        return {"width": int(st["width"]), "height": int(st["height"]), "video_fps": fps,
+                "n_frames": int(nb) if nb not in (None, "N/A", "") else None}
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, IndexError, ZeroDivisionError):
+        return None
+
+
+def sync_params(odor_on_s: float, fps: float, video_fps: float | None) -> dict:
+    """Plot time t -> video time ``t0 + t * rate`` (frame k of production is frame k of the video)."""
+    onset_frame = int(round(odor_on_s * fps))
+    vf = fps if video_fps is None else video_fps
+    return {"onset_frame": onset_frame, "t0": (onset_frame + 0.5) / vf, "rate": fps / vf,
+            "approximate": video_fps is None}
+
+
+def naive_drift_s(onset_frame: int, fps: float, video_fps: float, t_end_s: float = cd.POST_S) -> float:
+    return (onset_frame + t_end_s * fps) * (1 / video_fps - 1 / fps)
+
+
+def crop_box(points: Sequence[tuple[float, float]], frame_w: int, frame_h: int, *, pad: float = 60.0,
+             min_side: float = 300.0) -> dict | None:
+    pts = [(float(x), float(y)) for x, y in points if math.isfinite(x) and math.isfinite(y)]
+    if not pts:
+        return None
+    xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+    side = math.ceil(max(max(xs) - min(xs) + 2 * pad, max(ys) - min(ys) + 2 * pad, min_side))
+    side = int(min(side, frame_w, frame_h))
+    cx, cy = (max(xs) + min(xs)) / 2, (max(ys) + min(ys)) / 2
+    x0 = int(min(max(round(cx - side / 2), 0), frame_w - side))
+    y0 = int(min(max(round(cy - side / 2), 0), frame_h - side))
+    return {"x0": x0, "y0": y0, "side": side}
+
+
+def _med(a) -> float:
+    a = np.asarray(a, float)
+    return float(np.nanmedian(a)) if np.isfinite(a).any() else math.nan
+
+
+def fly_points(dataset, batch, phase, trial_num, fly_number, *, raw_roots, abdomen_root) -> list:
+    """Eye, proboscis tip, then (when a geometry table matches the eye) abdomen centre and tip: medians."""
+    from .abdomen_coupling import match_geometry_fly
+    dp = tuck_data.distances_path(dataset, batch, phase, int(trial_num), str(fly_number), roots=raw_roots)
+    if dp is None:
+        return []
+    d = tuck_data.read_signals(dp)
+    eye = (_med(d["eye_live_x"].fillna(d["x_class0"])), _med(d["eye_live_y"].fillna(d["y_class0"])))
+    pts = [eye, (_med(d["x_class1"]), _med(d["y_class1"]))]
+    gdir = Path(abdomen_root) / dataset / batch / "geometry" / Path(dp).parent.name
+    g = match_geometry_fly(eye, gdir, fly_number)
+    if g is not None:
+        try:
+            gt = pd.read_parquet(g, columns=["abdomen_x", "abdomen_y", "tip_x", "tip_y"])
+            pts += [(_med(gt["abdomen_x"]), _med(gt["abdomen_y"])), (_med(gt["tip_x"]), _med(gt["tip_y"]))]
+        except Exception:  # noqa: BLE001 - an unreadable geometry table just drops those points
+            pass
+    return [p for p in pts if math.isfinite(p[0]) and math.isfinite(p[1])]
+
+
+def video_block(data: ExplorerData, key: str) -> dict:
+    with data._video_lock:
+        hit = data._video_cache.get(key)
+    if hit is not None:
+        return hit
+    r = data.trials.iloc[data.row(key)]
+    roots = tuple(RAW_ROOTS if data.raw_roots is None else data.raw_roots)
+    path, n = find_video(r["dataset"], r["batch"], r["phase"], int(r["trial_num"]), roots)
+    if path is None:
+        out = {"available": False, "reason": "no video for this trial in " + ", ".join(str(x) for x in roots)}
+    else:
+        info = video_info(path)
+        if info is None:
+            out = {"available": False, "reason": f"video file unreadable (ffprobe failed): {path.name}"}
+        else:
+            abd = data.abdomen_root if data.abdomen_root is not None else tuck_data.ABDOMEN_ROOT
+            pts = fly_points(r["dataset"], r["batch"], r["phase"], int(r["trial_num"]), r["fly_number"],
+                             raw_roots=roots, abdomen_root=abd)
+            out = {"available": True, "url": "/video?key=" + quote(key, safe=""), "file": path.name,
+                   "n_candidates": n, "width": info["width"], "height": info["height"],
+                   "video_fps": info["video_fps"], "n_frames": info["n_frames"],
+                   "sync": sync_params(float(r["odor_on_s"]), float(r["fps"]), info["video_fps"]),
+                   "crop": crop_box(pts, info["width"], info["height"])}
+    with data._video_lock:
+        data._video_cache[key] = out
+    return out

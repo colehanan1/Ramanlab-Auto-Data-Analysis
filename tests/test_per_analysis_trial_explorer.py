@@ -1,7 +1,8 @@
 import json
+import urllib.parse
 import numpy as np, pandas as pd, pytest
 from per_analysis import coupling_data as cd, trial_explorer as te
-from _explorer_fixtures import K0, K1, K2, K3, KS_PRE, fake_layer, mini_layer
+from _explorer_fixtures import K0, K1, K2, K3, KS_PRE, fake_layer, fake_raw_tree, mini_layer, write_tiny_mp4
 
 @pytest.fixture
 def data():
@@ -167,3 +168,81 @@ def test_load_motifs_maps_p_runs_schema_with_names(tmp_path):       # coordinato
                                                      {"motif": "3", "name": "raised · fast"}]
     assert te.load_motifs(rp, names_path=tmp_path / "gone.csv")["name"].tolist() == ["3", "1"]   # names optional
 
+
+
+# --- Task 3: video lookup, sync, crop -----------------------------------------------------------------
+@pytest.fixture(scope="module")
+def tiny(tmp_path_factory):
+    return write_tiny_mp4(tmp_path_factory.mktemp("v") / "tiny.mp4")
+
+def test_video_info_reads_size_and_container_rate(tiny):
+    assert te.video_info(tiny) == {"width": 64, "height": 48, "video_fps": pytest.approx(40.0), "n_frames": 40}
+
+def test_video_info_is_none_for_unreadable_or_missing_files(tmp_path):
+    bad = tmp_path / "bad.mp4"; bad.write_bytes(b"not a video")
+    assert te.video_info(bad) is None and te.video_info(tmp_path / "none.mp4") is None
+
+def test_find_video_matches_phase_and_number_exactly(tmp_path):
+    d = tmp_path / "DS" / "b_rig_2"; d.mkdir(parents=True)
+    names = ("output_b_testing_1_IsoamylAcetate-1_20261201_115222.mp4", "output_b_testing_10_LightOnly_20261201_123454.mp4",
+             "output_b_pretest_1_Citral-1_20261008_130959.mp4")
+    for n in names:
+        (d / n).write_bytes(b"x")
+    assert te.find_video("DS", "b_rig_2", "testing", 1, roots=(tmp_path,)) == (d / names[0], 1)
+    assert te.find_video("DS", "b_rig_2", "testing", 10, roots=(tmp_path,))[0] == d / names[1]
+    assert te.find_video("DS", "b_rig_2", "pretest", 1, roots=(tmp_path,))[0] == d / names[2]
+    assert te.find_video("DS", "b_rig_2", "testing", 2, roots=(tmp_path,)) == (None, 0)
+    assert te.find_video("DS", "b_rig_2", "testing", 1, roots=(tmp_path / "missing",)) == (None, 0)
+
+def test_find_video_prefers_the_largest_duplicate_and_the_first_root(tmp_path):    # Review Focus 1
+    a, b = tmp_path / "r1" / "DS" / "b", tmp_path / "r2" / "DS" / "b"
+    a.mkdir(parents=True); b.mkdir(parents=True)
+    (a / "output_b_testing_1_X-1_20261201_110000.mp4").write_bytes(b"x" * 100)
+    (a / "output_b_testing_1_X-1_20261201_120000.mp4").write_bytes(b"x" * 5000)
+    (b / "output_b_testing_1_X-1_20261201_130000.mp4").write_bytes(b"x" * 9000)
+    path, n = te.find_video("DS", "b", "testing", 1, roots=(tmp_path / "r1", tmp_path / "r2"))
+    assert path.name.endswith("120000.mp4") and n == 2
+
+def test_find_video_uses_the_tuck_review_glob():
+    from per_analysis import tuck_review
+    import inspect
+    assert "output_*_{phase}_{num}_*.mp4" in inspect.getsource(tuck_review._video_for)
+
+def test_sync_params_use_the_video_container_rate():                               # Review Focus 1
+    s = te.sync_params(odor_on_s=29.425, fps=40.0, video_fps=39.052531)            # rig-3 container rate
+    assert s["onset_frame"] == 1177 and s["approximate"] is False
+    assert s["t0"] == pytest.approx(1177.5 / 39.052531) and s["rate"] == pytest.approx(40.0 / 39.052531)
+    assert s["t0"] + 10 * s["rate"] == pytest.approx(1577.5 / 39.052531)           # plot +10 s = frame 1577
+    assert te.sync_params(30.0, 40.0, None) == {"onset_frame": 1200, "t0": pytest.approx(1200.5 / 40.0),
+                                                "rate": 1.0, "approximate": True}
+    assert te.naive_drift_s(1177, 40.0, 39.052531) == pytest.approx(2577 * (1 / 39.052531 - 1 / 40.0))   # 1.56 s
+
+def test_crop_box_frames_head_and_abdomen_with_padding():
+    pts = [(760.4, 203.1), (761.0, 244.6), (531.6, 236.2), (469.0, 298.8)]      # eye, proboscis, abdomen, tip (real fly)
+    assert te.crop_box(pts, 1080, 1080, pad=60, min_side=300) == {"x0": 409, "y0": 45, "side": 412}
+    assert te.crop_box([(10.0, 10.0)], 1080, 1080) == {"x0": 0, "y0": 0, "side": 300}
+    assert te.crop_box([(32.0, 24.0)], 64, 48) == {"x0": 8, "y0": 0, "side": 48}
+    assert te.crop_box([(np.nan, np.nan)], 1080, 1080) is None
+
+def test_fly_points_reads_production_eye_tip_and_matched_abdomen(tmp_path):
+    raw, abd = tmp_path / "raw", tmp_path / "abd"
+    fake_raw_tree(raw, abd, [K0])
+    args = ("IAA-Odor10sP-Control-24-1", "december_02_batch_1", "testing", 1, "1")
+    assert te.fly_points(*args, raw_roots=(raw,), abdomen_root=abd) == [(40.0, 20.0), (41.0, 30.0), (20.0, 22.0), (10.0, 30.0)]
+    assert te.fly_points(*args, raw_roots=(raw,), abdomen_root=tmp_path / "none") == [(40.0, 20.0), (41.0, 30.0)]
+    assert te.fly_points("X", "y", "testing", 1, "1", raw_roots=(raw,), abdomen_root=abd) == []
+
+def test_video_block_reports_ready_missing_and_unreadable(tmp_path, tiny):        # Review Focus 1
+    raw, abd = tmp_path / "raw", tmp_path / "abd"
+    fake_raw_tree(raw, abd, [K0], video=tiny); fake_raw_tree(raw, abd, [K1], garbage=True)
+    d = te.ExplorerData.from_frames(*fake_layer(), raw_roots=(raw,), abdomen_root=abd)
+    ok = te.video_block(d, K0)
+    assert ok["available"] is True and ok["url"] == "/video?key=" + urllib.parse.quote(K0, safe="")
+    assert (ok["width"], ok["height"], ok["n_candidates"]) == (64, 48, 1) and ok["file"].endswith(".mp4")
+    assert ok["sync"] == te.sync_params(29.425, 40.0, ok["video_fps"])
+    c = ok["crop"]
+    assert 0 <= c["x0"] and c["x0"] + c["side"] <= 64 and 0 <= c["y0"] and c["y0"] + c["side"] <= 48
+    bad = te.video_block(d, K1)
+    assert bad["available"] is False and "unreadable" in bad["reason"]
+    none = te.video_block(d, K2)       # K3 is fly 2 of the same trial as K0, so it shares the video
+    assert none["available"] is False and "no video" in none["reason"]
