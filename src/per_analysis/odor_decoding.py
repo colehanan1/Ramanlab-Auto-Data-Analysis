@@ -10,6 +10,7 @@ This module holds pure functions; the hand-run CLI is ``scripts/analysis/per_odo
 """
 from __future__ import annotations
 
+import hashlib
 from typing import Iterable, Mapping, Sequence
 
 import numpy as np
@@ -339,3 +340,107 @@ def decoder_metrics(y: np.ndarray, P: np.ndarray, n_classes: int, *,
         out[f"ba_{name}"] = (float(np.mean([balanced_accuracy(y[m], p[m], n_classes) for p in preds]))
                              if m.any() else float("nan"))
     return out
+
+
+# ---- folds, models, out-of-fold probabilities (Task 4) -------------------------------------------------
+def make_folds(y: np.ndarray, groups: np.ndarray, *, n_splits: int = N_SPLITS, n_repeats: int = N_REPEATS,
+               seed: int = 0) -> np.ndarray:
+    """(R, n) int16 test-fold ids; every fly sits in exactly one test fold per repeat."""
+    from sklearn.model_selection import StratifiedGroupKFold
+    y = np.asarray(y)
+    out = np.full((n_repeats, len(y)), -1, dtype=np.int16)
+    for r in range(n_repeats):
+        cv = StratifiedGroupKFold(n_splits=n_splits, shuffle=True, random_state=seed + r)
+        for k, (_, test) in enumerate(cv.split(np.zeros(len(y)), y, groups)):
+            out[r, test] = k
+    return out
+
+
+def batch_folds(batches: np.ndarray, *, n_splits: int = 10) -> np.ndarray:
+    """(1, n) int16 test-fold ids that hold whole batches out."""
+    from sklearn.model_selection import GroupKFold
+    batches = np.asarray(batches)
+    k = min(n_splits, len(np.unique(batches)))
+    out = np.full((1, len(batches)), -1, dtype=np.int16)
+    for i, (_, test) in enumerate(GroupKFold(n_splits=k).split(np.zeros(len(batches)), groups=batches)):
+        out[0, test] = i
+    return out
+
+
+def assert_grouped(fold_ids: np.ndarray, groups: np.ndarray) -> None:
+    """Every trial has a fold, and no fly sits in two test folds of one repeat."""
+    F = np.atleast_2d(fold_ids)
+    groups = np.asarray(groups)
+    assert F.shape[1] == len(groups), "fold ids and groups differ in length"
+    for r, row in enumerate(F):
+        assert (row >= 0).all(), f"repeat {r}: a trial has no fold"
+        n_folds = pd.Series(row).groupby(groups).nunique()
+        bad = n_folds[n_folds > 1]
+        assert bad.empty, f"repeat {r}: fly {bad.index[0]} sits in {int(bad.iloc[0])} test folds"
+
+
+def array_hash(a: np.ndarray) -> str:
+    """sha1 of dtype, shape and bytes: fold, feature and label fingerprints."""
+    a = np.ascontiguousarray(a)
+    h = hashlib.sha1()
+    h.update(str(a.dtype).encode())
+    h.update(str(a.shape).encode())
+    h.update(a.tobytes())
+    return h.hexdigest()
+
+
+def assert_same_folds(hashes: Mapping[str, str]) -> None:
+    """Paired feature-set comparisons must run on identical folds."""
+    if len(set(hashes.values())) > 1:
+        raise AssertionError("fold hashes differ between variants: "
+                             + ", ".join(f"{k}={v[:8]}" for k, v in sorted(hashes.items())))
+
+
+def make_model(name: str, *, C: float = C_PRIMARY, seed: int = 0, n_jobs: int = 1):
+    if name == "logistic":
+        from sklearn.impute import SimpleImputer
+        from sklearn.linear_model import LogisticRegression
+        from sklearn.pipeline import make_pipeline
+        from sklearn.preprocessing import StandardScaler
+        return make_pipeline(SimpleImputer(strategy="median"), StandardScaler(),
+                             LogisticRegression(C=C, class_weight="balanced", max_iter=5000))
+    if name == "xgboost":
+        from xgboost import XGBClassifier
+        return XGBClassifier(n_estimators=200, max_depth=3, learning_rate=0.1, subsample=0.8,
+                             colsample_bytree=0.8, tree_method="hist", random_state=seed, n_jobs=n_jobs)
+    raise ValueError(f"unknown model {name!r}")
+
+
+def _fit_predict(name: str, Xtr, ytr, Xte, *, n_classes: int, C: float, seed: int, n_jobs: int) -> np.ndarray:
+    """Probabilities (n_test, K); a class absent from the training fold gets 0."""
+    model = make_model(name, C=C, seed=seed, n_jobs=n_jobs)
+    out = np.zeros((len(Xte), n_classes), dtype=np.float32)
+    if name == "logistic":
+        model.fit(Xtr, ytr)
+        out[:, model.classes_.astype(int)] = model.predict_proba(Xte)
+        return out
+    from sklearn.utils.class_weight import compute_sample_weight
+    classes, enc = np.unique(ytr, return_inverse=True)       # xgboost needs contiguous labels
+    if len(classes) < 2:
+        out[:, classes.astype(int)] = 1.0
+        return out
+    model.fit(Xtr, enc, sample_weight=compute_sample_weight("balanced", enc))
+    out[:, classes.astype(int)] = model.predict_proba(Xte)
+    return out
+
+
+def oof_proba(X: np.ndarray, y: np.ndarray, fold_ids: np.ndarray, model: str, *, n_classes: int,
+              C: float = C_PRIMARY, seed: int = 0, repeats: Sequence[int] | None = None,
+              n_jobs: int = 1) -> np.ndarray:
+    """Out-of-fold class probabilities (len(repeats), n, K) float32."""
+    X = np.asarray(X, dtype=float)
+    y = np.asarray(y).astype(int)
+    F = np.atleast_2d(fold_ids)
+    reps = list(range(F.shape[0])) if repeats is None else list(repeats)
+    P = np.zeros((len(reps), len(y), n_classes), dtype=np.float32)
+    for i, r in enumerate(reps):
+        for k in np.unique(F[r]):
+            test = F[r] == k
+            P[i, test] = _fit_predict(model, X[~test], y[~test], X[test], n_classes=n_classes, C=C,
+                                      seed=seed + r, n_jobs=n_jobs)
+    return P

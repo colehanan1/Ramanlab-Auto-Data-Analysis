@@ -338,3 +338,88 @@ def test_decoder_metrics_average_over_repeats_and_report_subsets():
     m = od.decoder_metrics(y, P, 2, subsets={"first_two": np.array([1, 1, 0, 0], bool)})
     assert m["ba"] == pytest.approx(0.75) and m["ba_first_two"] == pytest.approx(0.75)
     assert m["confusion"].tolist() == [[4, 0], [2, 2]] and m["recall"].tolist() == [1.0, 0.5]
+
+
+# ---- Task 4: folds, models, out-of-fold probabilities --------------------------------------------------
+def test_make_folds_groups_flies_and_tests_every_trial_once_per_repeat():
+    X, y, g = flies_xy(n_flies=40, iaa_twice=10)   # sklearn 1.4.2 repeats identically on perfectly balanced flies
+    F = od.make_folds(y, g, n_repeats=3)
+    assert F.shape == (3, len(y)) and F.min() == 0 and F.max() == 4
+    od.assert_grouped(F, g)
+    assert not np.array_equal(F[0], F[1])
+    np.testing.assert_array_equal(F, od.make_folds(y, g, n_repeats=3))
+
+
+def test_assert_grouped_rejects_a_fly_split_across_folds():
+    X, y, g = flies_xy(n_flies=10)
+    F = od.make_folds(y, g, n_repeats=1)
+    F[0, 0] = (F[0, 0] + 1) % 5
+    with pytest.raises(AssertionError, match="fly"):
+        od.assert_grouped(F, g)
+
+
+def test_folds_are_unchanged_by_a_within_fly_permutation():      # one fold set serves the null
+    X, y, g = flies_xy(n_flies=40, iaa_twice=10)
+    yp, rng = y.copy(), np.random.default_rng(1)
+    for f in np.unique(g):
+        yp[g == f] = rng.permutation(yp[g == f])
+    np.testing.assert_array_equal(od.make_folds(y, g), od.make_folds(yp, g))
+
+
+def test_folds_are_asserted_identical_across_feature_sets():    # spec 14 acceptance
+    od.assert_same_folds({"per": "h1", "both": "h1"})
+    with pytest.raises(AssertionError, match="abdomen"):
+        od.assert_same_folds({"per": "h1", "abdomen": "h2"})
+
+
+def test_array_hash_tells_arrays_apart():
+    a = np.arange(6, dtype=np.int16)
+    assert od.array_hash(a) == od.array_hash(a.copy())
+    assert od.array_hash(a) != od.array_hash(a.astype(np.int32))
+    assert od.array_hash(a) != od.array_hash(a.reshape(2, 3))
+    assert od.array_hash(a) != od.array_hash(a[::-1].copy())
+
+
+def test_batch_folds_hold_out_whole_batches():
+    F = od.batch_folds(np.array(["b1", "b1", "b2", "b3", "b3", "b4"]), n_splits=2)
+    assert F.shape == (1, 6) and len(set(F[0])) == 2 and F[0, 0] == F[0, 1] and F[0, 3] == F[0, 4]
+
+
+def test_random_features_give_chance_balanced_accuracy():       # spec 14 acceptance
+    X, y, g = flies_xy(n_flies=100, p=40, iaa_twice=30, seed=7)
+    P = od.oof_proba(X, y, od.make_folds(y, g), "logistic", n_classes=8)
+    assert P.shape == (10, len(y), 8)
+    assert abs(od.decoder_metrics(y, P, 8)["ba"] - 1 / 8) <= 0.03
+
+
+def test_planted_class_signal_is_recovered():                   # spec 14 acceptance
+    X, y, g = flies_xy(n_flies=60, p=40, signal=1.0, cols=slice(20, 40), seed=2)
+    F = od.make_folds(y, g)
+    m = od.decoder_metrics(y, od.oof_proba(X, y, F, "logistic", n_classes=8), 8)
+    assert m["ba"] >= 0.6 and np.nanmin(m["recall"]) > 0.3
+    m0 = od.decoder_metrics(y, od.oof_proba(X[:, :20], y, F, "logistic", n_classes=8), 8)
+    assert abs(m0["ba"] - 1 / 8) <= 0.05                        # the signal-free half
+
+
+def test_xgboost_returns_normalised_probabilities():
+    X, y, g = flies_xy(n_flies=30, p=10, signal=1.0)
+    P = od.oof_proba(X, y, od.make_folds(y, g, n_repeats=1), "xgboost", n_classes=8)
+    assert P.shape == (1, len(y), 8) and np.allclose(P.sum(axis=2), 1, atol=1e-5)
+
+
+def test_oof_probabilities_stay_aligned_when_a_class_is_missing_from_a_training_fold():   # Review Focus 2
+    X, y, g = flies_xy(n_flies=30, p=10, signal=1.0)
+    y = y.copy()
+    y[(g != g[0]) & (y == 7)] = 6                                # class 7 lives in one fly only
+    F = od.make_folds(y, g, n_repeats=1)
+    held = F[0] == F[0][g == g[0]][0]
+    for model in ("logistic", "xgboost"):
+        P = od.oof_proba(X, y, F, model, n_classes=8)
+        assert np.allclose(P[0, held, 7], 0.0) and np.allclose(P[0].sum(axis=1), 1, atol=1e-5)
+
+
+def test_oof_survives_a_feature_that_is_nan_in_every_training_trial():                   # Review Focus 2
+    X, y, g = flies_xy(n_flies=30, p=10)
+    X[:, 3] = np.nan
+    for model in ("logistic", "xgboost"):
+        assert np.isfinite(od.oof_proba(X, y, od.make_folds(y, g, n_repeats=1), model, n_classes=8)).all()
