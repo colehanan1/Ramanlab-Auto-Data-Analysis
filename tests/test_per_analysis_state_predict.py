@@ -477,3 +477,82 @@ def test_within_between_epv_guard_skips_a_starved_sized_set(monkeypatch):
 def test_synthetic_checks_pass():
     s = sp.synthetic_checks(n_repeats=2, n_boot=200, n_perm=49)
     assert len(s) == 3 and s.passed.all(), s.to_string()
+
+
+# --- Task 8: feature-missing, decile, calibration, per-level delta, 3Oct held-out -------------------
+def test_feature_missing_lists_every_set_side_by_side_with_n():
+    ft = sp.simulate_trials(16, 6, seed=0)                        # f0-f7 Odor10sP test, f8-f15 Sensitivity
+    ft.loc[ft.index[:5], "abd_speed_mean"] = np.nan               # 5 of fly f0's 6 trials
+    m = sp.feature_missing(ft)
+    assert m.set.unique().tolist() == list(sp.SET_NAMES)          # every set; the three Sensitivity sets side by side
+    assert m.groupby(["set", "cohort"]).size().eq(2 * len(sp.STATE_FEATURES)).all()   # features + "_g" copies
+    r = m.set_index(["set", "cohort", "feature"])
+    k = r.loc[("both_pooled", "odor10sp", "abd_speed_mean")]
+    assert (k.n_trials, k.n_flies, k.n_nan) == (48, 8, 5) and k.nan_frac == pytest.approx(5 / 48)
+    for w in cd.SENSITIVITY_SETS:                                 # each set carries its own n
+        d = ft[sp.set_mask(ft, f"unstarved_{w}")]
+        k = r.loc[(f"unstarved_{w}", "sensitivity", "abd_speed_mean")]
+        assert (k.n_trials, k.n_flies, k.n_nan) == (len(d), d.fly_id.nunique(), 0)
+    e = r.loc[("heldout_3oct", "all", "abd_speed_mean")]          # no 3Oct rows: listed, not dropped
+    assert e.n_trials == 0 and np.isnan(e.nan_frac)
+
+
+def test_decile_bins_merge_tied_edges():
+    b = sp.decile_bins(np.r_[np.zeros(60), np.linspace(0.1, 1, 40), np.nan])
+    assert b[-1] == -1 and set(b[:60]) == {0} and b[:-1].max() < 9
+
+
+def test_decile_table_pools_trials_and_greys_small_bins():
+    df = pd.DataFrame(dict(panel="A", x=0.0, y=[1.0] * 10 + [0.0] * 10,
+                           fly_id=["f0"] * 10 + [f"f{i}" for i in range(1, 6) for _ in range(2)]))
+    r = sp.decile_table(df, "x", "y", "panel", n_boot=200).iloc[0]
+    assert r.rate == pytest.approx(0.5)                 # mean of fly means would be 1/6
+    assert r.n_flies == 6 and not r.floor_ok and np.isnan(r.ci_lo)
+
+
+def test_decile_table_ci_brackets_rate():
+    rng = np.random.default_rng(0)
+    df = pd.DataFrame(dict(panel="A", x=rng.random(400), y=(rng.random(400) < 0.3).astype(float),
+                           fly_id=np.repeat(np.arange(40), 10)))
+    t = sp.decile_table(df, "x", "y", "panel", n_boot=300)
+    ok = t[t.floor_ok]
+    assert len(ok) and ((ok.ci_lo <= ok.rate) & (ok.rate <= ok.ci_hi)).all()
+
+
+def test_calibration_table_bins_by_predicted_quantile():
+    rng = np.random.default_rng(1)
+    p = rng.random(4000)
+    t = sp.calibration_table((rng.random(4000) < p).astype(float), p, np.repeat(np.arange(400), 10), n_boot=200)
+    assert len(t) == 10 and (abs(t.rate - t.p_mean) < 0.12).all()
+
+
+def test_split_delta_lists_every_level_and_reproduces_the_row():
+    df = sp.simulate_trials(80, 12, beta_state=1.0, seed=8)
+    df.loc[df.index[:10], "odor"] = "rare"                               # one fly, 10 trials: under the floor
+    r = sp.evaluate_row(df, _row("primary_pooled"), n_repeats=2, n_boot=200, n_perm=0, keep_oof=True)
+    levels = sorted(df.odor.unique()) + ["never-run"]
+    t = sp.split_delta(r["oof"], r["P_model"], r["P_base"], "odor", levels=levels, n_boot=200)
+    by = t.set_index("level")
+    assert t.level.tolist() == levels + ["all"] and set(t.status) == {"ok", "underpowered"}
+    assert by.loc["rare", "status"] == "underpowered" and by.loc["rare", "n_trials"] == 10
+    assert np.isnan(by.loc["rare", "delta"]) and by.loc["never-run", "n_trials"] == 0
+    assert (by.loc["all", "delta"], by.loc["all", "delta_lo"], by.loc["all", "delta_hi"]) == \
+           pytest.approx((r["delta"], r["delta_lo"], r["delta_hi"]))     # the row's own draws: no refit
+    assert set(sp.split_delta(r["oof"], None, None, "odor").status) == {"underpowered"}
+
+
+def test_heldout_eval_statuses():
+    train = sp.simulate_trials(80, 12, beta_state=1.0, seed=6)
+    assert sp.heldout_eval(train, "both_pooled")["status"] == "no_3oct_rows"
+    oct_ = sp.simulate_trials(40, 12, beta_state=1.0, seed=7).assign(cohort="3oct_july", starved=1.0)
+    oct_["fly_id"] = "3oct/" + oct_.fly_id
+    oct_["group"] = np.where(oct_.trial_pos % 2, "trained", "control")
+    oct_.loc[oct_.trial_pos == 1, "odor"] = "july-only-odor"
+    assert sp.heldout_eval(pd.concat([train, oct_.assign(responded=np.nan)]), "both_pooled")["status"] == "unscored"
+    few = oct_[oct_.fly_id.isin(oct_.fly_id.unique()[:5])]
+    assert sp.heldout_eval(pd.concat([train, few]), "both_pooled")["status"] == "underpowered"
+    for w in cd.SENSITIVITY_SETS:
+        r = sp.heldout_eval(pd.concat([train, oct_]), f"both_{w}", n_boot=200)
+        assert r["status"] == "ok" and r["train_set"] == f"both_{w}" and r["n_unseen_odor"] == 40
+        assert r["model_score"] > r["base_score"] and 0 <= r["model_lo"] <= r["model_hi"] <= 1
+        assert len(r["oof"]) == len(oct_)

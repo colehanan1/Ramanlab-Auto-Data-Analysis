@@ -947,3 +947,157 @@ def synthetic_checks(*, n_repeats=N_REPEATS, n_boot=N_BOOT, n_perm=200, workers=
                 "auc_full": r["model_score"], **g,
                 "passed": bool(g["gee_between_p"] < 0.05 and abs(g["gee_within_est"]) < 0.2)})
     return pd.DataFrame(out, columns=list(_SYN_COLS))
+
+
+# ---------------------------------------------------------------------------
+# Task 8: feature-missing, decile, calibration and per-level delta tables; 3Oct held-out application
+# ---------------------------------------------------------------------------
+def feature_missing(df: pd.DataFrame) -> pd.DataFrame:
+    """NaN count of every model feature in every analysis set (one block per cohort, then ``all``)."""
+    feats = list(STATE_FEATURES) + [c + GUARD_SUFFIX for c in STATE_FEATURES]
+    order = TRAIN_COHORTS + (HELDOUT_COHORT,)
+    rows = []
+    for s in SET_NAMES:
+        d = df.loc[set_mask(df, s)]
+        blocks = [(c, d[d["cohort"].eq(c)]) for c in order if d["cohort"].eq(c).any()] + [("all", d)]
+        for cohort, b in blocks:
+            n_t, n_f = int(len(b)), int(b["fly_id"].nunique())
+            for f in feats:
+                n_nan = int(b[f].isna().sum()) if n_t else 0
+                rows.append(dict(set=s, cohort=cohort, feature=f, n_trials=n_t, n_flies=n_f, n_nan=n_nan,
+                                 nan_frac=n_nan / n_t if n_t else np.nan))
+    return pd.DataFrame(rows, columns=["set", "cohort", "feature", "n_trials", "n_flies", "n_nan", "nan_frac"])
+
+
+def decile_bins(x, n_bins: int = 10) -> np.ndarray:
+    """Quantile bin of each x (0-based, tied edges merged); NaN gets -1."""
+    x = np.asarray(x, dtype=float)
+    out = np.full(x.shape, -1, dtype=int)
+    fin = np.isfinite(x)
+    if not fin.any():
+        return out
+    edges = np.unique(np.nanquantile(x[fin], np.linspace(0.0, 1.0, n_bins + 1)))
+    out[fin] = np.searchsorted(edges[1:-1], x[fin], side="right")
+    return out
+
+
+def decile_table(df, x_col, y_col, panel_col, *, n_bins=10, n_boot=N_BOOT, seed=0) -> pd.DataFrame:
+    """Response rate (Σy / n trials, pooled) per quantile bin of ``x_col`` within each panel."""
+    from per_analysis import fly_stats
+
+    cols = ["panel", "bin", "x_lo", "x_hi", "x_mean", "n_trials", "n_flies", "rate", "ci_lo", "ci_hi",
+            "floor_ok", "panel_rate", "panel_n_trials", "panel_n_flies"]
+    rows = []
+    d = df[[panel_col, x_col, y_col, "fly_id"]].copy()
+    d[y_col] = pd.to_numeric(d[y_col], errors="coerce")
+    d = d[np.isfinite(pd.to_numeric(d[x_col], errors="coerce")) & d[y_col].notna()]
+    for panel in pd.unique(d[panel_col]):
+        p = d[d[panel_col] == panel]
+        b = decile_bins(p[x_col].to_numpy(), n_bins)
+        p_rate, p_n, p_f = float(p[y_col].mean()), int(len(p)), int(p["fly_id"].nunique())
+        for k in np.unique(b):
+            g = p[b == k]
+            n_t, n_f = int(len(g)), int(g["fly_id"].nunique())
+            ok = cell_ok(n_f, n_t)
+            lo = hi = np.nan
+            if ok:
+                lo, hi = fly_stats.hier_ci(g[y_col].to_numpy(dtype=float), g["fly_id"].to_numpy(),
+                                           n_boot=n_boot, seed=seed)
+            xs = g[x_col].astype(float)
+            rows.append(dict(panel=panel, bin=int(k), x_lo=float(xs.min()), x_hi=float(xs.max()),
+                             x_mean=float(xs.mean()), n_trials=n_t, n_flies=n_f,
+                             rate=float(g[y_col].sum() / n_t), ci_lo=lo, ci_hi=hi, floor_ok=bool(ok),
+                             panel_rate=p_rate, panel_n_trials=p_n, panel_n_flies=p_f))
+    return pd.DataFrame(rows, columns=cols)
+
+
+def calibration_table(y, p, flies, *, n_bins=10, n_boot=N_BOOT, seed=0) -> pd.DataFrame:
+    """Observed rate against mean predicted probability, per quantile bin of the prediction."""
+    from per_analysis import fly_stats
+
+    y, p, flies = np.asarray(y, dtype=float), np.asarray(p, dtype=float), np.asarray(flies)
+    b = decile_bins(p, n_bins)
+    rows = []
+    for k in np.unique(b[b >= 0]):
+        m = (b == k) & np.isfinite(y)
+        n_t, n_f = int(m.sum()), int(len(np.unique(flies[m])))
+        ok = cell_ok(n_f, n_t)
+        lo = hi = np.nan
+        if ok:
+            lo, hi = fly_stats.hier_ci(y[m], flies[m], n_boot=n_boot, seed=seed)
+        rows.append(dict(bin=int(k), p_mean=float(p[m].mean()) if n_t else np.nan,
+                         rate=float(y[m].sum() / n_t) if n_t else np.nan, ci_lo=lo, ci_hi=hi,
+                         n_trials=n_t, n_flies=n_f, floor_ok=bool(ok)))
+    return pd.DataFrame(rows, columns=["bin", "p_mean", "rate", "ci_lo", "ci_hi", "n_trials", "n_flies",
+                                       "floor_ok"])
+
+
+def split_delta(oof, P_model, P_base, by, *, levels=None, all_label="all", metric="auc",
+                n_boot=N_BOOT, seed=0) -> pd.DataFrame:
+    """One fitted row's delta metric split by a column of its ``oof``; no refit."""
+    cols = ["level", "n_trials", "n_flies", "n_events", "n_event_flies", "floor_ok", "status",
+            "delta", "delta_lo", "delta_hi"]
+    if levels is None:
+        levels = sorted(oof[by].dropna().unique())
+    cells = [(lv, np.flatnonzero((oof[by] == lv).to_numpy())) for lv in levels]
+    cells.append((all_label, np.arange(len(oof))))
+    y_all = oof["y"].to_numpy(dtype=float)
+    fly_all = oof["fly_id"].to_numpy()
+    rows = []
+    for lv, idx in cells:
+        c = cell_counts(oof.iloc[idx], "y")
+        r = dict(level=lv, n_trials=c["n_trials"], n_flies=c["n_flies"], n_events=c["n_events"],
+                 n_event_flies=c["n_event_flies"], floor_ok=c["floor_ok"], status="underpowered",
+                 delta=np.nan, delta_lo=np.nan, delta_hi=np.nan)
+        if c["floor_ok"] and P_model is not None and P_base is not None:
+            Pm, Pb = np.atleast_2d(P_model)[:, idx], np.atleast_2d(P_base)[:, idx]
+            b = boot_metric_delta(y_all[idx], fly_all[idx], Pm, Pb, metric=metric, n_boot=n_boot, seed=seed)
+            r.update(status="ok", delta=b["estimate"], delta_lo=b["ci_lo"], delta_hi=b["ci_hi"])
+        rows.append(r)
+    return pd.DataFrame(rows, columns=cols)
+
+
+def heldout_eval(df, train_set, *, y_col="responded", model="full", base="B2", family="logistic",
+                 n_boot=N_BOOT, seed=0) -> dict:
+    """Fit once on a ``both_{w}`` training set, score the 3Oct July rows (never used for fitting)."""
+    out = dict(train_set=train_set, status="no_3oct_rows")
+    test = df.loc[set_mask(df, "heldout_3oct")]
+    if not len(test):
+        return out
+    test = test[pd.to_numeric(test[y_col], errors="coerce").notna()].reset_index(drop=True)
+    if not len(test):
+        out["status"] = "unscored"
+        return out
+    train = df.loc[set_mask(df, train_set)]
+    train = train[pd.to_numeric(train[y_col], errors="coerce").notna()].reset_index(drop=True)
+    train, test = add_history(train, y_col), add_history(test, y_col)
+    ct, cr = cell_counts(test, y_col), cell_counts(train, y_col)
+    out.update(n_trials=ct["n_trials"], n_flies=ct["n_flies"], n_events=ct["n_events"],
+               n_event_flies=ct["n_event_flies"])
+    if not ct["floor_ok"] or not cr["floor_ok"]:
+        out["status"] = "underpowered"
+        return out
+    ytr = train[y_col].to_numpy(dtype=float)
+    y = test[y_col].to_numpy(dtype=float)
+    P = {}
+    for name, mname in (("model", model), ("base", base)):
+        cat, num = model_columns(mname, "pre")
+        m = make_model(family, cat, num, seed=seed)
+        if family == "ridge":
+            m.fit(train[cat + num], ytr)
+            P[name] = m.predict(test[cat + num])
+        else:
+            m.fit(train[cat + num], ytr.astype(int))
+            P[name] = m.predict_proba(test[cat + num])[:, 1]
+    metric = "r2" if family == "ridge" else "auc"
+    fly = test["fly_id"].to_numpy()
+    bm = boot_metric_delta(y, fly, P["model"], metric=metric, n_boot=n_boot, seed=seed)
+    bb = boot_metric_delta(y, fly, P["base"], metric=metric, n_boot=n_boot, seed=seed)
+    bd = boot_metric_delta(y, fly, P["model"], P["base"], metric=metric, n_boot=n_boot, seed=seed)
+    out.update(status="ok", model_score=bm["estimate"], model_lo=bm["ci_lo"], model_hi=bm["ci_hi"],
+               base_score=bb["estimate"], base_lo=bb["ci_lo"], base_hi=bb["ci_hi"],
+               delta=bd["estimate"], delta_lo=bd["ci_lo"], delta_hi=bd["ci_hi"],
+               n_unseen_odor=int((~test["odor"].isin(set(train["odor"]))).sum()),
+               oof=pd.DataFrame({"trial_key": test["trial_key"].to_numpy(), "y": y,
+                                 "p_model": P["model"], "p_base": P["base"]}))
+    return out
