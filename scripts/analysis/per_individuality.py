@@ -389,7 +389,8 @@ def _o2(d: dict):
                 band = ax.fill_between(nu["rank"], nu["null_lo"], nu["null_hi"], color=fst.NULL, alpha=0.45, lw=0)
         ax.errorbar(x, f["mean"], yerr=[f["mean"] - f["ci_lo"], f["ci_hi"] - f["mean"]], fmt="o", ms=3.5, color=col,
                     ecolor=col, elinewidth=0.9, capsize=0)
-        ax.set_ylim(0, 1)
+        ax.set_ylim(0, 1.18)
+        ax.set_yticks([0, 0.2, 0.4, 0.6, 0.8, 1.0])
         ax.set_title(_panel_title(s, (n_tr, len(f))), loc="left")
         ax.set_xlabel("flies, ranked by their mean")
         ax.xaxis.set_major_locator(matplotlib.ticker.MaxNLocator(integer=True))
@@ -462,7 +463,7 @@ def _o3(d: dict):
             elif str(r["note"]):
                 ax.text(0.0, j, str(r["note"]), va="center", ha="left", fontsize=fst.FONT_MIN, color=fst.TEXT2)
         ax.axvline(0, color=fst.TEXT2, lw=0.8)
-        ax.set_xlim(-0.4, 1)
+        ax.set_xlim(-0.4, 1.12)
         ax.set_ylim(len(measures) - 0.5, -0.6)
         ax.set_yticks(range(len(measures)))
         if i == 0:
@@ -514,9 +515,9 @@ def _o4(d: dict):
                 r = r.iloc[0]
                 y = j + off
                 if not np.isfinite(r["delta"]):
-                    ax.text(0.0, y, _under(min(r["n_flies_starved"], r["n_flies_unstarved"]),
-                                           min(r["n_trials_starved"], r["n_trials_unstarved"])),
-                            va="center", ha="left", fontsize=fst.FONT_MIN, color=fst.TEXT2)
+                    ax.text(0.32, y, _under(min(r["n_flies_starved"], r["n_flies_unstarved"]),
+                                            min(r["n_trials_starved"], r["n_trials_unstarved"])),
+                            va="center", ha="right", fontsize=fst.FONT_MIN, color=fst.TEXT2)
                     continue
                 if np.isfinite(r["ci_lo"]) and np.isfinite(r["ci_hi"]):
                     ax.plot([r["ci_lo"], r["ci_hi"]], [y, y], color=col, lw=1.4)
