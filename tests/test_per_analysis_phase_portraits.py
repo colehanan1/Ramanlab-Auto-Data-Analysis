@@ -144,3 +144,123 @@ def test_delay_control_is_the_loop_a_pure_delay_draws():
     assert pp.signed_area(xc, y[sel]) < 0                          # rising PER: clockwise = PER leads
     x0, _, _ = pp.delay_control(x, y, sel, 0)
     assert abs(pp.signed_area(x0, y[sel])) < 1e-12                 # no delay: a line, no loop
+
+
+def test_pooled_mean_and_median_pool_every_trial():
+    a = np.array([[0.0, 1.0], [4.0, np.nan], [4.0, 3.0], [4.0, np.nan]])
+    assert np.allclose(pp.pooled_mean(a), [3.0, 2.0])               # fly means (0 and 4) would give 2.0
+    assert np.allclose(pp.pooled_median(a), [4.0, 2.0])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        for f in (pp.pooled_mean, pp.pooled_median):
+            assert np.isnan(f(np.full((3, 2), np.nan))).all() and f(np.empty((0, 4))).shape == (4,)
+
+
+def test_cell_bootstrap_shares_the_draws_of_both_signals():         # F6: median x, mean y, one count matrix
+    X, Y, F = synth_flies(8, 5, 0.2, seed=7)
+    X[3, 200:] += 5.0                                                # an outlier trial: the median ignores it
+    b = pp.cell_bootstrap(X, Y, F, t=TS, n_boot=50, seed=3, ellipse_times=pp.ELLIPSE_TIMES_S)
+    C = fs.hier_counts(F, n_boot=50, seed=3)
+    aw = pp.window_frames(TS, pp.AREA_WIN_S)
+    for k in (0, 17, 49):
+        rows = np.repeat(np.arange(len(F)), C[k])
+        xr, yr = np.nanmedian(X[rows][:, aw], 0), np.nanmean(Y[rows][:, aw], 0)
+        assert b["area"][k] == pytest.approx(pp.signed_area(xr, yr))
+        assert b["narea"][k] == pytest.approx(pp.normalized_area(xr, yr))
+    assert b["ellipse_pts"].shape == (50, 4, 2) and b["per_exc"].shape == (50,)
+
+
+def test_cell_bootstrap_lagging_abdomen_reads_per_leads_and_zero_lag_is_flat():
+    X, Y, F = synth_flies(12, 10, 0.2, seed=5)
+    b = pp.cell_bootstrap(X, Y, F, t=TS, n_boot=400, seed=1)
+    s = pp.excursion_sign(pp.pooled_mean(Y), TS)
+    lo, hi, n = pp.ci_from_reps(s * b["area"])
+    lead = pp.lead("lead_area", pp.pooled_median(X), pp.pooled_mean(Y), TS)
+    assert s == 1 and lead < 0 and hi < 0 and n == 400              # scratch: -0.329, CI [-0.401, -0.266]
+    assert pp.sense_label(lo, hi) == "PER leads"
+    X0, Y0, F0 = synth_flies(12, 10, 0.0, seed=6)
+    assert abs(pp.lead("lead_area", pp.pooled_median(X0), pp.pooled_mean(Y0), TS)) < 0.1 * abs(lead)
+
+
+def test_ci_needs_95_percent_valid_replicates():
+    reps = np.r_[np.arange(96.0), [np.nan] * 4]
+    lo, hi, n = pp.ci_from_reps(reps)
+    assert n == 96 and lo == pytest.approx(np.percentile(np.arange(96.0), 2.5))
+    assert np.isnan(pp.ci_from_reps(np.r_[np.arange(94.0), [np.nan] * 6])[0])
+    X, Y, F = synth_flies(8, 5, 0.2, seed=7)
+    aw = pp.window_frames(TS, pp.AREA_WIN_S)
+    X[np.isin(F, ["f0", "f1", "f2", "f3", "f4", "f5"]), aw[10]] = np.nan   # ~10 % of replicates draw only these flies
+    b = pp.cell_bootstrap(X, Y, F, t=TS, n_boot=400, seed=2)
+    lo, hi, n = pp.ci_from_reps(b["area"])
+    assert n < 0.95 * 400 and np.isnan(lo) and np.isnan(hi)          # scratch: 361 valid
+
+
+def test_between_area_test_finds_a_planted_difference_and_holds_its_size():
+    Xa, Ya, Fa = synth_flies(8, 10, 0.2, seed=11)
+    Xb, Yb, Fb = synth_flies(8, 10, -0.2, seed=12)
+    X, Y = np.vstack([Xa, Xb]), np.vstack([Ya, Yb])
+    units = np.r_[Fa, np.char.add("b", Fb)]
+    labels = np.repeat(["A", "B"], len(Fa))
+    r = pp.between_area_test(X, Y, units, labels, t=TS, a="A", b="B", n_perm=999, seed=0)
+    assert r["d"] < 0 and r["p"] <= 0.003 and r["n_units_a"] == r["n_units_b"] == 8 and r["n_valid"] == 999
+    ps = []
+    for i in range(200):                                              # no planted difference: size ~ 5 %
+        Xa, Ya, Fa = synth_flies(8, 10, 0.2, seed=1000 + 2 * i)
+        Xb, Yb, Fb = synth_flies(8, 10, 0.2, seed=1001 + 2 * i)
+        ps.append(pp.between_area_test(np.vstack([Xa, Xb]), np.vstack([Ya, Yb]), units, labels,
+                                       t=TS, a="A", b="B", n_perm=199, seed=i)["p"])
+    assert np.mean(np.array(ps) < 0.05) <= 0.09                     # scratch: 0.045
+
+
+def test_between_lead_narea_ignores_the_per_direction():            # review item 1, test (2)
+    Xa, Ya, Fa = synth_flies(8, 10, -0.2, seed=31)                    # same timing (the abdomen 0.2 s first) ...
+    Xb, Yb, Fb = synth_flies(8, 10, -0.2, seed=32, amp_y=-1.0)        # ... but group B's PER dips
+    aw = pp.window_frames(TS, pp.AREA_WIN_S)
+    raw = [pp.signed_area(pp.pooled_median(X)[aw], pp.pooled_mean(Y)[aw]) for X, Y in ((Xa, Ya), (Xb, Yb))]
+    assert raw[0] > 0 > raw[1]                                        # scratch: +0.233 / -0.299
+    r = pp.between_area_test(np.vstack([Xa, Xb]), np.vstack([Ya, Yb]), np.r_[Fa, np.char.add("b", Fb)],
+                             np.repeat(["A", "B"], len(Fa)), t=TS, a="A", b="B", n_perm=199, seed=0,
+                             statistic="lead_narea")
+    assert r["est_a"] > 0 and r["est_b"] > 0 and r["p"] > 0.05        # scratch: 0.278 / 0.273, p 0.895
+
+
+def test_between_area_test_rejects_labels_that_vary_within_a_unit():
+    X, Y, F = synth_flies(4, 4, 0.2, seed=3)
+    lab = np.where(np.arange(len(F)) % 2 == 0, "A", "B")
+    with pytest.raises(ValueError):
+        pp.between_area_test(X, Y, F, lab, t=TS, a="A", b="B", n_perm=10)
+    with pytest.raises(ValueError):
+        pp.between_area_test(X, Y, F, np.full(len(F), "C"), t=TS, a="A", b="B", n_perm=10)
+
+
+def test_permute_within_keeps_each_flys_count():
+    F = np.repeat(["f0", "f1", "f2"], [4, 6, 3])
+    is_a = np.array([1, 0, 0, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1], bool)
+    P = pp.permute_within(F, is_a, 500, seed=0)
+    assert P.shape == (500, 13) and P.dtype == bool
+    for f in ("f0", "f1", "f2"):
+        m = F == f
+        assert (P[:, m].sum(1) == is_a[m].sum()).all()
+    assert P[:, F == "f2"].all() and len({r.tobytes() for r in P}) > 50
+
+
+def test_within_area_test_and_diff_bootstrap_find_a_planted_within_fly_split():
+    Xa, Ya, Fa = synth_flies(10, 6, 0.2, seed=21)
+    Xb, Yb, Fb = synth_flies(10, 6, -0.2, seed=22)
+    X, Y, F = np.vstack([Xa, Xb]), np.vstack([Ya, Yb]), np.r_[Fa, Fb]  # every fly has 6 A and 6 B trials
+    lab = np.repeat(["A", "B"], len(Fa))
+    r = pp.within_area_test(X, Y, F, lab, t=TS, a="A", b="B", n_perm=999, seed=0)        # lead_narea
+    assert r["d"] < 0 and r["p"] <= 0.003 and r["n_mixed_units"] == 10                   # scratch: d -0.523
+    d = pp.within_diff_bootstrap(X, Y, F, lab == "A", t=TS, n_boot=300, seed=1)
+    lo, hi, _ = pp.ci_from_reps(d)
+    assert d.shape == (300,) and hi < 0
+
+
+def test_within_lead_narea_ignores_a_pure_amplitude_split():         # review item 4
+    Xa, Ya, Fa = synth_flies(10, 6, 0.2, seed=41)
+    X, Y, F = np.vstack([Xa, Xa]), np.vstack([Ya, 0.3 * Ya]), np.r_[Fa, Fa]   # B = A with its PER scaled by 0.3
+    lab = np.repeat(["A", "B"], len(Fa))
+    n = pp.within_area_test(X, Y, F, lab, t=TS, a="A", b="B", n_perm=199, seed=0, statistic="lead_narea")
+    assert n["d"] == pytest.approx(0, abs=1e-12) and n["p"] > 0.05                      # scratch: p 1.0
+    a = pp.within_area_test(X, Y, F, lab, t=TS, a="A", b="B", n_perm=199, seed=0, statistic="lead_area")
+    assert a["d"] < 0 and a["p"] <= 0.05                       # the amplitude-scaled area differs by construction

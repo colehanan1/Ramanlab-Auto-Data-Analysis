@@ -29,9 +29,12 @@ Windows and lag sign
 """
 from __future__ import annotations
 
+import warnings
 from typing import Sequence
 
 import numpy as np
+
+from per_analysis import fly_stats as fs
 
 AREA_WIN_S = (0.0, 10.0)
 BASE_WIN_S = (-2.0, 0.0)
@@ -243,3 +246,219 @@ def delay_control(x_curve: np.ndarray, y_mean: np.ndarray, sel: np.ndarray,
     A = np.column_stack([np.ones(ok.sum()), ys[ok]])
     (alpha, beta), *_ = np.linalg.lstsq(A, xs[ok], rcond=None)
     return float(alpha) + float(beta) * ys, float(alpha), float(beta)
+
+
+# ---------------------------------------------------------------------------
+# Task 3: fly-level inference for the lead
+# ---------------------------------------------------------------------------
+
+STATISTICS = ("lead_area", "lead_narea")
+_PERM_CHUNK = 1000
+
+
+def pooled_mean(a: np.ndarray) -> np.ndarray:
+    """Sum / N over axis 0 of the finite values (all trials pooled); NaN where no value is finite."""
+    a = np.asarray(a, float)
+    fin = np.isfinite(a)
+    n = fin.sum(axis=0)
+    s = np.where(fin, a, 0.0).sum(axis=0)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return np.where(n > 0, s / np.maximum(n, 1), np.nan)
+
+
+def pooled_median(a: np.ndarray) -> np.ndarray:
+    """NaN-aware median over axis 0; NaN for all-NaN columns and for empty input, without a warning."""
+    a = np.asarray(a, float)
+    if a.shape[0] == 0:
+        return np.full(a.shape[1:], np.nan)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        return np.nanmedian(a, axis=0)
+
+
+def ci_from_reps(reps, min_valid: float = 0.95) -> tuple[float, float, int]:
+    """2.5 / 97.5 percentiles of the finite replicates and their count; NaN CI under min_valid finite."""
+    r = np.asarray(reps, float).ravel()
+    r = r[np.isfinite(r)]
+    n = int(r.size)
+    total = np.asarray(reps).size
+    if total == 0 or n == 0 or n < min_valid * total:
+        return float("nan"), float("nan"), n
+    lo, hi = np.percentile(r, [2.5, 97.5])
+    return float(lo), float(hi), n
+
+
+def _geometry(statistic: str):
+    if statistic == "lead_area":
+        return signed_area
+    if statistic == "lead_narea":
+        return normalized_area
+    raise ValueError(f"unknown lead statistic {statistic!r}")
+
+
+def cell_bootstrap(x, y, flies, *, t, n_boot: int = N_BOOT, seed: int = 0, ellipse_times=()) -> dict:
+    """Shared-draw fly bootstrap of a cell: median-x and mean-y curves from one count matrix."""
+    x, y, t = np.asarray(x, float), np.asarray(y, float), np.asarray(t, float)
+    aw, lw = window_frames(t, AREA_WIN_S), window_frames(t, LEAD_WIN_S)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        bx = fs.hier_bootstrap(x[:, aw], flies, stat=np.nanmedian, n_boot=n_boot, seed=seed)
+        by = fs.hier_bootstrap(y[:, lw], flies, n_boot=n_boot, seed=seed)
+    t_a, t_l = t[aw], t[lw]
+    in_area = window_frames(t_l, AREA_WIN_S)
+    by_area = by[:, in_area]
+    pts = np.full((n_boot, len(ellipse_times), 2), np.nan)
+    for k, et in enumerate(ellipse_times):
+        pts[:, k, 0] = bx[:, int(np.argmin(np.abs(t_a - et)))]
+        pts[:, k, 1] = by_area[:, int(np.argmin(np.abs(t_a - et)))]
+    return {"area": np.asarray(signed_area(bx, by_area), float),
+            "narea": np.asarray(normalized_area(bx, by_area), float),
+            "per_exc": np.asarray(excursion_integral(by, t_l), float),
+            "ellipse_pts": pts}
+
+
+def _p_two_sided(d: float, dstar: np.ndarray) -> tuple[float, int]:
+    fin = dstar[np.isfinite(dstar)]
+    if not np.isfinite(d):
+        return float("nan"), int(fin.size)
+    return float((1 + np.sum(np.abs(fin) >= abs(d) - 1e-12)) / (1 + fin.size)), int(fin.size)
+
+
+def _perm_engine(x, y, unit_idx, n_units, L_iter, statistic, t_l):
+    """d* for each permuted A membership (rows of L over units); the PER mean runs on per-unit sums."""
+    fin = np.isfinite(y)
+    S = np.zeros((n_units, y.shape[1]))
+    C = np.zeros((n_units, y.shape[1]))
+    np.add.at(S, unit_idx, np.where(fin, y, 0.0))
+    np.add.at(C, unit_idx, fin.astype(float))
+    S_tot, C_tot = S.sum(0), C.sum(0)
+    out = []
+    for L in L_iter:
+        Lf = L.astype(float)
+        sa, ca = Lf @ S, Lf @ C
+        with np.errstate(invalid="ignore", divide="ignore"):
+            yA = np.where(ca > 0, sa / np.where(ca > 0, ca, 1), np.nan)
+            cb = C_tot - ca
+            yB = np.where(cb > 0, (S_tot - sa) / np.where(cb > 0, cb, 1), np.nan)
+        mask = L[:, unit_idx]
+        xA = np.stack([pooled_median(x[m]) for m in mask])
+        xB = np.stack([pooled_median(x[~m]) for m in mask])
+        out.append(np.asarray(lead(statistic, xA, yA, t_l), float) - np.asarray(lead(statistic, xB, yB, t_l), float))
+    return np.concatenate(out) if out else np.empty(0)
+
+
+def _label_check(labels, a, b):
+    labels = np.asarray(labels).astype(str)
+    if not np.isin(labels, [str(a), str(b)]).all():
+        raise ValueError(f"labels must be {a!r} or {b!r}")
+    return labels
+
+
+def between_area_test(x, y, units, labels, *, t, a, b, n_perm: int = N_PERM, seed: int = 0,
+                      statistic: str = "lead_area") -> dict:
+    """Permute the group labels of whole units (flies or batches); statistic = lead(A) - lead(B)."""
+    _geometry(statistic)
+    x, y, t = np.asarray(x, float), np.asarray(y, float), np.asarray(t, float)
+    labels = _label_check(labels, a, b)
+    uniq, inv = np.unique(np.asarray(units).astype(str), return_inverse=True)
+    is_a = labels == str(a)
+    n_a_tr = np.bincount(inv, weights=is_a.astype(float), minlength=len(uniq))
+    n_tr = np.bincount(inv, minlength=len(uniq))
+    if ((n_a_tr > 0) & (n_a_tr < n_tr)).any():
+        raise ValueError("a unit carries both labels")
+    unit_a = n_a_tr > 0
+    n_ua = int(unit_a.sum())
+    lw = window_frames(t, LEAD_WIN_S)
+    t_l, xl, yl = t[lw], x[:, lw], y[:, lw]
+    est_a = float(lead(statistic, pooled_median(xl[is_a]), pooled_mean(yl[is_a]), t_l))
+    est_b = float(lead(statistic, pooled_median(xl[~is_a]), pooled_mean(yl[~is_a]), t_l))
+    d = est_a - est_b
+    rng = np.random.default_rng(seed)
+
+    def chunks():
+        left = n_perm
+        while left > 0:
+            m = min(_PERM_CHUNK, left)
+            ranks = np.argsort(rng.random((m, len(uniq))), axis=1)
+            L = np.zeros((m, len(uniq)), bool)
+            np.put_along_axis(L, ranks[:, :n_ua], True, axis=1)
+            yield L
+            left -= m
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        dstar = _perm_engine(xl, yl, inv, len(uniq), chunks(), statistic, t_l)
+    p, nv = _p_two_sided(d, dstar)
+    return {"est_a": est_a, "est_b": est_b, "d": float(d), "p": p, "n_valid": nv,
+            "n_units_a": n_ua, "n_units_b": int(len(uniq) - n_ua)}
+
+
+def permute_within(strata, is_a, n_perm: int, seed: int) -> np.ndarray:
+    """(n_perm, n_trials) bool: A labels shuffled among each stratum's own trials, counts preserved."""
+    strata = np.asarray(strata).astype(str)
+    is_a = np.asarray(is_a, bool)
+    rng = np.random.default_rng(seed)
+    out = np.zeros((n_perm, len(strata)), bool)
+    for s in np.unique(strata):
+        cols = np.flatnonzero(strata == s)
+        k = int(is_a[cols].sum())
+        if k == 0:
+            continue
+        if k == len(cols):
+            out[:, cols] = True
+            continue
+        ranks = np.argsort(rng.random((n_perm, len(cols))), axis=1)[:, :k]
+        sub = np.zeros((n_perm, len(cols)), bool)
+        np.put_along_axis(sub, ranks, True, axis=1)
+        out[:, cols] = sub
+    return out
+
+
+def within_area_test(x, y, strata, labels, *, t, a, b, n_perm: int = N_PERM, seed: int = 0,
+                     statistic: str = "lead_narea") -> dict:
+    """Permute labels within strata (fly x phase); statistic = lead(A) - lead(B)."""
+    _geometry(statistic)
+    x, y, t = np.asarray(x, float), np.asarray(y, float), np.asarray(t, float)
+    labels = _label_check(labels, a, b)
+    is_a = labels == str(a)
+    strata = np.asarray(strata).astype(str)
+    n_mixed = 0
+    for s in np.unique(strata):
+        m = is_a[strata == s]
+        n_mixed += int(m.any() and not m.all())
+    lw = window_frames(t, LEAD_WIN_S)
+    t_l, xl, yl = t[lw], x[:, lw], y[:, lw]
+    est_a = float(lead(statistic, pooled_median(xl[is_a]), pooled_mean(yl[is_a]), t_l))
+    est_b = float(lead(statistic, pooled_median(xl[~is_a]), pooled_mean(yl[~is_a]), t_l))
+    d = est_a - est_b
+    P = permute_within(strata, is_a, n_perm, seed)
+    n = len(is_a)
+    chunks = (P[i:i + _PERM_CHUNK] for i in range(0, n_perm, _PERM_CHUNK))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        dstar = _perm_engine(xl, yl, np.arange(n), n, chunks, statistic, t_l)
+    p, nv = _p_two_sided(d, dstar)
+    return {"est_a": est_a, "est_b": est_b, "d": float(d), "p": p, "n_valid": nv, "n_mixed_units": n_mixed}
+
+
+def within_diff_bootstrap(x, y, flies, is_a, *, t, n_boot: int = N_BOOT, seed: int = 0,
+                          statistic: str = "lead_narea") -> np.ndarray:
+    """(n_boot,) replicates of d = lead(A) - lead(B) from one shared fly/trial resample; signs fixed from full data."""
+    geom = _geometry(statistic)
+    x, y, t = np.asarray(x, float), np.asarray(y, float), np.asarray(t, float)
+    is_a = np.asarray(is_a, bool)
+    aw, lw = window_frames(t, AREA_WIN_S), window_frames(t, LEAD_WIN_S)
+    t_l = t[lw]
+    in_area = window_frames(t_l, AREA_WIN_S)
+    nA, nL = len(aw), len(lw)
+    sA = float(excursion_sign(pooled_mean(y[is_a][:, lw]), t_l))
+    sB = float(excursion_sign(pooled_mean(y[~is_a][:, lw]), t_l))
+    nanc = np.nan
+    xs = np.concatenate([np.where(is_a[:, None], x[:, aw], nanc), np.where(~is_a[:, None], x[:, aw], nanc)], axis=1)
+    ys = np.concatenate([np.where(is_a[:, None], y[:, lw], nanc), np.where(~is_a[:, None], y[:, lw], nanc)], axis=1)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        bx = fs.hier_bootstrap(xs, flies, stat=np.nanmedian, n_boot=n_boot, seed=seed)
+        by = fs.hier_bootstrap(ys, flies, n_boot=n_boot, seed=seed)
+        gA = np.asarray(geom(bx[:, :nA], by[:, :nL][:, in_area]), float)
+        gB = np.asarray(geom(bx[:, nA:], by[:, nL:][:, in_area]), float)
+    return sA * gA - sB * gB
