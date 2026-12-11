@@ -115,3 +115,117 @@ def peak_first10(traces, keys, *, win=PEAK_WIN) -> pd.Series:
 def rest_offset(trials: pd.DataFrame) -> pd.Series:
     med = trials.groupby("fly_id")["rest_per_eu"].transform("median")
     return (trials["rest_per_eu"] - med).rename("per_rest_offset")
+
+
+# --- Task 2: design columns, history baselines, feature table, D1 analysis sets ---------------------
+TRAIN_COHORTS = ("odor10sp", "sensitivity")
+HELDOUT_COHORT = "3oct_july"
+TARGETS = ("responded", "tuck_onset", "peak_per_10s")
+HIST_COLS = ("hist_prev", "hist_prev_missing", "hist_loto")
+
+
+def _cd():
+    from per_analysis import coupling_data as cd      # at call time, so tests can patch the selector
+    return cd
+
+
+def _set_names() -> tuple:
+    w = tuple(_cd().SENSITIVITY_SETS)
+    return (tuple(f"both_{x}" for x in w) + ("starved", "starved_control")
+            + tuple(f"unstarved_{x}" for x in w) + ("heldout_3oct",))
+
+
+SET_NAMES = _set_names()
+
+
+def exposed_post(trials: pd.DataFrame) -> pd.Series:
+    """1.0 on a Sensitivity post-exposure test of the sensitized odor, else 0.0 (known before the trial)."""
+    m = (trials["cohort"].eq("sensitivity") & trials["phase"].eq("testing")
+         & trials["odor"].eq(trials["exposed_odor"]))
+    return m.astype(float).rename("exposed_post")
+
+
+def _float(s: pd.Series) -> pd.Series:
+    return pd.Series(pd.to_numeric(s, errors="coerce").astype("Float64").to_numpy(dtype=float, na_value=np.nan),
+                     index=s.index)
+
+
+def add_history(df: pd.DataFrame, y_col: str) -> pd.DataFrame:
+    """Copy of ``df`` with HIST_COLS from this fly's other rows; row order kept, own label never used."""
+    out = df.copy()
+    y = _float(out[y_col])
+    order = pd.DataFrame({"fly_id": out["fly_id"].to_numpy(), "phase": out["phase"].to_numpy(),
+                          "pos": out["trial_pos"].to_numpy(), "i": np.arange(len(out))}
+                         ).sort_values(["fly_id", "phase", "pos", "i"], kind="stable")
+    ys = pd.Series(y.to_numpy()[order["i"].to_numpy()], index=order["i"].to_numpy())
+    prev = ys.groupby([order["fly_id"].to_numpy(), order["phase"].to_numpy()]).shift(1)
+    prev = prev.reindex(np.arange(len(out)))
+    miss = prev.isna()
+    fin = y.notna().astype(float)
+    tot = y.fillna(0.0).groupby(out["fly_id"]).transform("sum")
+    cnt = fin.groupby(out["fly_id"]).transform("sum")
+    num, den = tot - y.fillna(0.0), cnt - fin
+    with np.errstate(invalid="ignore", divide="ignore"):
+        loto = np.where(den > 0, num / den.where(den > 0), np.nan)
+    out["hist_prev"] = np.where(miss, 0.0, prev.fillna(0.0).to_numpy())
+    out["hist_prev_missing"] = miss.astype(float).to_numpy()
+    out["hist_loto"] = loto
+    return out
+
+
+def build_feature_table(trials: pd.DataFrame, traces, events) -> pd.DataFrame:
+    keep_c = trials["cohort"].isin(TRAIN_COHORTS + (HELDOUT_COHORT,))
+    n_other = int((~keep_c).sum())
+    t = trials[keep_c]
+    abd = t["has_abdomen"].fillna(False).astype(bool)
+    n_noabd = int((~abd).sum())
+    t = t[abd].copy()
+    keys = t["trial_key"].tolist()
+    main = window_features(traces, events, keys)
+    guard = window_features(traces, events, keys, win=GUARD_WIN, suffix=GUARD_SUFFIX)
+    rest = rest_offset(t).to_numpy()
+    peak = peak_first10(traces, keys)
+    f = pd.DataFrame(index=range(len(t)))
+    for c in ("trial_key", "fly_id", "cohort", "dataset", "phase", "odor", "trial_pos", "group"):
+        f[c] = t[c].to_numpy()
+    f.insert(2, "batch_key", (t["dataset"].astype(str) + "/" + t["batch"].astype(str)).to_numpy())
+    f["starved"] = _float(t["starved"].astype(float)).to_numpy()
+    f["exposed_post"] = exposed_post(t).to_numpy()
+    f["responded"] = _float(t["responded"]).to_numpy()
+    f["tuck_onset"] = _float(t["tuck_onset"]).to_numpy()
+    f["peak_per_10s"] = peak.to_numpy()
+    f["per_rest_offset"] = rest
+    for c in STATE_FEATURES:
+        if c != "per_rest_offset":
+            f[c] = main[c].to_numpy()
+    for c in STATE_FEATURES:
+        f[c + GUARD_SUFFIX] = rest if c == "per_rest_offset" else guard[c + GUARD_SUFFIX].to_numpy()
+    f["abd_pre_finite"] = main["abd_pre_finite"].to_numpy()
+    f["per_pre_finite"] = main["per_pre_finite"].to_numpy()
+    f = f[["trial_key", "fly_id", "batch_key", "cohort", "dataset", "phase", "odor", "trial_pos", "group",
+           "starved", "exposed_post", *TARGETS, *STATE_FEATURES, *[c + GUARD_SUFFIX for c in STATE_FEATURES],
+           "abd_pre_finite", "per_pre_finite"]]
+    f.attrs["dropped"] = {"no_abdomen": n_noabd, "other_cohort": n_other}
+    return f
+
+
+def shared_odors(df: pd.DataFrame) -> list:
+    cd = _cd()
+    sets = [set(df.loc[cd.starved_contrast_mask(df) & df["cohort"].eq("odor10sp"), "odor"])]
+    sets += [set(df.loc[cd.sensitivity_set_mask(df, w), "odor"]) for w in cd.SENSITIVITY_SETS]
+    return sorted(set.intersection(*sets))
+
+
+def set_mask(df: pd.DataFrame, name: str) -> pd.Series:
+    cd = _cd()
+    if name not in SET_NAMES:
+        raise ValueError(f"unknown analysis set {name!r}; expected one of {SET_NAMES}")
+    if name == "heldout_3oct":
+        return df["cohort"].eq(HELDOUT_COHORT)
+    if name.startswith("both_"):
+        return cd.contrast_set_mask(df, name[5:]) & df["cohort"].isin(TRAIN_COHORTS)
+    shared = df["odor"].isin(shared_odors(df))
+    if name.startswith("unstarved_"):
+        return cd.sensitivity_set_mask(df, name[10:]) & shared
+    starved = cd.starved_contrast_mask(df) & df["cohort"].eq("odor10sp") & shared
+    return starved & df["group"].eq("control") if name == "starved_control" else starved

@@ -79,3 +79,88 @@ def test_rest_offset_relative_to_fly_median():
     tr = pd.DataFrame({"trial_key": list("abcd"), "fly_id": ["f1"] * 3 + ["f2"],
                        "rest_per_eu": [1.0, 1.2, 1.4, 2.0]})
     assert sp.rest_offset(tr).tolist() == pytest.approx([-0.2, 0.0, 0.2, 0.0])
+
+def _trials(rows):
+    base = dict(cohort="odor10sp", dataset="IAA-Odor10sP-Control-24-1", batch="december_04_batch_1",
+                fly_id="F1", phase="testing", trial_pos=1, odor="hexanol-0.1", group="control",
+                starved=True, exposed_odor=None, responded=0.0, tuck_onset=0.0, score=0.0,
+                rest_per_eu=1.0, has_abdomen=True)
+    return pd.DataFrame([{**base, "trial_key": f"k{i}", **r} for i, r in enumerate(rows)])
+
+def test_exposed_post_only_sensitivity_post_test_on_its_sensitized_odor():
+    tr = _trials([dict(cohort="sensitivity", phase=p, odor=o, exposed_odor="hexanol-0.1")
+                  for p, o in [("testing", "hexanol-0.1"), ("pretest", "hexanol-0.1"), ("testing", "citral-1")]]
+                 + [dict(odor="hexanol-0.1")])
+    assert sp.exposed_post(tr).tolist() == [1.0, 0.0, 0.0, 0.0]
+
+def _hist_frame(y):
+    return pd.DataFrame(dict(fly_id="F1", phase=["pretest"] * 3 + ["testing"] * 2,
+                             trial_pos=[1, 2, 3, 12, 13], y=y)).iloc[[3, 0, 4, 2, 1]]   # shuffled order
+
+def test_add_history_prev_is_same_phase_and_first_is_missing():
+    h = sp.add_history(_hist_frame([1.0, 0.0, 1.0, 0.0, 1.0]), "y").sort_values("trial_pos")
+    assert h.hist_prev.tolist() == [0.0, 1.0, 0.0, 0.0, 0.0]
+    assert h.hist_prev_missing.tolist() == [1.0, 0.0, 0.0, 1.0, 0.0]
+    assert h.hist_loto.tolist() == pytest.approx([0.5, 0.75, 0.5, 0.75, 0.5])
+
+def test_add_history_loto_never_uses_own_label():
+    a = sp.add_history(_hist_frame([1.0, 0.0, 1.0, 0.0, 1.0]), "y").sort_values("trial_pos")
+    b = sp.add_history(_hist_frame([0.0, 0.0, 1.0, 0.0, 1.0]), "y").sort_values("trial_pos")
+    assert a.hist_loto.iloc[0] == b.hist_loto.iloc[0]          # own label flipped, own feature unchanged
+    assert (a.hist_loto.iloc[1:] != b.hist_loto.iloc[1:]).all()
+
+def test_add_history_single_trial_fly_is_nan():
+    h = sp.add_history(pd.DataFrame(dict(fly_id=["A", "B", "B"], phase="testing",
+                                         trial_pos=[1, 1, 2], y=[1.0, 0.0, 1.0])), "y")
+    assert np.isnan(h.hist_loto.iloc[0]) and h.hist_loto.iloc[1:].tolist() == [1.0, 0.0]
+
+def test_build_feature_table_keeps_rules_and_counts_drops():
+    tr = _trials([{}, dict(trial_pos=2, responded=np.nan), dict(trial_pos=3, score=3.0, responded=0.0),
+                  dict(has_abdomen=False), dict(cohort="iaa_starve_series"),
+                  dict(cohort="sensitivity", group="unstarved", starved=False, fly_id="F2",
+                       exposed_odor="hexanol-0.1")])
+    ft = sp.build_feature_table(tr, _traces(6), _ev())
+    assert ft.trial_key.tolist() == ["k0", "k1", "k2", "k5"]
+    assert ft.attrs["dropped"] == {"no_abdomen": 1, "other_cohort": 1}
+    assert np.isnan(ft.responded.iloc[1]) and ft.responded.iloc[2] == 0.0   # never re-thresholded
+    assert ft.exposed_post.tolist() == [0.0, 0.0, 0.0, 1.0]
+    assert ft.batch_key.iloc[0] == "IAA-Odor10sP-Control-24-1/december_04_batch_1"
+    assert set(sp.STATE_FEATURES) | {c + "_g" for c in sp.STATE_FEATURES} <= set(ft.columns)
+    assert "contrast" not in ft.columns          # sets come from branch 0's selector when used (D1)
+
+def _set_frame():
+    return pd.DataFrame(dict(
+        cohort=["odor10sp", "odor10sp", "sensitivity", "sensitivity", "3oct_july", "sensitivity", "odor10sp"],
+        group=["trained", "control", "unstarved", "unstarved", "trained", "unstarved", "trained"],
+        phase=["testing", "testing", "pretest", "testing", "testing", "testing", "testing"],
+        odor=["a", "a", "a", "a", "a", "z", "y"]))
+
+def test_set_masks():
+    ft = _set_frame()
+    assert sp.SET_NAMES == ("both_pre", "both_post", "both_pooled", "starved", "starved_control",
+                            "unstarved_pre", "unstarved_post", "unstarved_pooled", "heldout_3oct")
+    assert sp.shared_odors(ft) == ["a"]                     # "y": Odor10sP only; "z": post-exposure only
+    m = {n: sp.set_mask(ft, n).tolist() for n in sp.SET_NAMES}
+    F, T_ = False, True
+    assert m["both_pre"] == [T_, T_, T_, F, F, F, T_] and m["both_post"] == [T_, T_, F, T_, F, T_, T_]
+    assert m["both_pooled"] == [T_, T_, T_, T_, F, T_, T_] and m["heldout_3oct"] == [F, F, F, F, T_, F, F]
+    assert m["starved"] == [T_, T_, F, F, F, F, F] and m["starved_control"] == [F, T_, F, F, F, F, F]
+    assert m["unstarved_pre"] == [F, F, T_, F, F, F, F] and m["unstarved_post"] == [F, F, F, T_, F, F, F]
+    assert m["unstarved_pooled"] == [F, F, T_, T_, F, F, F]
+    with pytest.raises(ValueError, match="both_naive"):
+        sp.set_mask(ft, "both_naive")
+
+def test_sets_come_from_the_shared_sensitivity_selector(monkeypatch):
+    ft, seen = _set_frame(), []
+    for name in ("contrast_set_mask", "sensitivity_set_mask"):
+        def spy(*a, _real=getattr(cd, name), _name=name, **k):
+            seen.append((_name, a[1] if len(a) > 1 else k["which"]))
+            return _real(*a, **k)
+        monkeypatch.setattr(cd, name, spy)
+    masks = {n: sp.set_mask(ft, n) for n in sp.SET_NAMES}
+    for name in ("contrast_set_mask", "sensitivity_set_mask"):     # every set went through the selector
+        assert {w for n, w in seen if n == name} == set(cd.SENSITIVITY_SETS), name
+    for w, phases in cd.SENSITIVITY_SETS.items():
+        want = cd.contrast_set_mask(ft, w) & ft.cohort.isin(sp.TRAIN_COHORTS)
+        assert masks[f"both_{w}"].tolist() == want.tolist()
+        assert set(ft[masks[f"both_{w}"] & ft.cohort.eq("sensitivity")].phase) == set(phases)
