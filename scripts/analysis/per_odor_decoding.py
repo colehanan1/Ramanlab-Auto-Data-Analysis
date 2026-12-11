@@ -5,6 +5,8 @@ Hand-run. Heavy real-data runs go through scripts/analysis/run_heavy.sh (checkpo
 
     PYTHONPATH=src <yolo-env python> scripts/analysis/per_odor_decoding.py build   [--n-repeats 10] [--seed 0]
     PYTHONPATH=src <yolo-env python> scripts/analysis/per_odor_decoding.py analyze [--workers 4 --n-perm-primary 1000 ...]
+    PYTHONPATH=src <yolo-env python> scripts/analysis/per_odor_decoding.py plot     (figures from the tables)
+    PYTHONPATH=src <yolo-env python> scripts/analysis/per_odor_decoding.py all      (build, analyze, plot)
 
 Inputs (read only): branch 0's data layer (``coupling_data.load_trials`` / ``load_traces``). Nothing else.
 Outputs: ``Results/PER-Retractions/Q_odor_decoding/`` (tables) and ``_data/Q_*`` (features, folds, checkpoints).
@@ -27,16 +29,24 @@ import json
 import os
 import subprocess
 import sys
+import textwrap
 from dataclasses import dataclass
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 
+import matplotlib  # noqa: E402
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
+from matplotlib.lines import Line2D  # noqa: E402
+from matplotlib.patches import Patch  # noqa: E402
 
 from per_analysis import coupling_data as cd  # noqa: E402
+from per_analysis import fig_style as st  # noqa: E402
 from per_analysis import fly_stats as fs  # noqa: E402
 from per_analysis import odor_decoding as od  # noqa: E402
 from per_analysis import tuck_data as td  # noqa: E402
@@ -782,6 +792,606 @@ def analyze(*, data_dir=DATA, out_dir=OUT, opts: Opts = Opts()) -> None:
     print("[analyze] done", flush=True)
 
 
+# ---------------------------------------------------------------------------------------- figures (Task 9)
+FAMILY_COLOR = {"per": st.PER, "abdomen": st.ABD, "both": st.BOTH}
+FAMILY_NAME = {"per": "PER only", "abdomen": "abdomen only", "both": "PER + abdomen"}
+FAMILY_MARK = {"per": "o", "abdomen": "s", "both": "D"}
+FIGURES = ("Q1_decoding_accuracy.png", "Q2_paired_differences.png", "Q3_confusion_matrices.png",
+           "Q4_per_odor_recall.png", "Q5_pairwise_discriminability.png", "Q6_time_resolved.png",
+           "Q7_by_cohort_and_phase.png", "Q8_what_the_decoder_sees.png")
+HELDOUT_FIGURE = "Q9_3oct_heldout.png"
+_RC = {"font.size": 10, "axes.titlesize": 10, "axes.labelsize": 10, "legend.fontsize": 9,
+       "xtick.labelsize": 9, "ytick.labelsize": 9, "figure.titlesize": 15}
+ORDER_CAPTION = ("Fixed odor order: IAA is Odor10sP trials 1 and 9; paraffin is the first Sensitivity pre-test and the "
+                 "last post-test. Batch-mates share that order, hence the whole-batch bars. Date: starved Dec, "
+                 "unstarved Nov.")
+NOT_A_CONTRAST = "pre = starved, after training vs unstarved, naive"
+NULL_NAME = "within-fly permutation null, 95 %"
+
+
+def q1_title(prim: pd.DataFrame) -> str:
+    """The primary figure's title: both of spec 14's clauses, from the Holm-corrected `passes` of Q_primary."""
+    ok = {(r.sensitivity_set, r.key): bool(r.passes) for r in prim.itertuples()}
+    n = len(SETS)
+
+    def has(s, k):
+        return ok.get((s, k), False)
+    dec = [has(s, "decodable") and has(s, "decodable_batch_held_out") for s in SETS]
+    pre = [d and has(s, "beyond_pre_odor") and has(s, "beyond_pre_odor_batch_held_out") for d, s in zip(dec, SETS)]
+    n_dec, n_pre = sum(dec), sum(pre)
+    any_decodable = any(has(s, "decodable") for s in SETS)
+    if n_pre == n:
+        odor = "Odor decodable beyond the pre-odor state"
+    elif n_dec == n and n_pre == 0:
+        odor = "Odor decodable, not beyond the pre-odor state"
+    elif n_dec == 0 and any_decodable:
+        odor = "Odor decodable only with batch-mates in the training folds"
+    elif not any_decodable:
+        odor = "Odor not decodable above chance"
+    elif n_pre == 0:
+        odor = f"Odor decodable in {n_dec} of {n} sets, not beyond the pre-odor state"
+    else:
+        odor = f"Odor decodable beyond the pre-odor state in {n_pre} of {n} sets"
+    if n_dec:
+        n_ord = sum(has(s, "beyond_position") for s in SETS)
+        odor += ", " + ("not explained by the odor order" if n_ord == n else
+                        "possibly explained by the odor order" if n_ord == 0 else
+                        f"not explained by the odor order in {n_ord} of {n} sets")
+    n_abd = sum(has(s, "abdomen_adds") for s in SETS)
+    abd = ("the abdomen adds information" if n_abd == n else "no evidence the abdomen adds information"
+           if n_abd == 0 else f"the abdomen adds information in {n_abd} of {n} sets")
+    return f"{odor}; {abd}"
+
+
+def _csv(out_dir, name) -> pd.DataFrame:
+    return pd.read_csv(Path(out_dir) / name)
+
+
+def _set_n(df: pd.DataFrame) -> dict:
+    g = df.groupby("sensitivity_set")[["n_trials", "n_flies"]].max()
+    return {s: (int(g.loc[s, "n_trials"]), int(g.loc[s, "n_flies"])) for s in SETS if s in g.index}
+
+
+def _panel_title(s: str, n: tuple | None, *, width: int = 60) -> str:
+    head = cd.SENSITIVITY_SET_LABELS[s] + " + Odor10sP testing"
+    lines = textwrap.wrap(head, width)
+    if s == "pre":
+        lines.append(NOT_A_CONTRAST)
+    if n is not None:
+        lines.append(st.n_text(*n))
+    return "\n".join(lines)
+
+
+def _stars(p) -> str:
+    return "" if not np.isfinite(p) or p >= 0.05 else "***" if p < 0.001 else "**" if p < 0.01 else "*"
+
+
+def _fmt_p(p) -> str:
+    return "p = n/a" if not np.isfinite(p) else ("p < 0.001" if p < 0.001 else f"p = {p:.3f}")
+
+
+def _row(df, **kw):
+    sel = df
+    for k, v in kw.items():
+        sel = sel[sel[k] == v]
+    return sel.iloc[0] if len(sel) else None
+
+
+def _header(fig, title, subtitle, caption=None):
+    st.figure_header(fig, title, subtitle)
+    if caption:
+        fig.text(0.01, 0.005, "\n".join(textwrap.wrap(caption, 190)), ha="left", va="bottom", fontsize=9, color=st.TEXT2)
+
+
+def _legend_handles(items):
+    out = []
+    for kind, label, kw in items:
+        if kind == "patch":
+            out.append(Patch(label=label, **kw))
+        else:
+            out.append(Line2D([], [], label=label, **kw))
+    return out
+
+
+def fig_accuracy(dec: pd.DataFrame, prim: pd.DataFrame):
+    """Q1: balanced accuracy of every decoder, one panel per Sensitivity set."""
+    rows = []                                   # (variant, label, family, style)
+    for fam in ("per", "abdomen", "both"):
+        rows.append((FAMILY_VARIANT[fam], f"{FAMILY_NAME[fam]}, odor window −2..+10 s" + (" ★" if fam == "both" else ""),
+                     fam, "window"))
+        rows.append((f"pre_{fam}_logistic", f"{FAMILY_NAME[fam]}, pre-odor −10..0 s", fam, "pre"))
+    rows += [("both_binned_logistic_batchcv", "PER + abdomen, odor window, batches held out", "both", "batch_window"),
+             ("pre_both_logistic_batchcv", "PER + abdomen, pre-odor, batches held out", "both", "batch_pre"),
+             ("position_logistic", "trial position, session (control)", None, "control"),
+             ("position_protocol_logistic", "trial position, protocol (control)", None, "control"),
+             ("batch_logistic", "batch (control)", None, "control"),
+             ("batch_position_logistic", "batch × trial (leak ceiling, control)", None, "control"),
+             (POSITION_NULL, "PER + abdomen vs batch-consistent position-preserving null", "both", "posnull")]
+    ns = _set_n(dec)
+    fig, axes = plt.subplots(1, len(SETS), figsize=(24, 9.5), sharex=True, sharey=True)
+    y = np.arange(len(rows))[::-1]
+    for ax, s in zip(axes, SETS):
+        d = dec[dec["sensitivity_set"] == s]
+        for yy, (variant, label, fam, style) in zip(y, rows):
+            r = _row(d, variant=variant)
+            if r is None:
+                continue
+            col = FAMILY_COLOR.get(fam, st.TEXT2)
+            if np.isfinite(r["null_lo"]):
+                ax.barh(yy, r["null_hi"] - r["null_lo"], left=r["null_lo"], height=0.86, color=st.NULL, alpha=0.45,
+                        lw=0, zorder=0, hatch="////" if style == "posnull" else None)
+            kw = dict(height=0.6, zorder=2, lw=1.4)
+            if style in ("window", "batch_window", "posnull"):
+                ax.barh(yy, r["ba"], color=col, edgecolor="white" if style == "batch_window" else col,
+                        hatch="xx" if style == "batch_window" else None, **kw)
+            elif style in ("pre", "batch_pre"):
+                ax.barh(yy, r["ba"], facecolor="white", edgecolor=col, hatch="xx" if style == "batch_pre" else "//", **kw)
+            else:
+                ax.barh(yy, r["ba"], facecolor="white", edgecolor=st.TEXT2, **kw)
+            ax.errorbar(r["ba"], yy, xerr=[[r["ba"] - r["ba_lo"]], [r["ba_hi"] - r["ba"]]], color=st.TEXT, lw=1.2,
+                        capsize=3, zorder=3)
+            ax.text(max(r["ba_hi"], r["null_hi"] if np.isfinite(r["null_hi"]) else 0) + 0.008, yy, f"{r['ba']:.3f}",
+                    va="center", fontsize=9, color=st.TEXT)
+        ax.axvline(1 / 8, color=st.TEXT2, lw=1, ls=":", zorder=1)
+        ax.set_yticks(y)
+        ax.set_yticklabels([r[1] for r in rows])
+        ax.set_xlabel("balanced accuracy (8 odors)")
+        ax.set_title(_panel_title(s, ns.get(s), width=50), loc="left")
+        st.style_axes(ax)
+        ax.yaxis.grid(False)
+        ax.xaxis.grid(True, color=st.GRID, lw=0.6)
+    axes[0].set_xlim(0, max(0.6, float(dec["ba_hi"].max()) + 0.1))
+    leg = _legend_handles([
+        ("patch", "PER only", dict(facecolor=st.PER, edgecolor=st.PER)),
+        ("patch", "abdomen only", dict(facecolor=st.ABD, edgecolor=st.ABD)),
+        ("patch", "PER + abdomen", dict(facecolor=st.BOTH, edgecolor=st.BOTH)),
+        ("patch", "filled = odor window; hatched white = pre-odor", dict(facecolor="white", edgecolor=st.TEXT, hatch="//")),
+        ("patch", "cross-hatched = whole batches held out", dict(facecolor="white", edgecolor=st.TEXT, hatch="xx")),
+        ("patch", "hollow grey = leakage control (position, batch)", dict(facecolor="white", edgecolor=st.TEXT2)),
+        ("patch", NULL_NAME + " behind each bar", dict(facecolor=st.NULL, alpha=0.45)),
+        ("patch", "hatched band = batch-consistent position-preserving null", dict(facecolor=st.NULL, alpha=0.45, hatch="////")),
+        ("line", "chance (1/8)", dict(color=st.TEXT2, ls=":")),
+        ("line", "95 % fly bootstrap", dict(color=st.TEXT, marker="|"))])
+    fig.legend(handles=leg, loc="lower center", ncol=5, frameon=False, fontsize=9, bbox_to_anchor=(0.5, 0.045))
+    fig.subplots_adjust(left=0.2, right=0.985, top=0.76, bottom=0.2, wspace=0.05)
+    _header(fig, q1_title(prim),
+            "Balanced accuracy of a multinomial logistic decoder, 5-fold fly-grouped cross-validation × 10 repeats (whole "
+            "batches held out where marked); error bars = 95 % fly bootstrap; bands = " + NULL_NAME + ". Panels: Odor10sP "
+            "testing + Sensitivity pre-test / post-test / both (D1). Primary family: Q_primary.csv, 18 rows, Holm.",
+            ORDER_CAPTION)
+    return fig
+
+
+def fig_paired(pairs: pd.DataFrame, prim: pd.DataFrame):
+    """Q2: paired differences with fly-bootstrap intervals, three Q_primary rows in bold, then the 8 comparisons."""
+    keys = ("beyond_pre_odor", "beyond_pre_odor_batch_held_out", "abdomen_adds")
+    names = {"beyond_pre_odor": "PER + abdomen minus pre-odor (primary)",
+             "beyond_pre_odor_batch_held_out": "same, whole batches held out (primary)",
+             "abdomen_adds": "PER + abdomen minus PER only (primary)"}
+    ns = _set_n(pairs)
+    n_rows = len(keys) + len(COMPARISONS)
+    fig, axes = plt.subplots(1, len(SETS), figsize=(24, 9), sharex=True, sharey=True)
+    y = np.arange(n_rows)[::-1]
+    labels = [names[k] for k in keys] + [f"{c[0].replace('_', ' ')}  ({c[2]} − {c[1]})" for c in COMPARISONS]
+    for ax, s in zip(axes, SETS):
+        recs = []
+        for k in keys:
+            r = _row(prim, sensitivity_set=s, key=k)
+            recs.append((r["estimate"], r["ci_lo"], r["ci_hi"], r["p_holm"], True))
+        for c in COMPARISONS:
+            r = _row(pairs, sensitivity_set=s, comparison=c[0])
+            recs.append((r["diff"], r["ci_lo"], r["ci_hi"], r["p_holm"], False))
+        for yy, (est, lo, hi, p, bold) in zip(y, recs):
+            excl = lo > 0 or hi < 0
+            ax.plot([lo, hi], [yy, yy], color=st.BOTH if bold else st.TEXT2, lw=2.6 if bold else 1.6, zorder=2)
+            ax.plot(est, yy, "o", ms=8, mfc=st.BOTH if bold and excl else ("white"),
+                    mec=st.BOTH if bold else st.TEXT2, mew=1.8, zorder=3)
+            ax.text(1.01, yy, f"Holm {_fmt_p(p)}", transform=ax.get_yaxis_transform(), va="center", fontsize=9,
+                    fontweight="bold" if bold else "normal", color=st.TEXT)
+        ax.axvline(0, color=st.TEXT, lw=1)
+        ax.axhline(y[len(keys) - 1] - 0.5, color=st.GRID, lw=1)
+        ax.set_yticks(y)
+        ax.set_yticklabels(labels)
+        for lab, bold in zip(ax.get_yticklabels(), [True] * len(keys) + [False] * len(COMPARISONS)):
+            if bold:
+                lab.set_fontweight("bold")
+        ax.set_xlabel("difference in balanced accuracy (b − a)")
+        ax.set_title(_panel_title(s, ns.get(s), width=50), loc="left")
+        st.style_axes(ax)
+        ax.yaxis.grid(False)
+    leg = _legend_handles([
+        ("line", "difference with 95 % fly bootstrap (zero = no difference)", dict(color=st.TEXT2, marker="o", mfc="white")),
+        ("line", "filled dot = primary row whose interval excludes 0", dict(color=st.BOTH, marker="o")),
+        ("line", "zero line", dict(color=st.TEXT))])
+    fig.legend(handles=leg, loc="lower center", ncol=3, frameon=False, fontsize=9, bbox_to_anchor=(0.5, 0.02))
+    fig.subplots_adjust(left=0.24, right=0.93, top=0.76, bottom=0.12, wspace=0.55)
+    _header(fig, "Does the abdomen add information, and does the odor window beat the pre-odor state?",
+            "Difference in balanced accuracy of two decoders scored on the same trials and folds, resampling flies (95 % "
+            "interval). Holm p: bold rows = Q_primary.csv (18 rows, one family); the 8 comparisons = Q_paired_differences.csv "
+            "(24 rows over the three sets, one family; bootstrap p, floor 1/2,000). Panels: Odor10sP testing + Sensitivity "
+            "pre / post / both (D1).")
+    return fig
+
+
+def _short_set(s):
+    return {"pre": "Pre-exposure (naive)", "post": "Post-exposure", "pooled": "Pre + Post pooled"}[s]
+
+
+def fig_confusion(conf: pd.DataFrame):
+    """Q3: row-normalised confusion matrices, sets x families."""
+    odors = list(dict.fromkeys(conf["true_odor"]))
+    K = len(odors)
+    fams = ("per", "abdomen", "both")
+    fig = plt.figure(figsize=(26, 25))
+    gs = fig.add_gridspec(len(SETS), len(fams) + 1, width_ratios=[1, 1, 1, 0.04], left=0.12, right=0.9,
+                          top=0.88, bottom=0.11, hspace=0.62, wspace=0.34)
+    im = None
+    for i, s in enumerate(SETS):
+        for j, fam in enumerate(fams):
+            ax = fig.add_subplot(gs[i, j])
+            d = conf[(conf["sensitivity_set"] == s) & (conf["family"] == fam)]
+            M = np.full((K, K), np.nan)
+            ntr = {}
+            for r in d.itertuples():
+                M[odors.index(r.true_odor), odors.index(r.pred_odor)] = r.frac
+                ntr[r.true_odor] = r.n_trials
+            im = ax.imshow(M, cmap="Greys", vmin=0, vmax=1, aspect="equal")
+            for a in range(K):
+                for b in range(K):
+                    if np.isfinite(M[a, b]):
+                        ax.text(b, a, f"{M[a, b]:.2f}", ha="center", va="center", fontsize=9,
+                                color="white" if M[a, b] > 0.5 else st.TEXT)
+            ax.set_xticks(range(K))
+            ax.set_xticklabels([cd.ODOR_LABELS.get(o, o) for o in odors], rotation=60, ha="right", fontsize=9)
+            ax.set_yticks(range(K))
+            if j == 0:
+                ax.set_yticklabels([f"{cd.ODOR_LABELS.get(o, o)} (n = {ntr.get(o, 0)})" for o in odors], fontsize=9)
+                ax.set_ylabel("true odor")
+            else:
+                ax.set_yticklabels([])
+            if i == len(SETS) - 1:
+                ax.set_xlabel("predicted odor")
+            nt = int(d.groupby("true_odor")["n_trials"].first().sum()) if len(d) else 0
+            nf = int(d["n_flies"].max()) if len(d) else 0
+            ax.set_title(f"{FAMILY_NAME[fam]}\n" + _panel_title(s, (nt, nf), width=44), loc="left")
+            ax.tick_params(labelsize=9)
+    cax = fig.add_subplot(gs[:, -1])
+    cb = fig.colorbar(im, cax=cax)
+    cb.set_label("share of the true odor's trials (row-normalised)")
+    cb.ax.tick_params(labelsize=9)
+    cax.axhline(1 / K, color=st.BOTH, lw=2)
+    cax.text(1.15, 1 / K, f"chance 1/{K}", transform=cax.get_yaxis_transform(), va="center", fontsize=9, color=st.BOTH)
+    _header(fig, "Which odors the decoders confuse",
+            "Out-of-fold predictions of the logistic decoders on the odor window (−2..+10 s), pooled over the 10 fold repeats; "
+            "rows sum to 1, so a perfect decoder has a dark diagonal. Descriptive; no test. Rows = Sensitivity set, columns "
+            "= PER only / abdomen only / PER + abdomen (D1).", ORDER_CAPTION)
+    return fig
+
+
+def fig_recall(rec: pd.DataFrame):
+    """Q4: per-odor recall by family; Holm stars on the combined decoder."""
+    odors = list(dict.fromkeys(rec["odor"]))
+    ns = _set_n(rec)
+    fig, axes = plt.subplots(len(SETS), 1, figsize=(18, 17), sharex=True, sharey=True)
+    off = {"per": -0.25, "abdomen": 0.0, "both": 0.25}
+    for ax, s in zip(axes, SETS):
+        for k, o in enumerate(odors):
+            b = _row(rec, sensitivity_set=s, family="both", odor=o)
+            if b is not None and np.isfinite(b["null_lo"]):
+                ax.axvspan(k - 0.4, k + 0.4, ymin=0, ymax=1, color=st.NULL, alpha=0.18, lw=0, zorder=0)
+                ax.plot([k - 0.4, k + 0.4], [b["null_lo"]] * 2, color=st.NULL, lw=1.2, zorder=1)
+                ax.plot([k - 0.4, k + 0.4], [b["null_hi"]] * 2, color=st.NULL, lw=1.2, zorder=1)
+            for fam in ("per", "abdomen", "both"):
+                r = _row(rec, sensitivity_set=s, family=fam, odor=o)
+                if r is None:
+                    continue
+                col, under = FAMILY_COLOR[fam], bool(r["underpowered"])
+                x = k + off[fam]
+                if not under:
+                    ax.errorbar(x, r["recall"], yerr=[[r["recall"] - r["ci_lo"]], [r["ci_hi"] - r["recall"]]], color=col,
+                                lw=1.4, capsize=2.5, zorder=2)
+                ax.plot(x, r["recall"], FAMILY_MARK[fam], ms=8, mfc="white" if under else col, mec=col if not under
+                        else st.NULL, mew=1.5, zorder=3)
+                if fam == "both":
+                    if under:
+                        ax.text(x, 0.02, f"underpowered (n = {int(r['n_trials'])})", rotation=90, ha="center",
+                                va="bottom", fontsize=9, color=st.TEXT2)
+                    elif _stars(r["p_holm"]):
+                        ax.text(x, r["ci_hi"] + 0.02, _stars(r["p_holm"]), ha="center", fontsize=11, color=st.TEXT)
+        ax.axhline(1 / len(odors), color=st.TEXT2, lw=1, ls=":")
+        ax.set_ylim(0, 1.08)
+        ax.set_ylabel("recall (share of the odor's trials decoded correctly)")
+        ax.set_title(_panel_title(s, ns.get(s), width=120), loc="left")
+        st.style_axes(ax)
+    axes[-1].set_xticks(range(len(odors)))
+    axes[-1].set_xticklabels([cd.ODOR_LABELS.get(o, o) for o in odors], rotation=20, ha="right")
+    leg = _legend_handles([
+        ("line", "PER only", dict(color=st.PER, marker="o", ls="")),
+        ("line", "abdomen only", dict(color=st.ABD, marker="s", ls="")),
+        ("line", "PER + abdomen", dict(color=st.BOTH, marker="D", ls="")),
+        ("patch", NULL_NAME + " of the PER + abdomen decoder", dict(facecolor=st.NULL, alpha=0.3)),
+        ("line", "chance (1/8)", dict(color=st.TEXT2, ls=":")),
+        ("line", "hollow = underpowered (< 8 flies or < 20 trials), no p", dict(color=st.NULL, marker="o", mfc="white", ls=""))])
+    fig.legend(handles=leg, loc="lower center", ncol=3, frameon=False, fontsize=9, bbox_to_anchor=(0.5, 0.035))
+    fig.subplots_adjust(left=0.07, right=0.98, top=0.84, bottom=0.15, hspace=0.45)
+    _header(fig, "How well each odor is recognised, by what the decoder sees",
+            "Recall per odor with 95 % fly-bootstrap whiskers. Stars: Holm-corrected permutation p of the PER + abdomen decoder "
+            "vs its per-odor within-fly null (* < 0.05, ** < 0.01, *** < 0.001); family = that decoder's odor × set rows "
+            "(Q_per_odor_recall.csv, one family per decoder family). Panels: Odor10sP testing + Sensitivity (D1).",
+            ORDER_CAPTION)
+    return fig
+
+
+def fig_pairwise(auc: pd.DataFrame):
+    """Q5: lower-triangle pairwise AUC of the combined decoder, one matrix per set."""
+    odors = list(dict.fromkeys(list(auc["odor_a"]) + list(auc["odor_b"])))
+    K = len(odors)
+    ns = _set_n(auc)
+    fig = plt.figure(figsize=(26, 10.5))
+    gs = fig.add_gridspec(1, len(SETS) + 1, width_ratios=[1, 1, 1, 0.03], left=0.1, right=0.95, top=0.74,
+                          bottom=0.2, wspace=0.12)
+    im = None
+    for i, s in enumerate(SETS):
+        ax = fig.add_subplot(gs[0, i])
+        M = np.full((K, K), np.nan)
+        star = np.zeros((K, K), bool)
+        for r in auc[auc["sensitivity_set"] == s].itertuples():
+            a, b = odors.index(r.odor_a), odors.index(r.odor_b)
+            M[b, a] = r.auc
+            star[b, a] = r.p_holm < 0.05
+        im = ax.imshow(M, cmap="Greys", vmin=0.5, vmax=1.0, aspect="equal")
+        for a in range(K):
+            for b in range(K):
+                if np.isfinite(M[a, b]):
+                    ax.text(b, a, f"{M[a, b]:.2f}" + ("\n★" if star[a, b] else ""), ha="center", va="center",
+                            fontsize=9, color="white" if M[a, b] > 0.78 else st.TEXT)
+        ax.set_xticks(range(K))
+        ax.set_xticklabels([cd.ODOR_LABELS.get(o, o) for o in odors], rotation=60, ha="right")
+        ax.set_yticks(range(K))
+        ax.set_yticklabels([cd.ODOR_LABELS.get(o, o) for o in odors] if i == 0 else [])
+        ax.tick_params(labelsize=9)
+        ax.set_title(_panel_title(s, ns.get(s), width=44), loc="left")
+    cax = fig.add_subplot(gs[0, -1])
+    cb = fig.colorbar(im, cax=cax)
+    cb.set_label("pairwise AUC of the PER + abdomen decoder (0.5 = indistinguishable)")
+    cb.ax.tick_params(labelsize=9)
+    _header(fig, "Which pairs of odors the combined decoder can tell apart",
+            "One-vs-one AUC of p_a / (p_a + p_b) on the trials of the two odors, out of fold (PER + abdomen logistic). ★ = "
+            "Holm p < 0.05 against the within-fly permutation null (family: the set's 28 pairs; one family per set, "
+            "Q_pairwise_auc.csv). Panels: Odor10sP testing + Sensitivity pre / post / both (D1).", ORDER_CAPTION)
+    return fig
+
+
+def fig_time_resolved(tr: pd.DataFrame):
+    """Q6: balanced accuracy of 1 s windows around odor onset."""
+    ns = _set_n(tr)
+    fig, axes = plt.subplots(len(SETS), 1, figsize=(17, 16), sharex=True, sharey=True)
+    for ax, s in zip(axes, SETS):
+        st.shade_odor(ax, 10.0)
+        ax.axvline(0, color=st.TEXT, lw=1)
+        for fam in ("per", "abdomen", "both"):
+            d = tr[(tr["sensitivity_set"] == s) & (tr["family"] == fam)].sort_values("center_s")
+            ax.fill_between(d["center_s"], d["ba_lo"], d["ba_hi"], color=FAMILY_COLOR[fam], alpha=0.18, lw=0)
+            ax.plot(d["center_s"], d["ba"], color=FAMILY_COLOR[fam], lw=1.8, marker=FAMILY_MARK[fam], ms=4)
+        d = tr[(tr["sensitivity_set"] == s) & (tr["family"] == "both")].sort_values("center_s")
+        ok = d["null_lo"].notna()
+        if ok.any():
+            ax.fill_between(d["center_s"][ok], d["null_lo"][ok], d["null_hi"][ok], color=st.NULL, alpha=0.5, lw=0)
+        ax.axhline(1 / 8, color=st.TEXT2, lw=1, ls=":")
+        ax.set_ylabel("balanced accuracy (8 odors)")
+        ax.set_title(_panel_title(s, ns.get(s), width=120), loc="left")
+        st.style_axes(ax)
+    axes[-1].set_xlabel("time from odor onset (s), centre of the 1 s window")
+    leg = _legend_handles([
+        ("line", "PER only (band: 95 % fly bootstrap)", dict(color=st.PER, marker="o")),
+        ("line", "abdomen only", dict(color=st.ABD, marker="s")),
+        ("line", "PER + abdomen", dict(color=st.BOTH, marker="D")),
+        ("patch", "within-fly permutation null, 95 % (PER + abdomen)", dict(facecolor=st.NULL, alpha=0.5)),
+        ("patch", "odor, first 10 s", dict(facecolor=st.ODOR_SHADE)),
+        ("line", "chance (1/8)", dict(color=st.TEXT2, ls=":"))])
+    fig.legend(handles=leg, loc="lower center", ncol=3, frameon=False, fontsize=9, bbox_to_anchor=(0.5, 0.035))
+    fig.subplots_adjust(left=0.07, right=0.98, top=0.84, bottom=0.13, hspace=0.35)
+    _header(fig, "When the odor becomes decodable",
+            "Logistic decoder on 1 s windows of the rest-relative signals, without the −2..0 s re-baseline, so the curve before "
+            "0 s is what the pre-odor state alone predicts. Fly-grouped folds (2 repeats); 95 % fly bootstrap; null = within-fly "
+            "permutation (100). Descriptive. Panels: Odor10sP testing + Sensitivity pre / post / both (D1).", ORDER_CAPTION)
+    return fig
+
+
+def fig_subsets(sub: pd.DataFrame):
+    """Q7: balanced accuracy of the primary decoder within each cohort and phase (descriptive)."""
+    ns = _set_n(sub)
+    style = {"odor10sp": (st.GROUP["odor10sp"], None, "starved, Odor10sP testing"),
+             "sensitivity_pre": (st.GROUP["sensitivity"], "//", "unstarved, pre-test"),
+             "sensitivity_post": (st.GROUP["sensitivity"], "..", "unstarved, post-test")}
+    fig, axes = plt.subplots(1, len(SETS), figsize=(22, 9.5), sharey=True)
+    for ax, s in zip(axes, SETS):
+        d = sub[sub["sensitivity_set"] == s].reset_index(drop=True)
+        for x, r in d.iterrows():
+            col, hatch, name = style[r["subset"]]
+            under = bool(r["underpowered"])
+            ax.bar(x, r["ba"], width=0.7, color="#d0d0d0" if under else col, edgecolor="white" if hatch else col,
+                   hatch=hatch, lw=1, zorder=2)
+            if not under:
+                ax.add_patch(plt.Rectangle((x - 0.42, r["null_lo"]), 0.84, r["null_hi"] - r["null_lo"], color=st.NULL,
+                                           alpha=0.55, lw=0, zorder=2.5))
+                ax.errorbar(x, r["ba"], yerr=[[r["ba"] - r["ci_lo"]], [r["ci_hi"] - r["ba"]]], color=st.TEXT, capsize=4, zorder=3)
+            txt = f"underpowered (n = {int(r['n_trials'])})" if under else f"{r['ba']:.3f}\n{_fmt_p(r['p_holm'])}"
+            ax.text(x, (r["ba"] if under else r["ci_hi"]) + 0.012, txt, ha="center", va="bottom", fontsize=9, color=st.TEXT)
+        ax.axhline(1 / 8, color=st.TEXT2, lw=1, ls=":")
+        ax.set_xticks(range(len(d)))
+        ax.set_xticklabels(["\n".join(textwrap.wrap(style[k][2], 16)) + f"\n{int(t)} trials, {int(f)} flies"
+                            for k, t, f in zip(d["subset"], d["n_trials"], d["n_flies"])])
+        ax.set_xlim(-0.6, 2.6)
+        ax.set_ylabel("balanced accuracy (8 odors)")
+        ax.set_title(_panel_title(s, ns.get(s), width=46), loc="left")
+        st.style_axes(ax)
+    axes[0].set_ylim(0, max(0.6, float(sub["ci_hi"].max()) + 0.12))
+    leg = _legend_handles([
+        ("patch", "starved (Odor10sP testing)", dict(facecolor=st.GROUP["odor10sp"])),
+        ("patch", "unstarved, pre-test (hatched //)", dict(facecolor=st.GROUP["sensitivity"], edgecolor="white", hatch="//")),
+        ("patch", "unstarved, post-test (dotted ..)", dict(facecolor=st.GROUP["sensitivity"], edgecolor="white", hatch="..")),
+        ("patch", "grey = underpowered, no p", dict(facecolor="#d0d0d0")),
+        ("patch", "within-fly permutation null, 95 %", dict(facecolor=st.NULL, alpha=0.5)),
+        ("line", "chance (1/8)", dict(color=st.TEXT2, ls=":"))])
+    fig.legend(handles=leg, loc="lower center", ncol=3, frameon=False, fontsize=9, bbox_to_anchor=(0.5, 0.03))
+    fig.subplots_adjust(left=0.05, right=0.99, top=0.76, bottom=0.2, wspace=0.08)
+    _header(fig, "Decoding accuracy by cohort and test phase (descriptive)",
+            "Balanced accuracy of the primary decoder (PER + abdomen, fly-grouped folds) within each cohort and phase, "
+            "95 % fly bootstrap, vs the within-fly null; p = Holm over Q_ba_by_subset.csv's tested rows. Not a starvation "
+            "contrast: the cohorts differ in starvation, date, rig and protocol. Panels: Odor10sP testing + Sensitivity (D1).",
+            "Odor10sP has no pre-test, so the pre-exposure panel pairs " + NOT_A_CONTRAST + ". " + ORDER_CAPTION)
+    return fig
+
+
+def fig_mean_traces(mt: pd.DataFrame):
+    """Q8: what the decoder sees, abdomen tip distance (median) and PER (mean) per odor and set (twin axes)."""
+    odors = list(dict.fromkeys(mt["odor"]))
+    ns = _set_n(mt)
+    a_lo, a_hi = float(mt["abd_lo"].min()), float(mt["abd_hi"].max())
+    p_lo, p_hi = float(mt["per_lo"].min()), float(mt["per_hi"].max())
+    pad = lambda lo, hi: (lo - 0.05 * (hi - lo), hi + 0.05 * (hi - lo))
+    fig = plt.figure(figsize=(36, 15))
+    gs = fig.add_gridspec(len(SETS), len(odors), left=0.04, right=0.975, top=0.82, bottom=0.09, hspace=0.95, wspace=0.55)
+    tops = []
+    for i, s in enumerate(SETS):
+        for j, o in enumerate(odors):
+            ax = fig.add_subplot(gs[i, j])
+            d = mt[(mt["sensitivity_set"] == s) & (mt["odor"] == o)].sort_values("t_s")
+            tw = st.twin_per_abdomen(
+                ax, d["t_s"].to_numpy(), d["abd_dist_median"].to_numpy(), d["per_mean"].to_numpy(),
+                abd_label="abdomen tip distance (eye units)" if j == 0 else "", per_label="PER (eye units)" if j == len(odors) - 1 else "",
+                abd_band=(d["abd_lo"].to_numpy(), d["abd_hi"].to_numpy()), per_band=(d["per_lo"].to_numpy(), d["per_hi"].to_numpy()),
+                abd_name="abdomen, median across trials", per_name="PER, mean across trials")
+            ax.set_ylim(*pad(a_lo, a_hi))
+            tw.set_ylim(*pad(p_lo, p_hi))
+            st.shade_odor(ax, 10.0, label=(i == 0 and j == 0))
+            if ax.get_legend() is not None:
+                ax.get_legend().remove()
+            if j != 0:
+                ax.set_ylabel("")
+            if j != len(odors) - 1:
+                tw.set_ylabel("")
+            if i == len(SETS) - 1:
+                ax.set_xlabel("time from odor onset (s)")
+            n_t = int(d["n_trials"].iloc[0]) if len(d) else 0
+            n_f = int(d["n_flies"].iloc[0]) if len(d) else 0
+            ax.set_title(f"{cd.ODOR_LABELS.get(o, o)}\n{st.n_text(n_t, n_f)}", fontsize=9, loc="left")
+        tops.append(gs[i, 0].get_position(fig).y1)
+    fig.legend(handles=_legend_handles([
+        ("line", "abdomen tip distance, median across trials (left axis)", dict(color=st.ABD, lw=1.6)),
+        ("line", "PER, mean across trials (right axis)", dict(color=st.PER, lw=1.6)),
+        ("patch", "odor, first 10 s", dict(facecolor=st.ODOR_SHADE))]), loc="lower center", ncol=3, frameon=False,
+        fontsize=9, bbox_to_anchor=(0.5, 0.0))
+    for s, y1 in zip(SETS, tops):
+        fig.text(0.01, y1 + 0.045, _panel_title(s, ns.get(s), width=200).replace("\n", " · "), fontsize=11,
+                 fontweight="bold", color=st.TEXT, ha="left", va="bottom")
+    _header(fig, "What the decoder sees: the evoked abdomen and PER trace of each odor",
+            "Abdomen tip distance = median across trials (violet, left axis); PER = mean across trials (green, right axis); "
+            "bands = 95 % fly bootstrap; cohort curves pool trials. Baseline = −2..0 s before onset; shaded = odor, first 10 s. "
+            "Same y-limits in all 24 panels. Rows: Odor10sP testing + Sensitivity pre / post / both (D1). The only twin-axis figure.",
+            ORDER_CAPTION)
+    return fig
+
+
+def fig_heldout(h: pd.DataFrame, conf: pd.DataFrame):
+    """Q9: cross-validated vs transferred accuracy on the 7 odors shared with 3Oct July."""
+    shared = list(dict.fromkeys(conf["true_odor"]))
+    K = len(shared)
+    ev = list(dict.fromkeys(h["evaluation"]))
+    fig = plt.figure(figsize=(24, 15))
+    gs = fig.add_gridspec(2, len(SETS) + 1, width_ratios=[1, 1, 1, 0.04], left=0.07, right=0.95, top=0.82, bottom=0.2,
+                          hspace=0.62, wspace=0.25, height_ratios=[0.8, 1])
+    im = None
+    for i, s in enumerate(SETS):
+        ax = fig.add_subplot(gs[0, i])
+        d = h[h["sensitivity_set"] == s]
+        for x, e in enumerate(ev):
+            r = _row(d, evaluation=e)
+            if r is None:
+                continue
+            ax.bar(x, r["ba"], width=0.6, color=st.GROUP["3oct_july"] if False else st.BOTH,
+                   edgecolor="white" if x else st.BOTH, hatch="//" if x else None, zorder=2)
+            ax.add_patch(plt.Rectangle((x - 0.38, r["null_lo"]), 0.76, r["null_hi"] - r["null_lo"], color=st.NULL,
+                                       alpha=0.5, lw=0, zorder=1))
+            ax.errorbar(x, r["ba"], yerr=[[r["ba"] - r["ba_lo"]], [r["ba_hi"] - r["ba"]]], color=st.TEXT, capsize=4, zorder=3)
+            ax.text(x, r["ba_hi"] + 0.01, f"{r['ba']:.3f}\n{_fmt_p(r['p_holm'])}\n" + st.n_text(int(r["n_trials"]), int(r["n_flies"])),
+                    ha="center", va="bottom", fontsize=9, color=st.TEXT)
+        ax.axhline(1 / K, color=st.TEXT2, lw=1, ls=":")
+        ax.set_xticks(range(len(ev)))
+        ax.set_xticklabels(["cross-validated within\nOdor10sP + Sensitivity", "trained there,\ntested on 3Oct July"])
+        ax.set_xlim(-0.6, 1.6)
+        ax.set_ylim(0, max(0.5, float(h["ba_hi"].max()) + 0.18))
+        ax.set_ylabel(f"balanced accuracy ({K} shared odors)")
+        ax.set_title(_panel_title(s, None, width=44), loc="left")
+        st.style_axes(ax)
+        ax2 = fig.add_subplot(gs[1, i])
+        c = conf[conf["sensitivity_set"] == s]
+        M = np.full((K, K), np.nan)
+        for r in c.itertuples():
+            M[shared.index(r.true_odor), shared.index(r.pred_odor)] = r.frac
+        im = ax2.imshow(M, cmap="Greys", vmin=0, vmax=1, aspect="equal")
+        for a in range(K):
+            for b in range(K):
+                if np.isfinite(M[a, b]):
+                    ax2.text(b, a, f"{M[a, b]:.2f}", ha="center", va="center", fontsize=9,
+                             color="white" if M[a, b] > 0.5 else st.TEXT)
+        ax2.set_xticks(range(K))
+        ax2.set_xticklabels([cd.ODOR_LABELS.get(o, o) for o in shared], rotation=60, ha="right")
+        ax2.set_yticks(range(K))
+        ax2.set_yticklabels([cd.ODOR_LABELS.get(o, o) for o in shared] if i == 0 else [])
+        ax2.set_xlabel("predicted odor (3Oct July)")
+        if i == 0:
+            ax2.set_ylabel("true odor (3Oct July)")
+        ax2.tick_params(labelsize=9)
+        ax2.set_title("transfer confusion, row-normalised", fontsize=10, loc="left")
+    cax = fig.add_subplot(gs[1, -1])
+    cb = fig.colorbar(im, cax=cax)
+    cb.set_label("share of the true odor's trials")
+    cb.ax.tick_params(labelsize=9)
+    leg = _legend_handles([
+        ("patch", "cross-validated within Odor10sP + Sensitivity", dict(facecolor=st.BOTH)),
+        ("patch", "trained there, tested on 3Oct July (hatched)", dict(facecolor=st.BOTH, edgecolor="white", hatch="//")),
+        ("patch", NULL_NAME, dict(facecolor=st.NULL, alpha=0.5)),
+        ("line", "chance (1/7)", dict(color=st.TEXT2, ls=":"))])
+    fig.legend(handles=leg, loc="lower center", ncol=4, frameon=False, fontsize=9, bbox_to_anchor=(0.5, 0.1))
+    _header(fig, "Does the decoder transfer to 3Oct July?",
+            "PER + abdomen logistic decoder, 7 odors shared with 3Oct July (paraffin was not given). Bars: balanced accuracy "
+            "with 95 % fly bootstrap vs the null; p = Holm over Q_3oct_heldout.csv (6 rows). 3Oct July is never trained on. "
+            "Panels: Odor10sP testing + Sensitivity pre / post / both (D1).",
+            "3Oct July: old glue, July, starved ~27 h. Its order differs: 3-octanol is fixed at trials 1 and 8, and IAA (the July "
+            "token acv, mapped by the config odor_remap) is random in trials 2-7, so the transfer cannot ride on the Nov-Dec order.")
+    return fig
+
+
+def figure_builders(out_dir) -> dict:
+    out_dir = Path(out_dir)
+
+    def wrap(fn, *tables):
+        def make():
+            with plt.rc_context(_RC):
+                return fn(*[_csv(out_dir, t) for t in tables])
+        return make
+    b = {FIGURES[0]: wrap(fig_accuracy, "Q_decoders.csv", "Q_primary.csv"),
+         FIGURES[1]: wrap(fig_paired, "Q_paired_differences.csv", "Q_primary.csv"),
+         FIGURES[2]: wrap(fig_confusion, "Q_confusion.csv"),
+         FIGURES[3]: wrap(fig_recall, "Q_per_odor_recall.csv"),
+         FIGURES[4]: wrap(fig_pairwise, "Q_pairwise_auc.csv"),
+         FIGURES[5]: wrap(fig_time_resolved, "Q_time_resolved.csv"),
+         FIGURES[6]: wrap(fig_subsets, "Q_ba_by_subset.csv"),
+         FIGURES[7]: wrap(fig_mean_traces, "Q_mean_traces_by_odor.csv")}
+    if all((out_dir / t).exists() for t in HELDOUT_TABLES):
+        b[HELDOUT_FIGURE] = wrap(fig_heldout, *HELDOUT_TABLES)
+    return b
+
+
+def plot(*, out_dir=OUT) -> list:
+    out_dir = Path(out_dir)
+    paths = [st.save(make(), out_dir / name) for name, make in figure_builders(out_dir).items()]
+    print(f"[plot] {len(paths)} figures → {out_dir}", flush=True)
+    return paths
+
+
 # ---------------------------------------------------------------------------------------- CLI
 def main(argv=None) -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -790,17 +1400,28 @@ def main(argv=None) -> None:
     b.add_argument("--n-repeats", type=int, default=od.N_REPEATS)
     b.add_argument("--seed", type=int, default=0)
     a = sub.add_parser("analyze")
-    for f in dataclasses.fields(Opts):
-        a.add_argument("--" + f.name.replace("_", "-"), type=int, default=f.default)
-    for p in (b, a):
-        p.add_argument("--data-dir", type=Path, default=DATA)
-        p.add_argument("--out-dir", type=Path, default=OUT)
+    p = sub.add_parser("plot")
+    al = sub.add_parser("all")
+    al.add_argument("--n-repeats", type=int, default=od.N_REPEATS)
+    for q in (a, al):
+        for f in dataclasses.fields(Opts):
+            if f.name != "seed" or q is a:
+                q.add_argument("--" + f.name.replace("_", "-"), type=int, default=f.default)
+    for q in (b, a, p, al):
+        q.add_argument("--data-dir", type=Path, default=DATA)
+        q.add_argument("--out-dir", type=Path, default=OUT)
     args = ap.parse_args(argv)
     if args.cmd == "build":
         build(data_dir=args.data_dir, out_dir=args.out_dir, n_repeats=args.n_repeats, seed=args.seed)
+    elif args.cmd == "plot":
+        plot(out_dir=args.out_dir)
     else:
-        opts = Opts(**{f.name: getattr(args, f.name) for f in dataclasses.fields(Opts)})
+        opts = Opts(**{f.name: getattr(args, f.name, f.default) for f in dataclasses.fields(Opts)})
+        if args.cmd == "all":
+            build(data_dir=args.data_dir, out_dir=args.out_dir, n_repeats=args.n_repeats, seed=opts.seed)
         analyze(data_dir=args.data_dir, out_dir=args.out_dir, opts=opts)
+        if args.cmd == "all":
+            plot(out_dir=args.out_dir)
 
 
 if __name__ == "__main__":

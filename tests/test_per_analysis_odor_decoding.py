@@ -809,3 +809,82 @@ def test_heldout_stage_scores_3oct_on_the_seven_shared_odors_in_every_set(tmp_pa
     assert (h["n_classes"] == 7).all() and (h.loc[moved, "ba"] > 0.5).all() and (h.loc[moved, "n_flies"] == 15).all()
     conf = pd.read_csv(o / "Q_3oct_confusion.csv")
     assert set(conf["true_odor"]) == set(PANEL[:7]) and conf.groupby("sensitivity_set").size().eq(49).all()
+
+
+# ---- Task 9: figures ------------------------------------------------------------------------------
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import matplotlib.text
+from per_analysis import fig_style as st
+
+# Family colours validated 2026-12-11 (dataviz validate_palette.js, light mode, all pairs):
+#   node "$V" "#0f8a6c,#7b3fa0,#b8860b" --mode light --pairs all
+#   [PASS] lightness, chroma, CVD (worst all-pairs #b8860b<->#0f8a6c dE 10.0 protan, tritan 18.1),
+#   normal vision (worst 19.0), contrast (all 3 >= 3:1) -> ALL CHECKS PASS, rc=0.
+# NULL (#9a9a9a, 2.81:1 on white) and TEXT2 are neutral reference inks for null bands and control bars, not series
+# colours, so they are not run through the categorical validator. Every figure names them in its legend, which is
+# the relief for NULL's contrast.
+def test_family_colours_come_from_fig_style():
+    assert pod.FAMILY_COLOR == {"per": st.PER, "abdomen": st.ABD, "both": st.BOTH}
+
+def _prim(yes):                                         # yes: {key: the sets whose row passes}
+    return pd.DataFrame([{"sensitivity_set": s, "key": q[0], "passes": s in yes.get(q[0], ())}
+                         for s in cd.SENSITIVITY_SETS for q in pod.PRIMARY_QUESTIONS])
+
+def test_q1_title_answers_both_clauses_and_needs_the_whole_batch_rows():
+    every = tuple(cd.SENSITIVITY_SETS)
+    full = {q[0]: every for q in pod.PRIMARY_QUESTIONS}
+    assert pod.q1_title(_prim(full)) == ("Odor decodable beyond the pre-odor state, not explained by the odor "
+                                         "order; the abdomen adds information")
+    no_batch = {**full, "beyond_pre_odor_batch_held_out": (), "abdomen_adds": ()}
+    assert pod.q1_title(_prim(no_batch)) == ("Odor decodable, not beyond the pre-odor state, not explained by the "
+                                             "odor order; no evidence the abdomen adds information")
+    fly_folds_only = {"decodable": every, "beyond_pre_odor": every}
+    assert pod.q1_title(_prim(fly_folds_only)) == ("Odor decodable only with batch-mates in the training folds; "
+                                                   "no evidence the abdomen adds information")
+    mixed = {**full, "beyond_position": ("pre",), "abdomen_adds": ("post", "pooled")}
+    assert pod.q1_title(_prim(mixed)) == ("Odor decodable beyond the pre-odor state, not explained by the odor "
+                                          "order in 1 of 3 sets; the abdomen adds information in 2 of 3 sets")
+    assert pod.q1_title(_prim({})) == "Odor not decodable above chance; no evidence the abdomen adds information"
+
+def test_q1_title_counts_sets_when_only_some_are_decodable():
+    two = {"decodable": ("pre", "post"), "decodable_batch_held_out": ("pre", "post"),
+           "beyond_pre_odor": ("pre", "post"), "beyond_pre_odor_batch_held_out": ()}
+    assert pod.q1_title(_prim(two)).startswith("Odor decodable in 2 of 3 sets, not beyond the pre-odor state")
+    three = {"decodable": ("pre", "post"), "decodable_batch_held_out": ("pre", "post"),
+             "beyond_pre_odor": ("pre", "post"), "beyond_pre_odor_batch_held_out": ("pre", "post")}
+    assert pod.q1_title(_prim(three)).startswith("Odor decodable beyond the pre-odor state in 2 of 3 sets")
+
+def test_plot_writes_every_figure_with_text_of_at_least_9pt(analyzed):
+    d, o = analyzed
+    paths = pod.plot(out_dir=o)
+    assert sorted(p.name for p in paths) == sorted(pod.FIGURES)            # no Q9 without 3Oct rows
+    assert all(p.stat().st_size > 20_000 for p in paths)
+    for name, make in pod.figure_builders(o).items():
+        fig = make()
+        small = [t.get_text() for t in fig.findobj(matplotlib.text.Text)
+                 if t.get_visible() and t.get_text().strip() and t.get_fontsize() < 9]
+        assert not small, (name, small[:3])
+        plt.close(fig)
+
+def test_q9_is_built_only_when_the_3oct_tables_exist(tmp_path):
+    assert pod.HELDOUT_FIGURE not in pod.figure_builders(tmp_path)
+    ev = ["cross-validated within Odor10sP + Sensitivity", "trained on Odor10sP + Sensitivity, tested on 3Oct July"]
+    pd.DataFrame([{"sensitivity_set": s, "evaluation": e, "classes": ";".join(PANEL[:7]), "n_classes": 7,
+                   "n_trials": 300 if e.startswith("trained") else 900, "n_flies": 40 if e.startswith("trained") else 200,
+                   "underpowered": False, "ba": 0.3, "ba_lo": 0.22, "ba_hi": 0.38, "null_median": 1 / 7,
+                   "null_lo": 0.12, "null_hi": 0.17, "n_perm": 1000, "p": 0.01, "p_holm": 0.03}
+                  for s in cd.SENSITIVITY_SETS for e in ev]).to_csv(tmp_path / "Q_3oct_heldout.csv", index=False)
+    pd.DataFrame([{"sensitivity_set": s, "true_odor": a, "pred_odor": b, "count": 5, "frac": 1 / 7,
+                   "n_trials": 40, "n_flies": 40} for s in cd.SENSITIVITY_SETS for a in PANEL[:7] for b in PANEL[:7]]
+                 ).to_csv(tmp_path / "Q_3oct_confusion.csv", index=False)
+    assert pod.HELDOUT_FIGURE in pod.figure_builders(tmp_path)
+    plt.close(pod.figure_builders(tmp_path)[pod.HELDOUT_FIGURE]())
+
+def test_all_runs_build_analyze_plot_in_order(monkeypatch, tmp_path):
+    calls = []
+    for name in ("build", "analyze", "plot"):
+        monkeypatch.setattr(pod, name, lambda name=name, **k: calls.append(name) or [])
+    pod.main(["all", "--data-dir", str(tmp_path), "--out-dir", str(tmp_path)])
+    assert calls == ["build", "analyze", "plot"]
