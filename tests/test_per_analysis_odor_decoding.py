@@ -423,3 +423,45 @@ def test_oof_survives_a_feature_that_is_nan_in_every_training_trial():          
     X[:, 3] = np.nan
     for model in ("logistic", "xgboost"):
         assert np.isfinite(od.oof_proba(X, y, od.make_folds(y, g, n_repeats=1), model, n_classes=8)).all()
+
+
+# ---- Task 5: fly-bootstrap intervals and paired differences ---------------------------------------------
+def test_paired_diff_boot_is_zero_for_identical_decoders():
+    X, y, g = flies_xy(n_flies=20)
+    P = od.oof_proba(X, y, od.make_folds(y, g, n_repeats=2), "logistic", n_classes=8)
+    d = od.paired_diff_boot(y, P, P, g, n_classes=8, n_boot=200)
+    assert d.shape == (200,) and np.all(d == 0)
+
+
+def test_paired_diff_boot_is_one_for_perfect_vs_always_wrong():
+    _, y, g = flies_xy(n_flies=20)
+    good, bad = np.eye(8)[y][None], np.eye(8)[(y + 1) % 8][None]
+    assert np.allclose(od.paired_diff_boot(y, bad, good, g, n_classes=8, n_boot=200), 1.0)
+
+
+def test_boot_metric_resamples_flies_not_trials():
+    y = np.tile([0, 1], 200); g = np.repeat([f"f{i}" for i in range(10)], 40)
+    right = np.isin(g, [f"f{i}" for i in range(5)])               # 5 flies always right, 5 always wrong
+    b = od.boot_metric(y, np.eye(2)[np.where(right, y, 1 - y)][None], g, n_classes=2, n_boot=500)
+    assert b.std() > 0.1                                          # a trial-level bootstrap gives ~0.02
+    lo, hi = od.interval(b)
+    assert lo < 0.5 < hi
+
+
+def test_boot_metric_shapes_for_recall_and_pairwise_auc():
+    X, y, g = flies_xy(n_flies=20)
+    P = od.oof_proba(X, y, od.make_folds(y, g, n_repeats=1), "logistic", n_classes=8)
+    assert od.boot_metric(y, P, g, what="recall", n_classes=8, n_boot=50).shape == (50, 8)
+    assert od.boot_metric(y, P, g, what="pair_auc", n_classes=8, n_boot=50).shape == (50, 8, 8)
+
+
+def test_excess_summary_beats_only_when_the_lower_bound_is_above_zero():
+    s = od.excess_summary(0.05, np.linspace(0.01, 0.09, 101))
+    assert s["beats"] and s["lo"] > 0 and s["p_boot"] == 0.0 and s["diff"] == 0.05
+    assert not od.excess_summary(0.02, np.linspace(-0.01, 0.05, 101))["beats"]
+
+
+def test_boot_metric_rejects_an_unknown_score():
+    _, y, g = flies_xy(n_flies=5)
+    with pytest.raises(ValueError, match="what"):
+        od.boot_metric(y, np.eye(8)[y][None], g, what="nope", n_classes=8, n_boot=5)

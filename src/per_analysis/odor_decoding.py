@@ -11,12 +11,14 @@ This module holds pure functions; the hand-run CLI is ``scripts/analysis/per_odo
 from __future__ import annotations
 
 import hashlib
+import warnings
 from typing import Iterable, Mapping, Sequence
 
 import numpy as np
 import pandas as pd
 
 from per_analysis import coupling_data as cd
+from per_analysis import fly_stats as fs
 
 FPS = cd.FPS
 ONSET = cd.ONSET_FRAME
@@ -444,3 +446,66 @@ def oof_proba(X: np.ndarray, y: np.ndarray, fold_ids: np.ndarray, model: str, *,
             P[i, test] = _fit_predict(model, X[~test], y[~test], X[test], n_classes=n_classes, C=C,
                                       seed=seed + r, n_jobs=n_jobs)
     return P
+
+
+# ---- fly-bootstrap intervals and paired differences (Task 5) -------------------------------------------
+def _hier_boot(score_of_idx, n: int, groups, n_boot: int, seed: int) -> np.ndarray:
+    """``fly_stats.hier_bootstrap`` applied to a score of resampled trial indices (flies, then trials)."""
+    stat = lambda x, axis=0: score_of_idx(np.asarray(x).astype(np.int64))   # noqa: E731
+    return fs.hier_bootstrap(np.arange(n, dtype=float), groups, stat=stat, n_boot=n_boot, seed=seed)
+
+
+def boot_metric(y: np.ndarray, P: np.ndarray, groups, *, what: str = "ba", n_classes: int,
+                n_boot: int = 2000, seed: int = 0) -> np.ndarray:
+    """Score of each fly-bootstrap resample, averaged over repeats: (n_boot,) for ``"ba"``,
+    (n_boot, K) for ``"recall"``, (n_boot, K, K) for ``"pair_auc"`` (the repeat-mean probabilities)."""
+    if what not in ("ba", "recall", "pair_auc"):
+        raise ValueError(f"unknown what={what!r}; expected 'ba', 'recall' or 'pair_auc'")
+    y = np.asarray(y)
+    P = np.asarray(P, dtype=float)
+    preds = P.argmax(axis=2)
+    Pm = P.mean(axis=0)
+    if what == "ba":
+        def score(i):
+            return np.mean([balanced_accuracy(y[i], p[i], n_classes) for p in preds])
+    elif what == "recall":
+        def score(i):
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                return np.nanmean(np.stack([recall_per_class(y[i], p[i], n_classes) for p in preds]), axis=0)
+    else:
+        def score(i):
+            return pairwise_auc(y[i], Pm[i], n_classes)
+    return _hier_boot(score, len(y), groups, n_boot, seed)
+
+
+def paired_diff_boot(y: np.ndarray, P_a: np.ndarray, P_b: np.ndarray, groups, *, n_classes: int,
+                     n_boot: int = 2000, seed: int = 0) -> np.ndarray:
+    """(n_boot,) BA(b) - BA(a) on the same resampled trials (fly, then trial)."""
+    y = np.asarray(y)
+    pa = np.asarray(P_a, dtype=float).argmax(axis=2)
+    pb = np.asarray(P_b, dtype=float).argmax(axis=2)
+
+    def score(i):
+        return (np.mean([balanced_accuracy(y[i], p[i], n_classes) for p in pb])
+                - np.mean([balanced_accuracy(y[i], p[i], n_classes) for p in pa]))
+    return _hier_boot(score, len(y), groups, n_boot, seed)
+
+
+def interval(boot: np.ndarray, level: float = 0.95) -> tuple:
+    """Percentile interval of ``boot`` along axis 0 (NaNs ignored; all-NaN columns give NaN)."""
+    a = 50.0 * (1.0 - level)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        lo, hi = np.nanpercentile(np.asarray(boot, dtype=float), [a, 100.0 - a], axis=0)
+    return lo, hi
+
+
+def excess_summary(obs_diff: float, boot: np.ndarray, *, level: float = 0.95) -> dict:
+    """Observed difference, its interval, ``p_boot`` (share of resamples <= 0) and whether it beats zero."""
+    boot = np.asarray(boot, dtype=float)
+    boot = boot[np.isfinite(boot)]
+    lo, hi = interval(boot, level)
+    return {"diff": float(obs_diff), "lo": float(lo), "hi": float(hi),
+            "p_boot": float(np.mean(boot <= 0)) if boot.size else float("nan"),
+            "beats": bool(lo > 0)}
