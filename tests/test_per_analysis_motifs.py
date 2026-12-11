@@ -188,3 +188,80 @@ def test_planted_motifs_are_recovered_with_ari_at_least_0_8(planted):       # sp
     print(f"planted ARI = {r['ari']:.3f}; {r['n_motifs']} motifs; {r['n_frames_scored']} frames scored")
     assert r["n_planted"] == 4 and r["n_frames_scored"] > 25_000
     assert r["ari"] >= 0.8
+
+
+def test_jaccard_matrix_counts_frame_overlap():
+    ref = np.array([[0, 0, 1, 1, -1, 2]])
+    oth = np.array([[1, 1, 1, 0, 0, -1]])
+    assert np.allclose(motifs.jaccard_matrix(ref, oth, 3, 2), [[0, 2 / 3], [1 / 3, 1 / 4], [0, 0]])
+
+
+def test_match_motifs_unequal_counts():                                       # Review Focus 4
+    J = np.array([[0.9, 0.1], [0.8, 0.7], [0.0, 0.2]])                           # fewer refit motifs
+    assert motifs.match_partners(J).tolist() == [0, 1, -1]
+    assert motifs.match_motifs(J).tolist() == pytest.approx([0.9, 0.7, 0.0])
+    J2 = np.array([[0.1, 0.9, 0.3], [0.3, 0.2, 0.2]])                            # more refit motifs
+    assert motifs.match_motifs(J2).tolist() == pytest.approx([0.9, 0.3])
+
+
+def test_degenerate_refit_scores_zero():                                      # Review Focus 4
+    assert motifs.match_motifs(np.zeros((2, 0))).tolist() == [0.0, 0.0]
+    st = motifs.stability_table(np.array([[0.8, 0.0], [0.9, 0.0], [0.7, 0.1]]))
+    assert st["median_jaccard"].tolist() == pytest.approx([0.8, 0.0])
+    assert st["stable"].tolist() == [True, False] and st["n_refits"].tolist() == [3, 3]
+    assert st["frac_matched"].tolist() == pytest.approx([1.0, 1 / 3])
+
+
+def test_eval_rows_takes_up_to_two_trials_per_fit_fly():
+    flies = np.array(["a"] * 5 + ["b"] + ["c"] * 3)
+    r = motifs.eval_rows(flies, np.arange(8), rng=np.random.default_rng(0))       # row 8 is outside the fit set
+    assert (np.diff(r) > 0).all() and r.max() < 8
+    assert pd.Series(flies[r]).value_counts().to_dict() == {"a": 2, "c": 2, "b": 1}
+
+
+def _two_state_inputs(n_flies=6, n_trials=2, n_frames=200):
+    rng = np.random.default_rng(0)
+    feats = rng.normal(0, 0.1, (n_flies * n_trials, n_frames, motifs.N_FEATURES)).astype(np.float32)
+    feats[:, : n_frames // 2, 0] += 5
+    feats[:, n_frames // 2:, 0] -= 5
+    flies = np.repeat([f"f{i}" for i in range(n_flies)], n_trials)
+    rows = np.arange(len(flies) - n_trials)                                          # the last fly is not fitted
+    return motifs.FitInputs(feats, np.ones(feats.shape[:2], bool), flies, rows,
+                            motifs.eval_rows(flies, rows, rng=rng))
+
+
+def test_bootstrap_refit_reproduces_a_clean_partition(monkeypatch):
+    _stub_fit(monkeypatch, lambda emb: (emb[:, 0] > 0).astype(int))
+    inp = _two_state_inputs()
+    ref = motifs.fit_motifs(inp.feats[inp.rows].reshape(-1, motifs.N_FEATURES), seed=0, workers=1)
+    ref_eval = motifs.label_trials(ref, inp.feats[inp.eval_trials], inp.usable[inp.eval_trials])
+    r0 = motifs.bootstrap_refit(0, inp, ref_eval, ref.n_motifs, n_points=1000, seed=0, workers=1)
+    assert r0["matched"].tolist() == pytest.approx([1.0, 1.0])
+    assert r0["fly_draws"].sum() == 5 and set(r0["fly_ids"]) <= {"f0", "f1", "f2", "f3", "f4"}
+    again = motifs.bootstrap_refit(0, inp, ref_eval, ref.n_motifs, n_points=1000, seed=0, workers=1)
+    assert again["fly_ids"].tolist() == r0["fly_ids"].tolist()
+
+
+def _fake_refit(calls):
+    def refit(b):
+        calls.append(b)
+        return dict(matched=np.array([0.9, 0.5], np.float32), J=np.eye(2, dtype=np.float32),
+                    labels=np.zeros((1, 10), np.int16), n_motifs=2, noise_frac=0.1, oob_acc=0.95,
+                    fly_ids=np.array(["a", "b"]), fly_draws=np.array([1, 1]))
+    return refit
+
+
+def test_bootstrap_resumes_without_refitting(tmp_path):                       # Review Focus 4
+    calls, params = [], dict(n_points=1000, seed=0, data_sha="x")
+    motifs.run_bootstrap(tmp_path, params, _fake_refit(calls), n_boot=3)
+    assert calls == [0, 1, 2]
+    out = motifs.run_bootstrap(tmp_path, params, _fake_refit(calls), n_boot=5)
+    assert calls == [0, 1, 2, 3, 4] and len(out) == 5
+    assert sorted(p.name for p in tmp_path.iterdir()) == [f"refit_{b:02d}.npz" for b in range(5)]
+    assert out[1]["matched"].tolist() == pytest.approx([0.9, 0.5]) and out[1]["fly_ids"].tolist() == ["a", "b"]
+
+
+def test_bootstrap_refuses_mismatched_checkpoint(tmp_path):                   # Review Focus 4
+    motifs.run_bootstrap(tmp_path, dict(n_points=200_000, seed=0), _fake_refit([]), n_boot=2)
+    with pytest.raises(motifs.CheckpointMismatch, match=r"n_points.*--fresh"):
+        motifs.run_bootstrap(tmp_path, dict(n_points=100_000, seed=0), _fake_refit([]), n_boot=2)

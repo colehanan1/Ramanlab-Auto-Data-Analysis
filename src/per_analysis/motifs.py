@@ -33,13 +33,22 @@ A frame within ``EDGE_FRAMES`` (2.25 s, the e-folding time of the 0.5 Hz
 wavelet) of either trace end or of any invalid run is never sampled, labelled
 or counted: the zero-filled wavelet input rings that long on both sides of a
 gap, exactly as at the trace ends.
+
+Stability (Task 4).  A motif's stability is the median, over bootstrap refits
+of the flies, of its Hungarian-matched Jaccard on the same evaluation frames.
+A reference motif a refit does not reproduce scores 0, so a refit with fewer
+(or no) motifs can only lower stability.  Motifs below ``STABLE_JACCARD``
+(0.75) are flagged "unstable" in every table and figure, never dropped.
 """
 from __future__ import annotations
 
+import json
 import math
+import os
 import time
 from dataclasses import dataclass
-from typing import Mapping, Sequence
+from pathlib import Path
+from typing import Callable, Mapping, Sequence
 
 import numpy as np
 import pandas as pd
@@ -65,6 +74,9 @@ MIN_CLUSTER_FRAC = 0.005
 MIN_SAMPLES = 50
 RF_KW = dict(n_estimators=100, min_samples_leaf=5)
 CHUNK_TRIALS = 64
+N_BOOT = 20
+STABLE_JACCARD = 0.75
+EVAL_PER_FLY = 2
 PLANTED_STATES = ("rest", "PER out", "abdomen 2 Hz rhythm", "abdomen twitch")
 
 
@@ -449,4 +461,144 @@ def planted_check(*, n_flies: int = 12, n_trials: int = 3, n_points: int = 10_00
     out = dict(ari=float(adjusted_rand_score(truth[scored], labels[scored])) if scored.any() else float("nan"),
                n_planted=len(PLANTED_STATES), n_frames_scored=int(scored.sum()))
     out.update(structure_metrics(model, labels, raw))
+    return out
+
+
+# --- Task 4: Hungarian-matched Jaccard and the checkpointed bootstrap over flies ---------------
+
+class CheckpointMismatch(ValueError):
+    """A stored checkpoint was written with other parameters than the current run."""
+
+
+def check_params(stored_json: str, params: Mapping, *, where: str) -> None:
+    """Raise ``CheckpointMismatch`` when the stored parameters differ from ``params``."""
+    stored = json.loads(str(stored_json))
+    now = json.loads(json.dumps(params, sort_keys=True, default=str))
+    keys = sorted(k for k in set(stored) | set(now) if stored.get(k, object()) != now.get(k, object()))
+    if keys:
+        raise CheckpointMismatch(
+            f"{where} was written with other parameters ({', '.join(keys)}): re-run with --fresh")
+
+
+def jaccard_matrix(ref: np.ndarray, other: np.ndarray, n_ref: int, n_other: int) -> np.ndarray:
+    """(n_ref, n_other) |A & B| / |A | B| between motif frame sets; -1 belongs to no set."""
+    ref = np.asarray(ref).ravel().astype(np.int64)
+    other = np.asarray(other).ravel().astype(np.int64)
+    if ref.shape != other.shape:
+        raise ValueError("label arrays must have the same shape")
+    out = np.zeros((n_ref, n_other))
+    if n_ref == 0 or n_other == 0:
+        return out
+    both = (ref >= 0) & (other >= 0)
+    inter = np.bincount(ref[both] * n_other + other[both], minlength=n_ref * n_other)
+    inter = inter[: n_ref * n_other].reshape(n_ref, n_other).astype(float)
+    a = np.bincount(ref[ref >= 0], minlength=n_ref)[:n_ref].astype(float)
+    b = np.bincount(other[other >= 0], minlength=n_other)[:n_other].astype(float)
+    union = a[:, None] + b[None, :] - inter
+    np.divide(inter, union, out=out, where=union > 0)
+    return out
+
+
+def match_partners(J: np.ndarray) -> np.ndarray:
+    """Refit motif paired with each reference motif (Hungarian, maximising Jaccard); -1 unpaired."""
+    from scipy.optimize import linear_sum_assignment
+    J = np.asarray(J, dtype=float)
+    partner = np.full(J.shape[0], -1, np.int64)
+    if J.size:
+        r, c = linear_sum_assignment(J, maximize=True)
+        partner[r] = c
+    return partner
+
+
+def match_motifs(J: np.ndarray) -> np.ndarray:
+    """Matched Jaccard of each reference motif; 0.0 when unpaired."""
+    J = np.asarray(J, dtype=float)
+    partner = match_partners(J)
+    out = np.zeros(J.shape[0])
+    ok = partner >= 0
+    out[ok] = J[np.flatnonzero(ok), partner[ok]]
+    return out
+
+
+def stability_table(matched: np.ndarray) -> pd.DataFrame:
+    """One row per reference motif from ``matched`` (n_refits, n_ref)."""
+    m = np.asarray(matched, dtype=float)
+    if m.ndim != 2:
+        raise ValueError("matched must be (n_refits, n_ref)")
+    med = np.median(m, axis=0) if len(m) else np.full(m.shape[1], np.nan)
+    return pd.DataFrame({
+        "motif": np.arange(m.shape[1]),
+        "median_jaccard": med,
+        "q25": np.percentile(m, 25, axis=0) if len(m) else med,
+        "q75": np.percentile(m, 75, axis=0) if len(m) else med,
+        "frac_matched": (m > 0).mean(axis=0) if len(m) else med,
+        "n_refits": len(m),
+        "stable": med >= STABLE_JACCARD,
+    })
+
+
+@dataclass
+class FitInputs:
+    feats: np.ndarray        # (N, n_frames, N_FEATURES), array or memmap
+    usable: np.ndarray       # (N, n_frames) bool
+    trial_fly: np.ndarray    # (N,) str
+    rows: np.ndarray         # sorted trial rows of the fit cohorts
+    eval_trials: np.ndarray  # sorted trial rows every refit labels
+
+
+def eval_rows(trial_fly: np.ndarray, rows: np.ndarray, *, per_fly: int = EVAL_PER_FLY,
+              rng: np.random.Generator) -> np.ndarray:
+    """Sorted: up to ``per_fly`` trials of each fly, drawn without replacement from ``rows``."""
+    trial_fly = np.asarray(trial_fly)
+    rows = np.asarray(rows, dtype=np.int64)
+    keep = []
+    for fly in np.unique(trial_fly[rows]):
+        mine = rows[trial_fly[rows] == fly]
+        keep.append(rng.permutation(mine)[:per_fly])
+    return np.sort(np.concatenate(keep)) if keep else np.empty(0, np.int64)
+
+
+def bootstrap_refit(b: int, inp: FitInputs, ref_eval: np.ndarray, n_ref: int, *, n_points: int,
+                    seed: int, stream: int = 1, workers: int = 4) -> dict:
+    """Refit on flies drawn with replacement; score against the reference on ``eval_trials``."""
+    rng = np.random.default_rng([seed, stream, b])
+    rows = np.asarray(inp.rows, dtype=np.int64)
+    fly_rows = np.asarray(inp.trial_fly)[rows]
+    flies = np.unique(fly_rows)                                   # sorted unique fit flies
+    counts = np.bincount(rng.integers(0, len(flies), len(flies)), minlength=len(flies))
+    draws = {str(f): int(k) for f, k in zip(flies, counts) if k > 0}
+    idx = fly_balanced_sample(fly_rows, np.asarray(inp.usable)[rows], n_points, rng=rng, draws=draws)
+    idx[:, 0] = rows[idx[:, 0]]
+    X = np.asarray(inp.feats[idx[:, 0], idx[:, 1]])
+    model = fit_motifs(X, seed=seed + 1000 * stream + b, workers=workers)
+    ev = np.asarray(inp.eval_trials, dtype=np.int64)
+    labels = label_trials(model, np.asarray(inp.feats[ev]), np.asarray(inp.usable)[ev])
+    k = 0 if model.degenerate else model.n_motifs
+    J = jaccard_matrix(np.asarray(ref_eval), labels, n_ref, k)
+    drawn = sorted(draws)
+    return dict(labels=labels.astype(np.int16), J=J.astype(np.float32),
+                matched=match_motifs(J).astype(np.float32), n_motifs=int(model.n_motifs),
+                noise_frac=float(model.noise_frac), oob_acc=float(model.oob_acc),
+                fly_ids=np.array(drawn, dtype=str), fly_draws=np.array([draws[f] for f in drawn], np.int64))
+
+
+def run_bootstrap(boot_dir: Path, params: Mapping, refit: Callable[[int], dict], n_boot: int) -> list[dict]:
+    """Refit ``n_boot`` times, continuing from saved refits; refuses other-parameter checkpoints."""
+    boot_dir = Path(boot_dir)
+    boot_dir.mkdir(parents=True, exist_ok=True)
+    params_json = json.dumps(params, sort_keys=True, default=str)
+    out = []
+    for b in range(n_boot):
+        path = boot_dir / f"refit_{b:02d}.npz"
+        if path.exists():
+            with np.load(path, allow_pickle=False) as z:
+                check_params(str(z["params_json"]), params, where=path.name)
+                res = {k: (z[k].item() if z[k].ndim == 0 else z[k]) for k in z.files if k != "params_json"}
+        else:
+            res = refit(b)
+            tmp = path.with_name(path.name + ".tmp")
+            with open(tmp, "wb") as fh:
+                np.savez(fh, params_json=np.array(params_json), **res)
+            os.replace(tmp, path)
+        out.append(res)
     return out
