@@ -383,3 +383,34 @@ def test_plot_qc_legend_uses_the_colours_of_the_marks_and_reserves_grey_for_unde
     assert sum(to_hex(p.get_facecolor()[:3]) == to_hex(qc.fs.NULL) for p in swatches) == 1
     assert any(t.startswith("underpowered") for t in texts)
     assert "all trials" in leg.get_title().get_text() and "abdomen tracking" in leg.get_title().get_text()
+
+
+@pytest.mark.parametrize("passed", [True, False])
+def test_cli_all_draws_the_qc_figure_with_the_matplotlib_state_a_lone_qc_run_sees(monkeypatch, tmp_path, passed):
+    """Data r3: check A1 runs J's one_trial, which imports fbpipe.plot_style and so sets Arial and 300 dpi for the
+    whole process. ``all`` drew the QC figure in Arial and ``qc`` alone in DejaVu Sans: one commit, two PNGs."""
+    import matplotlib
+    from scripts.analysis import per_coupling_data as cli
+    meta = {"day_window": ["09:40", "16:20"], "cohorts": {"odor10sp": {}, "sensitivity": {}, "iaa_starve_series": {}}}
+    monkeypatch.setattr(cli.cd, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(cli, "_meta", lambda: meta)
+    monkeypatch.setattr(cli, "cmd_build", lambda a: meta)
+    monkeypatch.setattr(cli.cd, "load_trials", lambda cohorts: _plot_trials())
+
+    def checks_that_set_rc_like_j():
+        matplotlib.rcParams.update({"font.family": ["Arial"], "font.sans-serif": ["Arial"], "figure.dpi": 300.0})
+        return [dict(check="A3 eye_px > 0", expected="all > 0", observed="0 not", passed=passed, gating=True,
+                     detail="")]
+
+    monkeypatch.setattr(cli, "run_checks", checks_that_set_rc_like_j)
+    seen = {}
+    monkeypatch.setattr(cli.qc, "plot_qc", lambda counts, path, **kw: seen.update(
+        family=list(matplotlib.rcParams["font.family"]), dpi=matplotlib.rcParams["figure.dpi"]) or path)
+    lone_qc = {"family": ["sans-serif"], "dpi": 100.0}
+    with matplotlib.rc_context({"font.family": lone_qc["family"], "figure.dpi": lone_qc["dpi"]}):   # no leak if RED
+        if passed:
+            cli.main(["all"])
+        else:
+            with pytest.raises(SystemExit):
+                cli.main(["all"])
+    assert seen == lone_qc

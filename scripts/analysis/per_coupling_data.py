@@ -25,6 +25,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import matplotlib  # noqa: E402
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
@@ -120,7 +121,10 @@ def window_info_row() -> dict:
 
 
 def cmd_check(a=None) -> None:
-    res = run_checks()
+    # A1 runs J's one_trial, which imports fbpipe.plot_style: Arial and 300 dpi for the whole process. Restore the
+    # matplotlib state so that `all` draws the QC figure exactly as `qc` alone does.
+    with matplotlib.rc_context():
+        res = run_checks()
     out_dir = Path(cd.DATA_DIR)
     out_dir.mkdir(parents=True, exist_ok=True)
     df = pd.DataFrame(res)[["check", "expected", "observed", "passed", "gating", "detail"]]
