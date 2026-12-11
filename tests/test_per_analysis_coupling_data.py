@@ -177,3 +177,149 @@ def test_abdomen_unusable_names_the_two_july_flies_with_reasons():
     assert cd.ABDOMEN_UNUSABLE == {
         ("3Oct-Training-24-0.1", "july_30_batch_1_rig_3", "1"): "abdomen clipped by the frame edge",
         ("3Oct-Training-24-0.1", "july_20_batch_1_rig_2", "3"): "abdomen tip missing in ~90 % of frames"}
+
+
+WIN = ("09:40", "16:20")
+
+
+def test_3oct_fixture_index_keeps_frozen_july_rows_and_drops_july_21(tmp_path, monkeypatch):   # acceptance 6
+    rows = [dict(dataset="3Oct-Training-24-0.1", fly="july_24_batch_1", fly_number=1, frozen=True,
+                 trial_label="testing_1_3-octonol"),
+            dict(dataset="3Oct-Training-24-0.1", fly="july_24_batch_1", fly_number=1, frozen=True,
+                 trial_label="testing_2_acv"),
+            dict(dataset="3Oct-Control-24-0.1", fly="july_21_batch_1", fly_number=2, trial_label="testing_1_3-octonol"),
+            dict(dataset="3Oct-Control-24-0.1", fly="august_04_batch_1", fly_number=1, trial_label="testing_1_3-octonol"),
+            dict(dataset="3Oct-Control-24-0.1", fly="july_26_batch_2", fly_number=3, frozen=True,
+                 trial_label="testing_9_lightonly", trial_light_on_s=30.0)]
+    fx.patch_sources(monkeypatch, tmp_path, rows)
+    idx, _ = cd.cohort_index(cd.COHORTS["3oct_july"], window=WIN)
+    assert idx["trial_key"].tolist() == ["3Oct-Training-24-0.1/july_24_batch_1/fly1/testing_1",
+                                         "3Oct-Training-24-0.1/july_24_batch_1/fly1/testing_2"]
+    assert idx["odor"].tolist() == ["3-octonol-0.1", "isoamylacetate-1"]        # acv was isoamyl acetate 1 % (F1)
+    assert idx["odor_raw"].tolist() == ["3-octonol", "acv"] and idx["odor_label"].tolist() == ["3-Octanol", "IAA"]
+    assert idx["trial_pos"].tolist() == [7, 8]                                  # after the fly's 6 training trials
+    assert idx["group"].eq("trained").all() and idx["glue"].eq("old").all() and idx["in_window"].all()
+    assert idx["starve_h"].eq(24.0).all() and idx["exposed_odor"].isna().all()
+    assert idx["date"].tolist() == ["2026-07-24", "2026-07-24"] and idx["odor_s"].eq(30.0).all()
+
+
+def test_day_window_cohort_keeps_every_clock_time_and_marks_in_window(tmp_path, monkeypatch):
+    rows = [dict(dataset="IAA-Sensitivity-1-1", fly=b, fly_number=1, trial_type=ph,
+                 trial_label=f"{ph}_{n}_isoamylacetate-1")
+            for b in ("october_12_batch_1", "october_12_batch_2") for ph in ("pretest", "testing") for n in (1, 2)]
+    fx.patch_sources(monkeypatch, tmp_path, rows,
+                     pretest_starts={"october_12_batch_1": "10:05", "october_12_batch_2": "17:30"})
+    idx, report = cd.cohort_index(cd.COHORTS["sensitivity"], window=WIN)
+    assert idx.groupby("batch")["in_window"].first().to_dict() == {"october_12_batch_1": True,
+                                                                   "october_12_batch_2": False}
+    b1 = idx[idx["batch"] == "october_12_batch_1"].sort_values(["phase", "trial_num"])
+    assert b1["trial_pos"].tolist() == [1, 2, 9, 10]                        # pretest 1-2, training 1-6, testing 1-2
+    assert idx["exposed_odor"].eq("isoamylacetate-1").all() and idx["group"].eq("unstarved").all()
+    r = report.set_index("dataset").loc["IAA-Sensitivity-1-1"]
+    assert (r["n_flies_all"], r["n_flies_in_window"], r["pct_removed"], r["over_30pct"]) == (2, 1, 50.0, True)
+
+
+def test_series_keeps_october_6_onward_batches_with_geometry(tmp_path, monkeypatch):
+    rows = [dict(dataset="IAA-Sensitivity-24-1", fly=b, fly_number=1, trial_type="pretest",
+                 trial_label="pretest_1_isoamylacetate-1")
+            for b in ("august_09_batch_1", "october_06_batch_2", "october_07_batch_2")]
+    fx.patch_sources(monkeypatch, tmp_path, rows, geometry_batches={"october_06_batch_2", "august_09_batch_1"})
+    idx, _ = cd.cohort_index(cd.COHORTS["iaa_starve_series"], window=WIN)
+    assert idx["batch"].unique().tolist() == ["october_06_batch_2"] and idx["group"].eq("series").all()
+    assert idx.attrs["dropped"]["no_geometry_flies"] == 1
+
+
+def test_trial_pos_counts_frozen_training_and_refuses_a_fly_without_training(tmp_path, monkeypatch):
+    rows = [dict(dataset="3Oct-Control-24-0.1", fly="july_26_batch_2", fly_number=1, frozen=True,
+                 trial_label=f"testing_{n}_hexanol") for n in (1, 8)]
+    fx.patch_sources(monkeypatch, tmp_path, rows)                    # its 6 training rows are frozen too
+    idx, _ = cd.cohort_index(cd.COHORTS["3oct_july"], window=WIN)
+    assert idx["trial_pos"].tolist() == [7, 14]
+    none = tmp_path / "none"
+    none.mkdir()
+    fx.patch_sources(monkeypatch, none, rows, n_training=0)
+    with pytest.raises(ValueError, match="july_26_batch_2/fly1"):
+        cd.cohort_index(cd.COHORTS["3oct_july"], window=WIN)
+
+
+def test_abdomen_unusable_reason_is_carried_to_the_index(tmp_path, monkeypatch):
+    rows = [dict(dataset="3Oct-Training-24-0.1", fly="july_24_batch_1", fly_number=n, trial_label="testing_1_citral")
+            for n in (1, 2)]
+    fx.patch_sources(monkeypatch, tmp_path, rows)
+    monkeypatch.setattr(cd, "ABDOMEN_UNUSABLE", {("3Oct-Training-24-0.1", "july_24_batch_1", "2"): "clipped"})
+    idx, _ = cd.cohort_index(cd.COHORTS["3oct_july"], window=WIN)
+    got = idx.set_index("fly_number")["abdomen_unusable"]
+    assert got.isna().tolist() == [True, False] and got.loc["2"] == "clipped"
+
+
+def test_unknown_odor_label_stops_the_index(tmp_path, monkeypatch):
+    fx.patch_sources(monkeypatch, tmp_path, [dict(dataset="IAA-Odor10sP-Control-24-1", fly="december_04_batch_1",
+                                                  fly_number=1, trial_label="testing_1_mystery-3")])
+    with pytest.raises(ValueError, match="mystery-3"):
+        cd.cohort_index(cd.COHORTS["odor10sp"], window=WIN)
+
+
+def _scores_idx(cohort="odor10sp", dataset="D", labels=("testing_1_hexanol-0.1", "testing_2_citral-1")):
+    return pd.DataFrame({"cohort": cohort, "dataset": dataset, "batch": "b1", "fly_number": "1", "phase": "testing",
+                         "trial_num": [int(lab.split("_")[1]) for lab in labels], "trial_label": list(labels)})
+
+
+def _pred(path, rows):                                               # rows: (dataset, trial_label, score)
+    pd.DataFrame([{"dataset": d, "fly": "b1", "fly_number": 1, "trial_label": lab, "score": sc} for d, lab, sc in rows]
+                 ).to_csv(path, index=False)
+    return path
+
+
+def _human(path):
+    pd.DataFrame(columns=["dataset", "fly", "fly_number", "trial_type", "trial_label", "user_score"]).to_csv(path, index=False)
+    return path
+
+
+def test_scores_join_model_and_human_scores_without_duplicating_rows(tmp_path):
+    pred = _pred(tmp_path / "p.csv", [("D", "testing_1_hexanol-0.1", 0), ("D", "testing_1_hexanol-0.1", 3),
+                                      ("D", "testing_2_citral-1", 2)])
+    hum = tmp_path / "h.csv"
+    pd.DataFrame({"dataset": ["D"], "fly": ["b1"], "fly_number": [1], "trial_type": ["testing"],
+                  "trial_label": ["anything_2"], "user_score": [4]}).to_csv(hum, index=False)
+    idx = _scores_idx()
+    idx.attrs["dropped"] = {"light_trials": 1}                       # cohort_index's drop counts
+    out = cd.attach_scores(idx, predictions_csv=pred, july_predictions_csv=tmp_path / "absent.csv",
+                           human_csv=hum, threshold=3)              # 3, not the live 2: no coincidence
+    assert len(out) == 2 and out["score"].tolist() == [3, 2] and str(out["score"].dtype) == "Int64"
+    assert out["responded"].tolist() == [True, False] and str(out["responded"].dtype) == "boolean"
+    assert out["human_score"].isna().tolist() == [True, False] and out["human_score"].iloc[1] == 4
+    assert out["score_source"].tolist() == ["production", "production"]   # no July rows: the July file is not read
+    assert out.attrs["dropped"] == {"light_trials": 1}               # a pandas 3 merge drops attrs; they are copied back
+
+
+def test_3oct_scores_come_from_production_then_the_july_rescore(tmp_path):
+    idx = _scores_idx("3oct_july", "3Oct-Control-24-0.1", ("testing_1_3-octonol", "testing_2_acv"))
+    pred = _pred(tmp_path / "p.csv", [("3Oct-Control-24-0.1", "testing_1_3-octonol", 2)])
+    july = _pred(tmp_path / "j.csv", [("3Oct-Control-24-0.1", "testing_1_3-octonol", 2),
+                                      ("3Oct-Control-24-0.1", "testing_2_acv", 1)])
+    out = cd.attach_scores(idx, predictions_csv=pred, july_predictions_csv=july, human_csv=_human(tmp_path / "h.csv"),
+                           threshold=2)
+    assert out["score"].tolist() == [2, 1] and out["responded"].tolist() == [True, False]
+    assert out["score_source"].tolist() == ["production", "3oct_july_rescore"]
+    assert out.attrs["score_check"] == {"compared": 1, "agreed": 1}
+
+
+def test_3oct_score_disagreement_stops_the_index(tmp_path):
+    idx = _scores_idx("3oct_july", "3Oct-Control-24-0.1", ("testing_1_3-octonol", "testing_2_acv"))
+    pred = _pred(tmp_path / "p.csv", [("3Oct-Control-24-0.1", "testing_1_3-octonol", 2)])
+    july = _pred(tmp_path / "j.csv", [("3Oct-Control-24-0.1", "testing_1_3-octonol", 3),
+                                      ("3Oct-Control-24-0.1", "testing_2_acv", 1)])
+    with pytest.raises(ValueError, match="disagree.*testing_1_3-octonol"):
+        cd.attach_scores(idx, predictions_csv=pred, july_predictions_csv=july, human_csv=_human(tmp_path / "h.csv"),
+                         threshold=2)
+
+
+def test_3oct_scores_need_the_july_file_and_must_cover_every_trial(tmp_path):
+    idx = _scores_idx("3oct_july", "3Oct-Control-24-0.1", ("testing_1_3-octonol", "testing_2_acv"))
+    kw = dict(predictions_csv=_pred(tmp_path / "p.csv", [("3Oct-Control-24-0.1", "testing_1_3-octonol", 2)]),
+              human_csv=_human(tmp_path / "h.csv"), threshold=2)
+    with pytest.raises(FileNotFoundError, match="absent.csv"):
+        cd.attach_scores(idx, july_predictions_csv=tmp_path / "absent.csv", **kw)
+    july = _pred(tmp_path / "j.csv", [("3Oct-Control-24-0.1", "testing_1_3-octonol", 2)])
+    with pytest.raises(ValueError, match="testing_2_acv"):
+        cd.attach_scores(idx, july_predictions_csv=july, **kw)
