@@ -407,3 +407,8 @@ def calibration_run(design, r, *, fixed, n_sims=100, n_boot_sims=50, n_boot=200,
                 coverage=float(np.mean(cover)) if cover else float("nan"),
                 n_cov_sims=int(min(n_boot_sims, n_sims)),
                 reject_rate=float(np.mean(rej)) if rej else float("nan"), n_perm=int(n_perm))
+
+
+def spearman_brown(r: float) -> float:
+    """Step a half-test correlation up to the full-length reliability: ``2r / (1 + r)``."""
+    return 2.0 * r / (1.0 + r)

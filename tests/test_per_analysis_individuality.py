@@ -265,3 +265,87 @@ def test_counts_table_reports_dropped_flies():
                        "dataset": "d", "pre_frac_moving": 0.5})
     row = ind.counts_table({"odor10sp": df}, measures=["pre_frac_moving"]).iloc[0]
     assert (row["n_flies_all"], row["n_flies_used"], row["n_flies_dropped"], row["n_trials_used"]) == (9, 8, 1, 32)
+
+
+# --------------------------------------------------------------------------- Task 6: split-half and cross-trait
+from per_analysis import individuality_stats as st
+
+
+def _fly_codes(d):
+    return pd.factorize(d["fly_id"])[0]
+
+
+def test_spearman_brown_step_up():
+    assert st.spearman_brown(0.5) == pytest.approx(2 / 3) and st.spearman_brown(0.0) == 0.0
+
+
+def test_half_means_use_trial_pos_parity_and_need_two_per_half():
+    df = pd.DataFrame({"fly_id": ["a"] * 5 + ["b"] * 5, "batch_id": "d/b", "dataset": "d",
+                       "trial_pos": [1, 2, 3, 4, 5] * 2, "y": [1, 2, 3, 4, 5, 1, 2, 3, np.nan, 5.]})
+    h = ind.half_means(df, "y")
+    assert list(h.index) == ["a"] and h.loc["a", "odd"] == pytest.approx(3.0) and h.loc["a", "even"] == pytest.approx(3.0)
+
+
+def test_split_half_consistent_flies_near_one():
+    d = st.make_design(67, 3, 9, seed=0); rng = np.random.default_rng(0)
+    y = rng.normal(0, 1, d["fly_id"].nunique())[_fly_codes(d)] + rng.normal(0, 0.05, len(d))
+    r = ind.split_half(d.assign(y=y), "y", n_boot=50, seed=0)
+    assert r["rho_sb"] >= 0.95 and r["ci_lo"] <= r["ci_hi"]
+
+
+def test_split_half_noise_and_batch_only_effects_are_near_zero():
+    d = st.make_design(100, 3, 8, seed=1); rng = np.random.default_rng(1)
+    assert abs(ind.split_half(d.assign(y=rng.normal(0, 1, len(d))), "y", n_boot=0)["rho"]) < 0.2
+    b = pd.factorize(d["batch_id"])[0]
+    y = rng.normal(0, 3, b.max() + 1)[b] + rng.normal(0, 1, len(d))      # batch effect only: centring removes it
+    assert abs(ind.split_half(d.assign(y=y), "y", n_boot=0)["rho"]) < 0.2
+
+
+def test_bootstrap_replicates_keep_every_copy():
+    d = st.make_design(12, 3, 8, seed=5); rng = np.random.default_rng(5)
+    u = rng.normal(0, 1, d["fly_id"].nunique())[_fly_codes(d)]
+    d = d.assign(a=u + rng.normal(0, 1, len(d)), b=u + rng.normal(0, 1, len(d)))
+    sh = ind.split_half(d, "a", n_boot=40, seed=0)
+    ct = ind.cross_trait(d, "a", "b", n_boot=40, n_perm=0, seed=0)
+    assert (sh["n_flies"], sh["n_trials"], ct["n_flies"], ct["n_trials"]) == (36, 288, 36, 288)
+    assert sh["boot_pairs"] == ct["boot_pairs"] == [36] * 40      # whole batches of 3: no copy is ever dropped
+    assert np.isnan(ct["p_perm"])
+
+
+def test_split_half_ci_covers_known_reliability():
+    d = st.make_design(40, 3, 8, seed=4); f = _fly_codes(d)
+    truth = st.spearman_brown(6 / np.pi * np.arcsin(0.25))  # halves of 4 trials: fly var 1 = noise var 4 / 4, so r = 0.5
+    cover = []
+    for s in range(50):
+        rng = np.random.default_rng(100 + s)
+        y = rng.normal(0, 1, f.max() + 1)[f] + rng.normal(0, 2, len(d))
+        r = ind.split_half(d.assign(y=y), "y", n_boot=100, seed=s)
+        cover.append(r["ci_lo"] <= truth <= r["ci_hi"])
+    assert np.mean(cover) >= 0.85                           # 0.94 measured with whole-batch resampling
+
+
+def test_cross_trait_recovers_planted_link():
+    d = st.make_design(40, 3, 8, seed=2); rng = np.random.default_rng(2)
+    u = rng.normal(0, 1, d["fly_id"].nunique())[_fly_codes(d)]
+    d = d.assign(a=np.clip(0.4 + 0.15 * u + rng.normal(0, 0.05, len(d)), 0, 1),
+                 b=(rng.random(len(d)) < 1 / (1 + np.exp(-2 * u))).astype(float))
+    r = ind.cross_trait(d, "a", "b", n_boot=100, n_perm=999, seed=0)
+    assert r["rho"] > 0.3 and r["p_perm"] <= 0.01 and r["ci_lo"] > 0
+
+
+def test_cross_trait_ignores_same_trial_coupling():
+    d = st.make_design(100, 3, 8, seed=3); rng = np.random.default_rng(3)
+    e = rng.normal(0, 1, len(d))                             # trial-level link only, no fly trait
+    d = d.assign(a=e + rng.normal(0, 0.3, len(d)), b=(e + rng.normal(0, 0.3, len(d)) > 0).astype(float))
+    assert abs(ind.cross_trait(d, "a", "b", n_boot=0, n_perm=99, seed=0)["rho"]) < 0.2
+
+
+def test_cross_trait_table_holm_across_rows():
+    sets = {k: v for k, v in _sets(seed=1).items() if not ind.is_contrast(k)}
+    t = ind.cross_trait_table(sets, n_boot=20, n_perm=99, seed=0)
+    assert list(t.columns) == list(ind.CROSS_TRAIT_COLUMNS) and len(t) == len(sets) * len(ind.CROSS_PAIRS)
+    assert (t["n_trials"] >= 4 * t["n_flies"]).all()         # every fly has >= 2 finite trials per half
+    ok = t["p_perm"].notna()
+    assert (t.loc[ok, "p_holm"] >= t.loc[ok, "p_perm"] - 1e-12).all()
+    sh = ind.split_half_table(sets, n_boot=20, seed=0)
+    assert list(sh.columns) == list(ind.SPLIT_HALF_COLUMNS) and (sh["n_trials"] >= 4 * sh["n_flies"]).all()

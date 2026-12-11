@@ -358,3 +358,159 @@ def counts_table(sets: Mapping[str, pd.DataFrame], measures: Sequence[str] = CON
                              n_events=int(e[m].astype(float).sum()) if m in BINARY else np.nan,
                              powered=bool(is_powered(df, m))))
     return pd.DataFrame(rows, columns=cols)
+
+
+# --------------------------------------------------------------------------- Task 6: split-half and cross-trait
+SPLIT_HALF_COLUMNS = ("set", "set_label", "measure", "n_flies", "n_trials", "rho", "rho_sb", "ci_lo", "ci_hi",
+                      "powered")
+CROSS_TRAIT_COLUMNS = ("set", "set_label", "trait_a", "trait_b", "n_flies", "n_trials", "rho_ab", "rho_ba", "rho",
+                       "ci_lo", "ci_hi", "p_perm", "p_holm", "powered")
+
+
+def half_means(df: pd.DataFrame, value: str) -> pd.DataFrame:
+    """Per fly mean of ``value`` on odd and on even ``trial_pos``; flies with < 2 finite values in a half drop."""
+    d = df[np.isfinite(df[value].astype(float))]
+    odd = (d["trial_pos"].astype(int) % 2 == 1)
+    cols = ["batch_id", "dataset", "odd", "even", "n_odd", "n_even"]
+    rows = {}
+    for fly, g in d.groupby("fly_id", sort=True):
+        o = g[value].astype(float)[odd.loc[g.index]]
+        e = g[value].astype(float)[~odd.loc[g.index]]
+        if len(o) >= 2 and len(e) >= 2:
+            rows[fly] = (g["batch_id"].iloc[0], g["dataset"].iloc[0], float(o.mean()), float(e.mean()), len(o), len(e))
+    out = pd.DataFrame.from_dict(rows, orient="index", columns=cols)
+    out.index.name = "fly_id"
+    return out.astype({"n_odd": int, "n_even": int}) if len(out) else out
+
+
+def _centre(x: np.ndarray, g: np.ndarray) -> np.ndarray:
+    n = np.bincount(g)
+    return x - (np.bincount(g, weights=x) / n)[g]
+
+
+def _rank(x: np.ndarray) -> np.ndarray:
+    return sps.rankdata(x)
+
+
+def _corr(a: np.ndarray, b: np.ndarray) -> float:
+    """Pearson correlation of two already-ranked vectors (= Spearman rho); NaN when either is constant."""
+    if len(a) < 3 or np.ptp(a) == 0 or np.ptp(b) == 0:
+        return float("nan")
+    return float(np.corrcoef(a, b)[0, 1])
+
+
+def _spearman(a: np.ndarray, b: np.ndarray) -> float:
+    return _corr(_rank(a), _rank(b))
+
+
+def _batch_pairs(h: pd.DataFrame) -> pd.DataFrame:
+    """Keep batches with >= 2 flies and add integer ``bcode``."""
+    n = h.groupby("batch_id")["odd"].transform("size")
+    h = h[n >= 2].copy()
+    h["bcode"] = pd.factorize(h["batch_id"])[0]
+    return h
+
+
+def _boot_cis(cols: list[np.ndarray], bcode: np.ndarray, stat, n_boot: int, seed: int):
+    """Whole-batch bootstrap of a batch-centred statistic.  Each drawn batch brings all its flies and every drawn
+    copy is its own centring group.  Returns ``(lo, hi, boot_pairs)``."""
+    if n_boot <= 0:
+        return float("nan"), float("nan"), []
+    rng = np.random.default_rng([seed, 0])
+    vals, pairs = [], []
+    zeros = np.zeros(len(bcode), int)
+    for _ in range(n_boot):
+        rows, group, _ = st.boot_rows(bcode, None, zeros, rng)
+        vals.append(stat([_centre(c[rows], group) for c in cols]))
+        pairs.append(int(len(rows)))
+    v = np.asarray(vals, float)
+    if not np.isfinite(v).any():
+        return float("nan"), float("nan"), pairs
+    return float(np.nanpercentile(v, 2.5)), float(np.nanpercentile(v, 97.5)), pairs
+
+
+def split_half(df: pd.DataFrame, value: str, *, n_boot: int = 1000, seed: int = 0) -> dict:
+    """Batch-centred odd/even split-half reliability of a per-fly mean (Spearman, then Spearman-Brown)."""
+    h = half_means(df, value)
+    if len(h):
+        h = _batch_pairs(h)
+    n_flies = int(len(h))
+    n_trials = int((h["n_odd"] + h["n_even"]).sum()) if n_flies else 0
+    out = dict(n_flies=n_flies, n_trials=n_trials, rho=np.nan, rho_sb=np.nan, ci_lo=np.nan, ci_hi=np.nan,
+               powered=bool(n_flies >= MIN_FLIES and n_trials >= MIN_TRIALS), boot_pairs=[])
+    if not out["powered"]:
+        return out
+    b = h["bcode"].to_numpy()
+    odd, even = _centre(h["odd"].to_numpy(float), b), _centre(h["even"].to_numpy(float), b)
+    rho = _spearman(odd, even)
+    out["rho"] = rho
+    out["rho_sb"] = st.spearman_brown(rho) if np.isfinite(rho) else float("nan")
+    stat = lambda c: st.spearman_brown(_spearman(c[0], c[1]))      # noqa: E731
+    out["ci_lo"], out["ci_hi"], out["boot_pairs"] = _boot_cis([h["odd"].to_numpy(float), h["even"].to_numpy(float)],
+                                                              b, stat, n_boot, seed)
+    return out
+
+
+def cross_trait(df: pd.DataFrame, a: str, b: str, *, n_boot: int = 1000, n_perm: int = 999, seed: int = 0) -> dict:
+    """Does a fly's trait ``a`` (one half of its trials) predict its trait ``b`` on the other half?  Batch-centred;
+    a and b always come from different trials, so same-trial coupling cannot enter."""
+    ha, hb = half_means(df, a), half_means(df, b)
+    j = ha[["batch_id", "odd", "even", "n_odd", "n_even"]].join(
+        hb[["odd", "even"]].rename(columns={"odd": "b_odd", "even": "b_even"}), how="inner")
+    j = j.rename(columns={"odd": "a_odd", "even": "a_even"})
+    j = _batch_pairs(j.assign(odd=j["a_odd"])) if len(j) else j.assign(odd=j["a_odd"], bcode=0)
+    kept = set(j.index)
+    d = df[df["fly_id"].isin(kept)]
+    fin = np.isfinite(d[a].astype(float)) | np.isfinite(d[b].astype(float))
+    n_flies, n_trials = int(len(j)), int(fin.sum())
+    out = dict(n_flies=n_flies, n_trials=n_trials, rho_ab=np.nan, rho_ba=np.nan, rho=np.nan, ci_lo=np.nan,
+               ci_hi=np.nan, p_perm=np.nan, powered=bool(n_flies >= MIN_FLIES and n_trials >= MIN_TRIALS),
+               boot_pairs=[])
+    if not out["powered"]:
+        return out
+    bc = j["bcode"].to_numpy()
+    cols = [j[c].to_numpy(float) for c in ("a_odd", "a_even", "b_odd", "b_even")]
+    ctr = [_centre(c, bc) for c in cols]
+
+    def stat(c):
+        return 0.5 * (_spearman(c[0], c[3]) + _spearman(c[1], c[2]))
+
+    r_ab, r_ba = _spearman(ctr[0], ctr[3]), _spearman(ctr[1], ctr[2])
+    rho = 0.5 * (r_ab + r_ba)
+    out.update(rho_ab=r_ab, rho_ba=r_ba, rho=rho)
+    out["ci_lo"], out["ci_hi"], out["boot_pairs"] = _boot_cis(cols, bc, stat, n_boot, seed)
+    if n_perm > 0 and np.isfinite(rho):
+        rng = np.random.default_rng([seed, 1])
+        ra0, ra1, rb0, rb1 = (_rank(c) for c in ctr)
+        idx = np.arange(len(bc))
+        hits = 0
+        for _ in range(n_perm):
+            p = st.permuted_flies(idx, bc, rng)
+            rp = 0.5 * (_corr(ra0, rb1[p]) + _corr(ra1, rb0[p]))
+            hits += abs(rp) >= abs(rho) - 1e-12
+        out["p_perm"] = (1 + hits) / (1 + n_perm)
+    return out
+
+
+def split_half_table(sets: Mapping[str, pd.DataFrame], measures: Sequence[str] = CONTINUOUS + BINARY, *,
+                     n_boot: int = 1000, seed: int = 0) -> pd.DataFrame:
+    rows = []
+    for s, df in sets.items():
+        for m in measures:
+            r = split_half(df, m, n_boot=n_boot, seed=seed)
+            rows.append({"set": s, "set_label": set_label(s), "measure": m,
+                         **{k: r[k] for k in SPLIT_HALF_COLUMNS[3:]}})
+    return pd.DataFrame(rows, columns=list(SPLIT_HALF_COLUMNS))
+
+
+def cross_trait_table(sets: Mapping[str, pd.DataFrame], pairs: Sequence[tuple] = CROSS_PAIRS, *, n_boot: int = 1000,
+                      n_perm: int = 999, seed: int = 0) -> pd.DataFrame:
+    rows = []
+    for s, df in sets.items():
+        for a, b in pairs:
+            r = cross_trait(df, a, b, n_boot=n_boot, n_perm=n_perm, seed=seed)
+            rows.append({"set": s, "set_label": set_label(s), "trait_a": a, "trait_b": b,
+                         **{k: r[k] for k in CROSS_TRAIT_COLUMNS if k in r}})
+    out = pd.DataFrame(rows, columns=list(CROSS_TRAIT_COLUMNS))
+    out["p_holm"] = fly_stats.holm(out["p_perm"].astype(float).to_numpy()) if len(out) else np.nan
+    return out
