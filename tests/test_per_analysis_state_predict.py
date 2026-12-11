@@ -358,3 +358,63 @@ def test_perm_null_discards_stale_checkpoint(tmp_path):
 
 def test_perm_p_counts_ties_and_adds_one():
     assert sp.perm_p(0.1, np.array([0.1, 0.05, 0.2])) == pytest.approx(0.75)
+
+
+# --- Task 6: row runner, the D1 row table, acceptance tests -----------------------------------------
+def _row(rid):
+    return next(r for r in sp.ROWS if r.row_id == rid)
+
+def test_rows_pinned_primary_first_and_every_kind_on_all_three_sets():
+    assert [r.row_id for r in sp.ROWS[:3]] == [f"primary_{w}" for w in cd.SENSITIVITY_SETS]
+    for w in cd.SENSITIVITY_SETS:
+        p = _row(f"primary_{w}")
+        assert (p.target, p.set_name, p.family, p.validation, p.model, p.base, p.window, p.n_perm,
+                p.kind, p.sens_set) == ("responded", f"both_{w}", "logistic", "sgkf", "full", "B2", "pre",
+                                        1000, "primary", w)
+        assert [r.kind for r in sp.ROWS if r.sens_set == w] == list(sp.ROW_KINDS)
+    assert [r.row_id for r in sp.ROWS[-3:]] == ["starved", "starved_control", "tuck_starved"]
+    assert len({r.row_id for r in sp.ROWS}) == len(sp.ROWS) == 3 * len(sp.ROW_KINDS) + 3 == 39
+    assert {r.set_name for r in sp.ROWS} <= set(sp.SET_NAMES) - {"heldout_3oct"}
+
+def test_label_shuffled_auc_is_chance():                       # spec acceptance: AUC 0.50 +- 0.03
+    df = sp.simulate_trials(80, 12, beta_state=1.0, beta_trait=1.0, seed=3)
+    for m in ("B0", "B2", "full"):
+        v = [sp.evaluate_row(df, sp.RowSpec(f"ls{m}{s}", "responded", "both_pooled", "logistic", "sgkf", m, None,
+                                            "pre", 0, shuffle_labels=True), n_repeats=2, n_boot=50, seed=s)
+             ["model_score"] for s in range(5)]
+        assert abs(np.mean(v) - 0.50) <= 0.03 and all(abs(x - 0.50) <= 0.08 for x in v), (m, v)
+
+def test_planted_trial_effect_is_recovered():                  # spec acceptance: planted effect recovered
+    r = sp.evaluate_row(sp.simulate_trials(80, 12, beta_state=1.0, seed=1), _row("primary_pooled"),
+                        n_repeats=2, n_boot=300, n_perm=99)
+    assert r["status"] == "ok" and r["delta"] > 0.03 and r["delta_lo"] > 0 and r["p_perm"] <= 0.02
+
+def test_no_planted_effect_gives_delta_near_zero():
+    r = sp.evaluate_row(sp.simulate_trials(80, 12, seed=2), _row("primary_pooled"), n_repeats=2, n_boot=300,
+                        n_perm=0)
+    assert abs(r["delta"]) < 0.03 and r["delta_lo"] <= 0
+
+def test_evaluate_row_underpowered_set_is_not_tested(monkeypatch):
+    called = []
+    monkeypatch.setattr(sp, "oof_predict", lambda *a, **k: called.append(1))
+    r = sp.evaluate_row(sp.simulate_trials(12, 12, seed=0),
+                        sp.RowSpec("s", "responded", "starved", "logistic", "sgkf", "full", "B2", "pre", 99))
+    assert r["status"] == "underpowered" and r["n_flies"] == 6 and np.isnan(r["p_perm"]) and not called
+
+def test_guard_window_row_fits_guard_columns(monkeypatch):
+    seen = []
+    real = sp.oof_predict
+    monkeypatch.setattr(sp, "oof_predict", lambda d, c, n, *a, **k: seen.append(n) or real(d, c, n, *a, **k))
+    sp.evaluate_row(sp.simulate_trials(40, 8, seed=0), _row("guard_window_pooled"), n_repeats=1, n_boot=20,
+                    n_perm=0)
+    assert set(seen[0]) - set(seen[1]) == {c + "_g" for c in sp.STATE_FEATURES}
+
+def test_lobo_row_and_keep_oof():
+    df = sp.simulate_trials(64, 8, beta_state=1.0, seed=4)
+    r = sp.evaluate_row(df, _row("lobo_pooled"), n_boot=50, n_perm=0)
+    assert r["status"] == "ok" and np.isfinite(r["delta"])
+    k = sp.evaluate_row(df, _row("primary_pooled"), n_repeats=2, n_boot=50, n_perm=0, keep_oof=True)
+    assert len(k["oof"]) == len(df) and {"p_model", "p_base", "y", "odor", "phase"} <= set(k["oof"].columns)
+    assert k["P_model"].shape == k["P_base"].shape == (2, len(df))
+    assert np.allclose(k["P_model"].mean(axis=0), k["oof"].p_model)
+    assert k["coefs"].groupby(["repeat", "fold"]).ngroups == 10

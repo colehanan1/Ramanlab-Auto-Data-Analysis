@@ -642,3 +642,147 @@ def perm_p(observed: float, null) -> float:
     """One-sided permutation p ("the block helps"): (1 + #{null >= observed}) / (1 + len(null))."""
     null = np.asarray(null, dtype=float)
     return float((1 + np.sum(null >= observed)) / (1 + len(null)))
+
+
+# ---------------------------------------------------------------------------
+# Task 6: row runner and the D1 row table
+# ---------------------------------------------------------------------------
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class RowSpec:
+    row_id: str
+    target: str
+    set_name: str
+    family: str
+    validation: str            # "sgkf" | "lobo"
+    model: str
+    base: str | None
+    window: str                # "pre" | "guard"
+    n_perm: int
+    shuffle_labels: bool = False
+    kind: str = ""
+    sens_set: str | None = None
+
+
+ROW_KINDS = ("primary", "full_vs_B1", "full_vs_B0", "xgboost", "lobo", "guard_window", "abdomen_block",
+             "proboscis_block", "unstarved", "tuck", "peak", "label_shuffle")
+
+# kind -> (target, set template, family, validation, model, base, window, n_perm, shuffle)
+_KIND_TABLE = {
+    "primary": ("responded", "both_{w}", "logistic", "sgkf", "full", "B2", "pre", 1000, False),
+    "full_vs_B1": ("responded", "both_{w}", "logistic", "sgkf", "full", "B1", "pre", 0, False),
+    "full_vs_B0": ("responded", "both_{w}", "logistic", "sgkf", "full", "B0", "pre", 0, False),
+    "xgboost": ("responded", "both_{w}", "xgboost", "sgkf", "full", "B2", "pre", 200, False),
+    "lobo": ("responded", "both_{w}", "logistic", "lobo", "full", "B2", "pre", 200, False),
+    "guard_window": ("responded", "both_{w}", "logistic", "sgkf", "full", "B2", "guard", 1000, False),
+    "abdomen_block": ("responded", "both_{w}", "logistic", "sgkf", "B2+abdomen", "B2", "pre", 1000, False),
+    "proboscis_block": ("responded", "both_{w}", "logistic", "sgkf", "B2+proboscis", "B2", "pre", 1000, False),
+    "unstarved": ("responded", "unstarved_{w}", "logistic", "sgkf", "full", "B2", "pre", 1000, False),
+    "tuck": ("tuck_onset", "both_{w}", "logistic", "sgkf", "full", "B2", "pre", 1000, False),
+    "peak": ("peak_per_10s", "both_{w}", "ridge", "sgkf", "full", "B2", "pre", 1000, False),
+    "label_shuffle": ("responded", "both_{w}", "logistic", "sgkf", "full", None, "pre", 0, True),
+}
+
+
+def _build_rows() -> tuple:
+    sets = tuple(_cd().SENSITIVITY_SETS)
+    rows = []
+    for kind in ROW_KINDS:
+        tgt, st, fam, val, mod, base, win, npm, shuf = _KIND_TABLE[kind]
+        for w in sets:
+            rows.append(RowSpec(f"{kind}_{w}", tgt, st.format(w=w), fam, val, mod, base, win, npm,
+                                shuffle_labels=shuf, kind=kind, sens_set=w))
+    # primary rows lead, then every other kind in ROW_KINDS order
+    rows = [r for r in rows if r.kind == "primary"] + [r for r in rows if r.kind != "primary"]
+    for rid, tgt in (("starved", "responded"), ("starved_control", "responded"), ("tuck_starved", "tuck_onset")):
+        rows.append(RowSpec(rid, tgt, "starved_control" if rid == "starved_control" else "starved", "logistic",
+                            "sgkf", "full", "B2", "pre", 1000, kind=rid))
+    return tuple(rows)
+
+
+ROWS = _build_rows()
+
+_RESULT_NAN = ("model_score", "model_lo", "model_hi", "model_rep_sd", "base_score", "base_lo", "base_hi",
+               "delta", "delta_lo", "delta_hi", "delta_rep_sd", "perm_observed", "p_perm", "null_mean",
+               "null_lo", "null_hi", "pr_auc_model", "pr_auc_base", "prevalence", "brier_model",
+               "brier_base", "brier_ref")
+
+
+def _oof_frame(d, y, P_model=None, P_base=None) -> pd.DataFrame:
+    n = len(d)
+    return pd.DataFrame({
+        "trial_key": d["trial_key"].to_numpy(), "cohort": d["cohort"].to_numpy(),
+        "phase": d["phase"].to_numpy(), "odor": d["odor"].to_numpy(), "fly_id": d["fly_id"].to_numpy(),
+        "y": y,
+        "p_model": np.full(n, np.nan) if P_model is None else np.asarray(P_model).mean(axis=0),
+        "p_base": np.full(n, np.nan) if P_base is None else np.asarray(P_base).mean(axis=0)})
+
+
+def evaluate_row(df, spec: RowSpec, *, n_repeats=N_REPEATS, n_boot=N_BOOT, n_perm=None, workers=1,
+                 checkpoint_dir=None, seed=0, keep_oof=False) -> dict:
+    """Fit one row of ``ROWS``: OOF predictions for the model and its base on identical splits,
+    flies-then-trials bootstrap of the metric (and the model - base difference), and the
+    feature-block permutation null for the difference.  ``n_perm=None`` uses ``spec.n_perm``."""
+    from pathlib import Path
+
+    n_perm = spec.n_perm if n_perm is None else int(n_perm)
+    d = df.loc[set_mask(df, spec.set_name)]
+    d = d[pd.to_numeric(d[spec.target], errors="coerce").notna()].reset_index(drop=True)
+    if spec.shuffle_labels:
+        d[spec.target] = np.random.default_rng(seed).permutation(d[spec.target].to_numpy())
+    d = add_history(d, spec.target)
+    cnt = cell_counts(d, spec.target)
+    res = dict(row_id=spec.row_id, kind=spec.kind or spec.row_id, sens_set=spec.sens_set, target=spec.target,
+               set=spec.set_name, family=spec.family, validation=spec.validation, model=spec.model,
+               base=spec.base, window=spec.window, status="ok", n_trials=cnt["n_trials"],
+               n_flies=cnt["n_flies"], n_events=cnt["n_events"], n_event_flies=cnt["n_event_flies"],
+               metric="r2" if spec.target == "peak_per_10s" else "auc", n_perm=0)
+    res.update({k: np.nan for k in _RESULT_NAN})
+    y = pd.to_numeric(d[spec.target], errors="coerce").to_numpy(dtype=float)
+    if not cnt["floor_ok"]:
+        res["status"] = "underpowered"
+        if keep_oof:
+            res.update(oof=_oof_frame(d, y), P_model=None, P_base=None, coefs=None)
+        return res
+
+    fly = d["fly_id"].to_numpy()
+    splits = (lobo_splits(d["batch_key"].to_numpy(), fly) if spec.validation == "lobo"
+              else cv_splits(y, fly, n_repeats=n_repeats, seed=seed))
+    cat, num = model_columns(spec.model, spec.window)
+    P_model, coefs = oof_predict(d, cat, num, spec.target, splits, family=spec.family, seed=seed,
+                                 return_coefs=True)
+    P_base = None
+    if spec.base is not None:
+        bcat, bnum = model_columns(spec.base, spec.window)
+        P_base = oof_predict(d, bcat, bnum, spec.target, splits, family=spec.family, seed=seed)
+
+    metric = res["metric"]
+    bm = boot_metric_delta(y, fly, P_model, metric=metric, n_boot=n_boot, seed=seed)
+    res.update(model_score=bm["estimate"], model_lo=bm["ci_lo"], model_hi=bm["ci_hi"], model_rep_sd=bm["rep_sd"])
+    if P_base is not None:
+        bb = boot_metric_delta(y, fly, P_base, metric=metric, n_boot=n_boot, seed=seed)
+        bd = boot_metric_delta(y, fly, P_model, P_base, metric=metric, n_boot=n_boot, seed=seed)
+        res.update(base_score=bb["estimate"], base_lo=bb["ci_lo"], base_hi=bb["ci_hi"],
+                   delta=bd["estimate"], delta_lo=bd["ci_lo"], delta_hi=bd["ci_hi"], delta_rep_sd=bd["rep_sd"])
+        if n_perm > 0:
+            block = [c for c in num if c not in set(bnum)]
+            fn = weighted_auc if metric == "auc" else weighted_r2
+            base_score = float(fn(y, P_base[0]))
+            res["perm_observed"] = float(fn(y, P_model[0])) - base_score
+            ck = None if checkpoint_dir is None else Path(checkpoint_dir) / f"{spec.row_id}.npz"
+            null = perm_null(d, cat, num, block, spec.target, splits[0], base_score, family=spec.family,
+                             metric=metric, n_perm=n_perm, seed=seed, workers=workers, checkpoint=ck)
+            res.update(n_perm=int(n_perm), p_perm=perm_p(res["perm_observed"], null),
+                       null_mean=float(np.mean(null)), null_lo=float(np.percentile(null, 2.5)),
+                       null_hi=float(np.percentile(null, 97.5)))
+    if metric == "auc":
+        m = binary_metrics(y, P_model)
+        res.update(pr_auc_model=m["pr_auc"], prevalence=m["prevalence"], brier_model=m["brier"],
+                   brier_ref=m["brier_ref"])
+        if P_base is not None:
+            res.update(pr_auc_base=binary_metrics(y, P_base)["pr_auc"], brier_base=binary_metrics(y, P_base)["brier"])
+    if keep_oof:
+        res.update(oof=_oof_frame(d, y, P_model, P_base), P_model=P_model, P_base=P_base, coefs=coefs)
+    return res
