@@ -164,3 +164,66 @@ def test_sets_come_from_the_shared_sensitivity_selector(monkeypatch):
         want = cd.contrast_set_mask(ft, w) & ft.cohort.isin(sp.TRAIN_COHORTS)
         assert masks[f"both_{w}"].tolist() == want.tolist()
         assert set(ft[masks[f"both_{w}"] & ft.cohort.eq("sensitivity")].phase) == set(phases)
+
+
+# --- Task 3: model pipelines, fly-grouped folds, leakage guards ----------------------------------
+def test_model_columns_are_nested():
+    sets = [set(sum(sp.model_columns(m), [])) for m in ("B0", "B1", "B2", "full")]
+    assert sets[0] < sets[1] < sets[2] < sets[3] and sets[3] - sets[2] == set(sp.STATE_FEATURES)
+    assert all(c.endswith("_g") for c in set(sum(sp.model_columns("full", "guard"), [])) - sets[2])
+
+
+def test_cv_splits_never_put_a_fly_in_train_and_test():
+    y, g = (np.arange(240) % 4 == 0).astype(float), np.repeat(np.arange(40), 6)
+    S = sp.cv_splits(y, g, n_repeats=3)
+    assert len(S) == 3 and all(len(rep) == 5 for rep in S)
+    for rep in S:
+        assert sorted(np.concatenate([te for _, te in rep]).tolist()) == list(range(240))
+        assert all(not set(g[tr]) & set(g[te]) for tr, te in rep)
+
+
+def test_assert_grouped_raises_on_a_leaky_split():
+    with pytest.raises(AssertionError, match="fly 0"):
+        sp.assert_grouped([[(np.array([0, 2]), np.array([1, 3]))]], np.array([0, 0, 1, 1]))
+
+
+def test_cv_splits_deterministic_repeats_differ_and_continuous_ok():
+    y, g = (np.arange(240) % 4 == 0).astype(float), np.repeat(np.arange(40), 6)
+    a, b = sp.cv_splits(y, g, n_repeats=2), sp.cv_splits(y, g, n_repeats=2)
+    assert all(np.array_equal(x[1], z[1]) for ra, rb in zip(a, b) for x, z in zip(ra, rb))
+    assert not np.array_equal(a[0][0][1], a[1][0][1])
+    sp.cv_splits(np.random.default_rng(0).normal(size=240), g, n_repeats=1)   # quintile strata, no error
+
+
+def test_lobo_splits_hold_out_whole_batches():
+    g, b = np.repeat(np.arange(12), 5), np.repeat(np.arange(4), 15)
+    S = sp.lobo_splits(b, g)
+    assert len(S) == 1 and len(S[0]) == 4 and all(len(set(b[te])) == 1 for _, te in S[0])
+
+
+@pytest.mark.parametrize("family", ["logistic", "xgboost", "ridge"])
+def test_scaling_and_imputation_fit_inside_folds(family):
+    y = "peak_per_10s" if family == "ridge" else "responded"
+    df = sp.add_history(sp.simulate_trials(40, 8, beta_state=1.0, seed=0), y)
+    cat, num = sp.model_columns("full")
+    S = sp.cv_splits(df[y].to_numpy(), df.fly_id.to_numpy(), n_repeats=1)
+    i, j = S[0][0][1][:2]                                    # two rows of one test fold
+    a = sp.oof_predict(df, cat, num, y, S, family=family)
+    df2 = df.copy()
+    df2.loc[j, "abd_speed_mean"] += 1e3
+    df2.loc[j, "per_path"] = np.nan
+    assert a[0, i] == pytest.approx(sp.oof_predict(df2, cat, num, y, S, family=family)[0, i], abs=1e-12)
+
+
+def test_make_model_handles_unseen_odor_level():
+    df = sp.add_history(sp.simulate_trials(40, 8, seed=0), "responded")
+    cat, num = sp.model_columns("full")
+    m = sp.make_model("logistic", cat, num).fit(df[cat + num], df.responded.astype(int))
+    p = m.predict_proba(df[cat + num].head(1).assign(odor="never-seen"))[0, 1]
+    assert 0 < p < 1
+
+
+def test_simulate_trials_has_feature_table_columns():
+    df = sp.simulate_trials(16, 6, seed=0)
+    assert len(df) == 96 and df.fly_id.nunique() == 16 and set(df.cohort) == set(sp.TRAIN_COHORTS)
+    assert set(sp.STATE_FEATURES) | {c + "_g" for c in sp.STATE_FEATURES} | set(sp.TARGETS) <= set(df.columns)

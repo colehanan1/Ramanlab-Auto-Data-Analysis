@@ -229,3 +229,172 @@ def set_mask(df: pd.DataFrame, name: str) -> pd.Series:
         return cd.sensitivity_set_mask(df, name[10:]) & shared
     starved = cd.starved_contrast_mask(df) & df["cohort"].eq("odor10sp") & shared
     return starved & df["group"].eq("control") if name == "starved_control" else starved
+
+
+# --- Task 3: model pipelines, fly-grouped folds and the leakage guards ------------------------------
+DESIGN_CAT = ("odor", "phase", "group")
+DESIGN_NUM = ("trial_pos", "starved", "exposed_post")
+MODELS = ("B0", "B1", "B2", "full", "B2+abdomen", "B2+proboscis")
+FAMILIES = ("logistic", "xgboost", "ridge")
+N_SPLITS = 5
+N_REPEATS = 10
+
+
+def model_columns(model: str, window: str = "pre") -> tuple[list[str], list[str]]:
+    """Categorical and numeric columns of a nested model (B0 < B1 < B2 < full)."""
+    if model not in MODELS:
+        raise ValueError(f"unknown model {model!r}; expected one of {MODELS}")
+    if window not in ("pre", "guard"):
+        raise ValueError(f"unknown window {window!r}")
+    num = list(DESIGN_NUM)
+    if model != "B0":
+        num += ["hist_prev", "hist_prev_missing"]
+    if model not in ("B0", "B1"):
+        num += ["hist_loto"]
+    state = {"full": STATE_FEATURES, "B2+abdomen": ABD_FEATURES, "B2+proboscis": PER_FEATURES}.get(model, ())
+    if window == "guard":
+        state = tuple(c + GUARD_SUFFIX for c in state)
+    return list(DESIGN_CAT), num + list(state)
+
+
+def make_model(family: str, cat_cols, num_cols, *, seed: int = 0):
+    from sklearn.compose import ColumnTransformer
+    from sklearn.impute import SimpleImputer
+    from sklearn.linear_model import LogisticRegression, Ridge
+    from sklearn.pipeline import Pipeline
+    from sklearn.preprocessing import OneHotEncoder, StandardScaler
+
+    prep = ColumnTransformer([
+        ("cat", OneHotEncoder(handle_unknown="ignore", sparse_output=False), list(cat_cols)),
+        ("num", Pipeline([("impute", SimpleImputer(strategy="median", keep_empty_features=True)),
+                          ("scale", StandardScaler())]), list(num_cols)),
+    ])
+    if family == "logistic":
+        clf = LogisticRegression(C=1.0, max_iter=5000)
+    elif family == "xgboost":
+        from xgboost import XGBClassifier
+        clf = XGBClassifier(n_estimators=300, max_depth=3, learning_rate=0.05, subsample=0.8,
+                            colsample_bytree=0.8, min_child_weight=5, tree_method="hist", n_jobs=1,
+                            random_state=seed, eval_metric="logloss")
+    elif family == "ridge":
+        clf = Ridge(alpha=1.0)
+    else:
+        raise ValueError(f"unknown family {family!r}; expected one of {FAMILIES}")
+    return Pipeline([("prep", prep), ("clf", clf)])
+
+
+def assert_grouped(splits, groups) -> None:
+    """No fly in the train and test side of any fold of any repeat (the spec's leakage assertion)."""
+    groups = np.asarray(groups)
+    for r, rep in enumerate(splits):
+        for k, (tr, te) in enumerate(rep):
+            both = set(groups[tr].tolist()) & set(groups[te].tolist())
+            if both:
+                g = sorted(both, key=str)[0]
+                raise AssertionError(f"fly {g!r} in train and test (repeat {r}, fold {k})")
+
+
+def _strata(y) -> np.ndarray:
+    y = np.asarray(y, dtype=float)
+    fin = np.isfinite(y)
+    if len(np.unique(y[fin])) > 2:
+        lab = pd.qcut(pd.Series(np.where(fin, y, np.nan)), 5, labels=False, duplicates="drop")
+        return lab.fillna(-1).to_numpy().astype(int)
+    return np.where(fin, y, -1).astype(int)
+
+
+def cv_splits(y, groups, *, n_splits: int = N_SPLITS, n_repeats: int = N_REPEATS, seed: int = 0):
+    from sklearn.model_selection import StratifiedGroupKFold
+
+    groups = np.asarray(groups)
+    n = len(groups)
+    strata = _strata(y)
+    out = []
+    for r in range(n_repeats):
+        cv = StratifiedGroupKFold(n_splits=n_splits, shuffle=True, random_state=seed + r)
+        out.append(list(cv.split(np.zeros(n), strata, groups)))
+    assert_grouped(out, groups)
+    for rep in out:
+        if sorted(np.concatenate([te for _, te in rep]).tolist()) != list(range(n)):
+            raise AssertionError("test folds do not partition the rows")
+    return out
+
+
+def lobo_splits(batches, groups):
+    from sklearn.model_selection import LeaveOneGroupOut
+
+    batches = np.asarray(batches)
+    splits = [list(LeaveOneGroupOut().split(np.zeros(len(batches)), groups=batches))]
+    assert_grouped(splits, groups)
+    return splits
+
+
+def oof_predict(df, cat_cols, num_cols, y_col, splits, *, family="logistic", seed=0, return_coefs=False):
+    """Out-of-fold predictions, shape (n_repeats, n); every fold fits a fresh pipeline on its train rows."""
+    cols = list(cat_cols) + list(num_cols)
+    X = df[cols].reset_index(drop=True)
+    y = pd.to_numeric(df[y_col], errors="coerce").to_numpy(dtype=float)
+    out = np.full((len(splits), len(df)), np.nan)
+    coefs = []
+    for r, rep in enumerate(splits):
+        for k, (tr, te) in enumerate(rep):
+            m = make_model(family, cat_cols, num_cols, seed=seed + r)
+            if family == "ridge":
+                m.fit(X.iloc[tr], y[tr])
+                out[r, te] = m.predict(X.iloc[te])
+            else:
+                m.fit(X.iloc[tr], y[tr].astype(int))
+                out[r, te] = m.predict_proba(X.iloc[te])[:, 1]
+            if return_coefs and family in ("logistic", "ridge"):
+                names = m.named_steps["prep"].get_feature_names_out()
+                c = np.ravel(m.named_steps["clf"].coef_)
+                coefs.append(pd.DataFrame({"repeat": r, "fold": k, "feature": names, "coef": c}))
+    if return_coefs:
+        return out, (pd.concat(coefs, ignore_index=True) if coefs
+                     else pd.DataFrame(columns=["repeat", "fold", "feature", "coef"]))
+    return out
+
+
+def simulate_trials(n_flies=80, n_trials=12, *, beta_state=0.0, beta_trait=0.0, fly_sd=0.5,
+                    base_logit=-1.0, seed=0) -> pd.DataFrame:
+    """Synthetic feature table with a known answer (build_feature_table's columns, fly-major rows)."""
+    rng = np.random.default_rng(seed)
+    n = n_flies * n_trials
+    fly = np.repeat(np.arange(n_flies), n_trials)
+    pos = np.tile(np.arange(1, n_trials + 1), n_flies)
+    a = rng.normal(size=n_flies)
+    u = rng.normal(size=n_flies)
+    e = rng.normal(size=n)
+    n_sp = n_flies // 2
+    is_sp = fly < n_sp
+    half = n_trials // 2
+    pretest = (~is_sp) & (pos <= half)
+    in_phase = np.where(is_sp, pos - 1, np.where(pretest, pos - 1, pos - 1 - half))
+    odors = np.array([f"odor{i}" for i in range(8)])
+    df = pd.DataFrame({
+        "trial_key": [f"f{f}_t{p}" for f, p in zip(fly, pos)],
+        "fly_id": [f"f{f}" for f in fly],
+        "batch_key": [f"b{f // 8}" for f in fly],
+        "cohort": np.where(is_sp, "odor10sp", "sensitivity"),
+        "dataset": np.where(is_sp, "sim-odor10sp", "sim-sensitivity"),
+        "phase": np.where(is_sp, "testing", np.where(pretest, "pretest", "testing")),
+        "odor": odors[in_phase % 8],
+        "trial_pos": pos.astype(float),
+        "group": np.where(is_sp, np.where(fly % 2 == 0, "trained", "control"), "unstarved"),
+        "starved": np.where(is_sp, 1.0, 0.0),
+        "exposed_post": 0.0,
+    })
+    logit = base_logit + fly_sd * u[fly] + beta_state * e + beta_trait * a[fly]
+    df["responded"] = (rng.random(n) < 1.0 / (1.0 + np.exp(-logit))).astype(float)
+    df["tuck_onset"] = (rng.random(n) < 0.15).astype(float)
+    df["peak_per_10s"] = 0.3 * e + rng.normal(size=n)
+    for c in STATE_FEATURES:
+        if c == "abd_frac_moving":
+            df[c] = a[fly] + e
+        else:
+            df[c] = rng.normal(size=n) + rng.normal(0.0, 0.5, size=n_flies)[fly]
+    for c in STATE_FEATURES:
+        df[c + GUARD_SUFFIX] = df[c]
+    df["abd_pre_finite"] = 1.0
+    df["per_pre_finite"] = 1.0
+    return df
