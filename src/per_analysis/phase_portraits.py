@@ -690,3 +690,137 @@ def plan_contrasts(cells: list[Cell]) -> list[Contrast]:
             add(f"{o}_starved_vs_unstarved_{s}", "by_odor", "odor", "between", "fly", "lead_area",
                 f"odor|odor10sp|all|{o}", f"odor|sensitivity_{s}|all|{o}")
     return out
+
+
+# ---------------------------------------------------------------------------
+# Task 5: one cell's summary
+# ---------------------------------------------------------------------------
+
+CONTROL_NOTES = {"underpowered": "underpowered: no estimate",
+                 "edge": "correlogram peak at the ±3 s edge: no delay estimate",
+                 "no_peak": "no positive correlogram peak: no delay estimate"}
+SCALAR_KEYS = ("n_trials", "n_flies", "powered", "per_dir", "per_exc", "per_exc_lo", "per_exc_hi", "per_range_eu",
+               "abd_dir", "abd_range_eu", "area", "narea", "lead_area", "lead_area_lo", "lead_area_hi", "lead_narea",
+               "lead_narea_lo", "lead_narea_hi", "n_boot_valid", "sense", "xc_lag_s", "xc_lag_lo_s", "xc_lag_hi_s",
+               "xc_r", "xc_null_r", "xc_above_null", "xc_at_edge", "xc_raw_lag_s", "xc_raw_r", "area_delay",
+               "lead_area_delay", "delay_alpha", "delay_beta", "t_peak_per_s", "t_peak_abd_s", "control_note", "note")
+ARRAY_KEYS = ("x_median", "y_mean", "fly_ids", "fly_x", "fly_y", "lead_area_reps", "lead_narea_reps", "ell_center",
+              "ell_axes", "ell_angle", "xc_mean", "xc_lo", "xc_hi", "xc_null_mean", "xc_null_lo", "xc_null_hi",
+              "delay_x")
+_NAN = float("nan")
+
+
+def _ptp(a: np.ndarray) -> float:
+    a = np.asarray(a, float)
+    a = a[np.isfinite(a)]
+    return float(a.max() - a.min()) if a.size else _NAN
+
+
+def _t_peak(curve: np.ndarray, t: np.ndarray) -> float:
+    """Time of the largest absolute deviation from the base level within AREA_WIN_S (the sample excursion_sign reads)."""
+    d = _deviation(curve, t)
+    fin = np.isfinite(d)
+    if not fin.any():
+        return _NAN
+    return float(np.asarray(t, float)[window_frames(t, AREA_WIN_S)][int(np.argmax(np.where(fin, np.abs(d), -1.0)))])
+
+
+def _col_percentiles(a: np.ndarray, q) -> np.ndarray:
+    """Percentiles over axis 0 of the finite values; all-NaN columns give NaN, no warning."""
+    a = np.asarray(a, float)
+    if a.shape[0] == 0:
+        return np.full((len(q), *a.shape[1:]), _NAN)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        return np.nanpercentile(a, q, axis=0)
+
+
+def _peak_lags_s(lags: np.ndarray, reps: np.ndarray, fps: float) -> np.ndarray:
+    """Peak lag (s) of each replicate correlogram row; NaN for an all-NaN row."""
+    reps = np.asarray(reps, float)
+    fin = np.isfinite(reps)
+    k = np.argmax(np.where(fin, reps, -np.inf), axis=1)
+    return np.where(fin.any(axis=1), np.asarray(lags, float)[k] / fps, np.nan)
+
+
+def summarize_cell(x, y, flies, t, xc_obs, xc_null, lags, *, fps: float = 40.0, n_boot: int = N_BOOT,
+                   seed: int = 0) -> dict:
+    """Everything one cell reports: display curves, loop, lead + CI, ellipses, correlogram, delay control."""
+    x, y, t = np.asarray(x, float), np.asarray(y, float), np.asarray(t, float)
+    flies = np.asarray(flies)
+    xc_obs, xc_null, lags = np.asarray(xc_obs, float), np.asarray(xc_null, float), np.asarray(lags)
+    n, fly_ids = int(len(x)), np.unique(flies)
+    n_flies = int(len(fly_ids))
+    aw = window_frames(t, AREA_WIN_S)
+    out: dict = {k: _NAN for k in SCALAR_KEYS}
+    out.update(n_trials=n, n_flies=n_flies, powered=False, n_boot_valid=0, sense="", xc_above_null=False,
+               xc_at_edge=False, control_note="", note="")
+
+    # 1. display curves (every cell)
+    x_med, y_mean = pooled_median(x), pooled_mean(y)
+    s = excursion_sign(y_mean, t)
+    sc = s if np.isfinite(s) else 1.0
+    fly_x = np.array([pooled_median(x[flies == f]) for f in fly_ids]).reshape(n_flies, x.shape[1])
+    fly_y = np.array([pooled_mean(y[flies == f]) for f in fly_ids]).reshape(n_flies, y.shape[1])
+    xc_mean = pooled_mean(sc * xc_obs)
+    null_curves = np.array([pooled_mean(sc * xc_null[k]) for k in range(xc_null.shape[0])]).reshape(
+        xc_null.shape[0], xc_obs.shape[1])
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        null_mean = np.nanmean(null_curves, axis=0) if len(null_curves) else np.full(xc_obs.shape[1], _NAN)
+    null_lo, null_hi = _col_percentiles(null_curves, [2.5, 97.5])
+    n_l = xc_obs.shape[1]
+    out.update(x_median=x_med, y_mean=y_mean, fly_ids=fly_ids, fly_x=fly_x, fly_y=fly_y, xc_mean=xc_mean,
+               xc_null_mean=null_mean, xc_null_lo=null_lo, xc_null_hi=null_hi,
+               lead_area_reps=np.empty(0), lead_narea_reps=np.empty(0), ell_center=np.full((4, 2), _NAN),
+               ell_axes=np.full((4, 2), _NAN), ell_angle=np.full(4, _NAN), xc_lo=np.full(n_l, _NAN),
+               xc_hi=np.full(n_l, _NAN), delay_x=np.full(len(aw), _NAN))
+
+    # 2. underpowered cells stop here
+    if not floor_ok(n, n_flies):
+        out.update(control_note=CONTROL_NOTES["underpowered"], note=f"underpowered (n = {n} trials, {n_flies} flies)")
+        return out
+    out["powered"] = True
+
+    # 3. the loop and the lead
+    abd_dir = excursion_sign(x_med, t)
+    area = float(signed_area(x_med[aw], y_mean[aw]))
+    narea = float(normalized_area(x_med[aw], y_mean[aw]))
+    b = cell_bootstrap(x, y, flies, t=t, n_boot=n_boot, seed=seed, ellipse_times=ELLIPSE_TIMES_S)
+    la_reps, ln_reps = s * b["area"], s * b["narea"]
+    la_lo, la_hi, n_valid = ci_from_reps(la_reps)
+    ln_lo, ln_hi, _ = ci_from_reps(ln_reps)
+    pe_lo, pe_hi, _ = ci_from_reps(b["per_exc"])
+    per_dir_ok = bool((s > 0 and pe_lo > 0) or (s < 0 and pe_hi < 0))
+    ell = [ellipse_95(b["ellipse_pts"][:, k, :]) for k in range(len(ELLIPSE_TIMES_S))]
+    out.update(per_dir=s, abd_dir=abd_dir, area=area, narea=narea, lead_area=s * area, lead_narea=s * narea,
+               per_range_eu=_ptp(y_mean[aw]), abd_range_eu=_ptp(x_med[aw]), per_exc=float(excursion_integral(y_mean, t)),
+               per_exc_lo=pe_lo, per_exc_hi=pe_hi, lead_area_reps=la_reps, lead_narea_reps=ln_reps,
+               lead_area_lo=la_lo, lead_area_hi=la_hi, lead_narea_lo=ln_lo, lead_narea_hi=ln_hi,
+               n_boot_valid=int(n_valid), t_peak_per_s=_t_peak(y_mean, t), t_peak_abd_s=_t_peak(x_med, t),
+               sense=sense_label(la_lo, la_hi, per_dir_ok=per_dir_ok, abd_rises=not abd_dir < 0),
+               ell_center=np.array([e[0] for e in ell]), ell_axes=np.array([e[1] for e in ell]),
+               ell_angle=np.array([e[2] for e in ell]))
+
+    # 4. the lag, on the sign-corrected correlograms
+    lag_s, r, at_edge = peak_lag(lags, xc_mean, fps)
+    reps = fs.hier_bootstrap(sc * xc_obs, flies, n_boot=n_boot, seed=seed + 1)
+    lo_l, hi_l, _ = ci_from_reps(_peak_lags_s(lags, reps, fps))
+    xc_lo, xc_hi = _col_percentiles(reps, [2.5, 97.5])
+    pk = int(np.argmin(np.abs(np.asarray(lags, float) / fps - lag_s))) if np.isfinite(lag_s) else None
+    null_r = float(null_mean[pk]) if pk is not None else _NAN
+    above = bool(pk is not None and np.isfinite(r) and np.isfinite(null_hi[pk]) and r > null_hi[pk])
+    raw_lag, raw_r, _ = peak_lag(lags, pooled_mean(xc_obs), fps)
+    out.update(xc_lag_s=lag_s, xc_r=r, xc_at_edge=bool(at_edge), xc_lag_lo_s=lo_l, xc_lag_hi_s=hi_l, xc_lo=xc_lo,
+               xc_hi=xc_hi, xc_null_r=null_r, xc_above_null=above, xc_raw_lag_s=raw_lag, xc_raw_r=raw_r)
+
+    # 5. the filter-only control
+    if not (np.isfinite(r) and r > 0):
+        out["control_note"] = CONTROL_NOTES["no_peak"]
+    elif at_edge:
+        out["control_note"] = CONTROL_NOTES["edge"]
+    else:
+        dx, alpha, beta = delay_control(x_med, y_mean, aw, int(round(lag_s * fps)))
+        ad = float(signed_area(dx, y_mean[aw]))
+        out.update(delay_x=dx, area_delay=ad, lead_area_delay=s * ad, delay_alpha=alpha, delay_beta=beta)
+    return out

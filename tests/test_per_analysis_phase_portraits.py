@@ -363,3 +363,94 @@ def test_plan_contrasts_kinds_units_and_tables():
     assert cs3["3oct_july_trained_vs_control"].unit == "batch" and cs3["odor10sp_trained_vs_control"].unit == "fly"
     assert {"3oct_july_vs_odor10sp", *(f"3oct_july_vs_sensitivity_{s}" for s in sets)} <= set(cs3)
     assert sum(c.table == "tests" for c in cs3.values()) == 25 and all(cs3[k] == cs[k] for k in cs)
+
+
+# ---------------------------------------------------------------------------
+# Task 5: summarize_cell
+# ---------------------------------------------------------------------------
+
+def cell_inputs(n_flies, n_trials, lag_s, seed, **kw):
+    """Synthetic flies over the store window, their per-trial correlograms and a zero null of 3 draws."""
+    X, Y, F = synth_flies(n_flies, n_trials, lag_s, seed, **kw)
+    aw = pp.window_frames(TS, pp.AREA_WIN_S)
+    lags, xc = pp.trial_xcorr(Y[:, aw], X[:, aw], 120)
+    return X, Y, F, xc, np.zeros((3, *xc.shape)), lags
+
+def test_summarize_cell_recovers_the_lag_and_the_pure_delay_loop():
+    X, Y, F, xc, null, lags = cell_inputs(12, 10, 0.2, seed=5)
+    s = pp.summarize_cell(X, Y, F, TS, xc, null, lags, n_boot=300, seed=1)
+    assert s["powered"] is True and (s["n_trials"], s["n_flies"]) == (120, 12)
+    assert s["per_dir"] == 1 and s["abd_dir"] == 1 and s["per_exc_lo"] > 0
+    assert s["lead_area"] < 0 and s["lead_area_hi"] < 0 and s["sense"] == "PER leads"
+    assert s["lead_area"] == pytest.approx(s["area"]) and s["lead_narea"] == pytest.approx(s["narea"])
+    assert abs(s["xc_lag_s"] - 0.2) <= 0.025 and s["xc_at_edge"] is False and s["xc_r"] > 0.5
+    assert s["xc_lag_lo_s"] <= s["xc_lag_s"] <= s["xc_lag_hi_s"] and s["xc_above_null"] is True
+    assert (s["xc_raw_lag_s"], s["xc_raw_r"]) == pytest.approx((s["xc_lag_s"], s["xc_r"]))   # s = +1: raw = corrected
+    assert s["control_note"] == "" and s["delay_beta"] > 0
+    assert 0.8 < s["area_delay"] / s["area"] < 1.25          # a pure delay draws this loop
+    aw = pp.window_frames(TS, pp.AREA_WIN_S)
+    assert s["per_range_eu"] == pytest.approx(np.ptp(s["y_mean"][aw]))
+    assert s["abd_range_eu"] == pytest.approx(np.ptp(s["x_median"][aw]))
+    assert s["ell_center"].shape == (4, 2) and np.isfinite(s["ell_axes"]).all()
+
+def test_summarize_cell_underpowered_or_empty_keeps_only_display_curves():
+    X, Y, F, xc, null, lags = cell_inputs(7, 10, 0.2, seed=3)           # 70 trials, 7 flies < 8
+    s = pp.summarize_cell(X, Y, F, TS, xc, null, lags, n_boot=50, seed=0)
+    assert set(s) == set(pp.SCALAR_KEYS) | set(pp.ARRAY_KEYS)
+    assert s["powered"] is False and s["note"] == "underpowered (n = 70 trials, 7 flies)" and s["sense"] == ""
+    assert all(np.isnan(s[k]) for k in ("area", "lead_area", "lead_area_lo", "lead_area_hi", "lead_narea", "per_dir",
+                                         "per_range_eu", "abd_range_eu", "xc_lag_s", "xc_r", "xc_raw_r", "area_delay"))
+    assert s["control_note"] == pp.CONTROL_NOTES["underpowered"] and s["lead_area_reps"].shape == (0,)
+    assert np.isfinite(s["x_median"]).all() and s["fly_x"].shape == (7, TS.size)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        e = pp.summarize_cell(X[:0], Y[:0], F[:0], TS, xc[:0], null[:, :0], lags, n_boot=50, seed=0)
+    assert e["n_trials"] == 0 and np.isnan(e["x_median"]).all() and np.isnan(e["xc_mean"]).all()
+    assert e["note"] == "underpowered (n = 0 trials, 0 flies)"
+
+@pytest.mark.parametrize("case", ["edge", "negative"])
+def test_no_delay_control_without_an_interior_positive_peak(case):
+    X, Y, F, xc, null, lags = cell_inputs(10, 4, 0.2, seed=8)
+    shape = {"edge": np.linspace(-0.5, 0.5, lags.size),                     # rises to the +3 s edge
+             "negative": -0.5 + 0.3 * np.exp(-(lags / 40.0) ** 2)}[case]     # interior peak, r = -0.2
+    s = pp.summarize_cell(X, Y, F, TS, np.tile(shape, (len(F), 1)), null, lags, n_boot=50, seed=0)
+    assert s["powered"] is True and np.isfinite(s["area"])
+    assert np.isnan(s["area_delay"]) and np.isnan(s["delay_x"]).all()
+    assert s["control_note"] == pp.CONTROL_NOTES["edge" if case == "edge" else "no_peak"]
+    assert s["xc_at_edge"] is (case == "edge")
+
+def test_summarize_cell_display_curves_follow_the_median_and_mean_rule():          # F6
+    X, Y, F, xc, null, lags = cell_inputs(9, 3, 0.2, seed=4)
+    keep = ~((F == "f1") & (np.arange(len(F)) % 3 > 0))                    # fly f1 keeps 1 of its 3 trials
+    X, Y, F, xc, null = X[keep], Y[keep], F[keep], xc[keep], null[:, keep]
+    Y[F == "f1"] += 1.0                                                      # pooled mean != mean of fly means
+    s = pp.summarize_cell(X, Y, F, TS, xc, null, lags, n_boot=50, seed=0)
+    assert np.allclose(s["x_median"], np.median(X, 0)) and np.allclose(s["y_mean"], Y.mean(0))
+    flies = np.unique(F)
+    assert list(s["fly_ids"]) == list(flies)
+    assert np.allclose(s["fly_x"], [np.median(X[F == f], 0) for f in flies])
+    assert np.allclose(s["fly_y"], [Y[F == f].mean(0) for f in flies])
+    assert not np.allclose(s["y_mean"], np.mean([Y[F == f].mean(0) for f in flies], 0))
+    assert np.allclose(s["xc_mean"], np.nanmean(xc, 0), equal_nan=True) and np.allclose(s["xc_null_mean"], 0)
+    assert "x_mean" not in s
+
+def test_summarize_cell_area_uses_the_abdomen_median_not_the_mean():               # F6: an outlier trial
+    X, Y, F, xc, null, lags = cell_inputs(10, 6, 0.2, seed=9)
+    X[4] += 3.0 * (TS > 0.5)                                                   # one trial's abdomen jumps away
+    s = pp.summarize_cell(X, Y, F, TS, xc, null, lags, n_boot=50, seed=0)
+    aw = pp.window_frames(TS, pp.AREA_WIN_S)
+    med = pp.signed_area(np.nanmedian(X, 0)[aw], np.nanmean(Y, 0)[aw])
+    assert s["area"] == pytest.approx(med)
+    assert abs(s["area"] - pp.signed_area(np.nanmean(X, 0)[aw], np.nanmean(Y, 0)[aw])) > 0.1 * abs(med)
+
+@pytest.mark.parametrize("case", ["flat_per", "abdomen_falls"])
+def test_summarize_cell_reads_no_lead_without_a_per_direction_or_a_rising_abdomen(case):   # Review Focus 2
+    X, Y, F, xc, null, lags = cell_inputs(10, 6, 0.2, seed=13, amp_y=0.0 if case == "flat_per" else 1.0)
+    if case == "abdomen_falls":
+        X = 1.0 - X                                                            # the abdomen median falls
+    s = pp.summarize_cell(X, Y, F, TS, xc, null, lags, n_boot=100, seed=0)
+    assert s["powered"] is True
+    if case == "flat_per":
+        assert s["per_exc_lo"] < 0 < s["per_exc_hi"] and s["sense"] == "no consistent PER direction"
+    else:                                                      # without the guard this reads "abdomen leads"
+        assert s["abd_dir"] == -1 and s["per_dir"] == 1 and s["sense"] == "abdomen median falls: no lead read"
