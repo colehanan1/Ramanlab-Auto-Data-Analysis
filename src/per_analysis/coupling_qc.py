@@ -1,0 +1,338 @@
+"""Regression checks, QC counts and the QC figure of the shared coupling data layer (spec §8, §18).
+
+Every ``check_*`` returns dicts ``{"check", "expected", "observed", "passed", "gating", "detail"}``.
+Nothing here reads the raw data; the CLI (``scripts/analysis/per_coupling_data.py``) loads the inputs.
+"""
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from fbpipe.config import canon_fly_number
+
+from per_analysis import coupling_data as cd
+from per_analysis import fig_style as fs
+from per_analysis import tuck_data as td
+
+J_INDEX_FIELDS = ("eye_px", "odor_on_s", "odor_off_s", "fps", "distances_path", "geometry_dir")
+FLY_FLOOR, TRIAL_FLOOR = 8, 20
+TRACE_TOL = 1e-5
+TUCK_TOL_S = 0.5 / cd.FPS
+_J_ARRAYS = (("per_eu", "per"), ("abd_speed", "abdomen"), ("abd_dist", "abd_dist"))
+
+
+def _row(check, expected, observed, passed, gating=True, detail=""):
+    return {"check": check, "expected": expected, "observed": observed, "passed": bool(passed),
+            "gating": bool(gating), "detail": detail}
+
+
+def _head(items, n=20) -> str:
+    items = list(items)
+    more = f" (+{len(items) - n} more)" if len(items) > n else ""
+    return ", ".join(str(i) for i in items[:n]) + more
+
+
+def _same(a, b, tol=TRACE_TOL) -> bool:
+    a, b = np.asarray(a, float), np.asarray(b, float)
+    if a.shape != b.shape or not np.array_equal(np.isnan(a), np.isnan(b)):
+        return False
+    m = np.isfinite(a)
+    return bool(not m.any() or np.max(np.abs(a[m] - b[m])) <= tol)
+
+
+def _field_diff(field, ours_row, j_row):
+    """None when equal, else ``"<field> ours=… J=…"``; None also where ours cannot be compared."""
+    if field == "geometry_dir":
+        gp = ours_row.get("geometry_path")
+        if gp is None or (not isinstance(gp, str) and pd.isna(gp)):
+            return None
+        mine = str(Path(gp).parent)
+        theirs = str(Path(td.ABDOMEN_ROOT) / j_row["dataset"] / j_row["batch"] / "geometry"
+                     / Path(j_row["distances_path"]).parent.name)
+        return None if mine == theirs else f"{field} ours={mine} J={theirs}"
+    a, b = ours_row.get(field), j_row.get(field)
+    if field == "distances_path":
+        return None if str(a) == str(b) else f"{field} ours={a} J={b}"
+    a, b = float(a), float(b)
+    if np.isnan(a) and np.isnan(b):
+        return None
+    return None if abs(a - b) <= 1e-9 else f"{field} ours={a} J={b}"
+
+
+def check_j_identity(traces: dict, j_npz, *, ours: pd.DataFrame, j_index: pd.DataFrame, recompute=None) -> dict:
+    """A1: coupling traces equal J's stored npz, with stale J inputs told apart from real mismatches."""
+    z = np.load(Path(j_npz), allow_pickle=False)
+    j_keys = [str(k) for k in z["keys"]]
+    my_pos = {str(k): i for i, k in enumerate(traces["keys"])}
+    ours_rows = ours.drop_duplicates("trial_key").set_index("trial_key").to_dict("index")
+    j_rows = j_index.drop_duplicates("trial_key").set_index("trial_key").to_dict("index")
+    n_equal, stale, mism, missing, index_diffs = 0, [], [], [], []
+    for jp, key in enumerate(j_keys):
+        if key not in my_pos:
+            missing.append(key)
+            continue
+        if key in ours_rows and key in j_rows:
+            diffs = [d for f in J_INDEX_FIELDS if (d := _field_diff(f, ours_rows[key], j_rows[key])) is not None]
+            if diffs:
+                index_diffs.append(f"{key}: " + "; ".join(diffs))
+                continue
+        i = my_pos[key]
+        if all(_same(traces[m][i], z[j][jp]) for m, j in _J_ARRAYS):
+            n_equal += 1
+            continue
+        today = recompute({"trial_key": key, **j_rows[key]}) if (recompute is not None and key in j_rows) else None
+        if today is not None and all(_same(traces[m][i], t) for (m, _j), t in zip(_J_ARRAYS, today)):
+            stale.append(key)
+        else:
+            mism.append(key)
+    n = len(j_keys)
+    parts = []
+    if index_diffs:
+        parts.append("index: " + _head(index_diffs))
+    if mism:
+        parts.append("mismatched: " + _head(mism))
+    if missing:
+        parts.append("missing: " + _head(missing))
+    r = _row("A1 J identity", "every J key equal to the stored J npz (stale J inputs listed)",
+             f"{n_equal}/{n} equal to the stored J npz; {len(stale)} stale J input; {len(mism)} mismatched; "
+             f"{len(missing)} missing; {len(index_diffs)} index-field differences",
+             not (mism or missing or index_diffs), True, "; ".join(parts))
+    r["stale_keys"] = stale
+    return r
+
+
+def _fly_set(df) -> set:
+    return {(str(d).strip(), str(b).strip(), canon_fly_number(f))
+            for d, b, f in zip(df["dataset"], df["batch"], df["fly_number"])}
+
+
+def _fly_name(t) -> str:
+    return f"{t[0]}/{t[1]}/fly{t[2]}"
+
+
+def check_roster(rows: pd.DataFrame, roster_csv, *, unusable) -> list[dict]:
+    a6, x2 = "A6 3oct_july roster = roster.csv", "X2 ABDOMEN_UNUSABLE flies are in roster.csv"
+    path = Path(roster_csv)
+    if not path.exists():
+        why = f"roster file missing: {path}"
+        return [_row(a6, "fly sets equal", "no roster.csv", False, True, why),
+                _row(x2, "every listed fly in roster.csv", "no roster.csv", False, True, why)]
+    roster = _fly_set(pd.read_csv(path, dtype=str))
+    mine = _fly_set(rows) if len(rows) else set()
+    missing, extra = sorted(roster - mine), sorted(mine - roster)
+    out = [_row(a6, "fly sets equal", f"{len(mine)} flies; {len(missing)} missing, {len(extra)} extra",
+                not (missing or extra), True,
+                f"missing: {_head(map(_fly_name, missing))}; extra: {_head(map(_fly_name, extra))}")]
+    keys = {(d, b, canon_fly_number(f)) for d, b, f in unusable}
+    absent = sorted(keys - roster)
+    out.append(_row(x2, "every listed fly in roster.csv", f"{len(keys) - len(absent)}/{len(keys)} in roster.csv",
+                    not absent, True, "not in roster.csv: " + _head(map(_fly_name, absent)) if absent else ""))
+    return out
+
+
+def check_bend_sign(trials: pd.DataFrame) -> dict:
+    ab = trials[trials["has_abdomen"].fillna(False).astype(bool)]
+    s = ab["bend_sign"]
+    n_plus, n_minus, n_na = int((s == 1).sum()), int((s == -1).sum()), int(s.isna().sum())
+    flipped = ab[s == -1]
+    detail = ""
+    if len(flipped):
+        g = flipped.groupby(["cohort", "rig", "date"]).size()
+        detail = "; ".join(f"{c} rig {r} {d}: {n}" for (c, r, d), n in g.items())
+        detail += "; keys: " + _head(flipped["trial_key"])
+    return _row("X1 bend sign follows the body (+ = toward the proboscis)", "no trial with bend_sign = -1",
+                f"{n_plus} +1, {n_minus} -1, {n_na} undetermined of {len(ab)} trials with abdomen",
+                n_minus == 0, True, detail)
+
+
+def check_tip_frame(traces: dict) -> dict:
+    ap, dv, dist = (np.asarray(traces[k], float) for k in ("tip_ap", "tip_dv", "abd_dist"))
+    ok = np.isfinite(ap) & np.isfinite(dv) & np.isfinite(dist)
+    worst = float(np.max(np.abs(np.hypot(ap[ok], dv[ok]) - dist[ok]))) if ok.any() else 0.0
+    return _row("A4 tip frame", "max |hypot(tip_ap, tip_dv) - abd_dist| <= 1e-3", f"{worst:.2e} over {int(ok.sum())} samples",
+                worst <= 1e-3)
+
+
+def check_invariants(trials: pd.DataFrame, flagged: set) -> list[dict]:
+    flagged = {(d, b, canon_fly_number(f)) for d, b, f in flagged}
+    keys = [(str(d), str(b), canon_fly_number(f)) for d, b, f in zip(trials["dataset"], trials["batch"],
+                                                                     trials["fly_number"])]
+    n_flag = sum(k in flagged for k in keys)
+    light = trials["trial_label"].astype(str).str.lower().str.contains("lightonly", regex=False)
+    pair = trials["dataset"].astype(str).str.contains("Pair", regex=False)
+    eye = pd.to_numeric(trials["eye_px"], errors="coerce")
+    bad_eye = ~(eye > 0)
+    dup = trials["trial_key"].duplicated(keep=False)
+    return [
+        _row("A3 no flagged fly", "0 trials of flagged flies", f"{n_flag} trials", n_flag == 0),
+        _row("A3 no light-only trial", "0 light-only trials", f"{int(light.sum())} trials", not light.any()),
+        _row("A3 no Pair dataset", "0 Pair-dataset trials", f"{int(pair.sum())} trials", not pair.any()),
+        _row("A3 eye_px > 0", "every trial has eye_px > 0", f"{int(bad_eye.sum())} not", not bad_eye.any(),
+             True, _head(trials.loc[bad_eye, "trial_key"])),
+        _row("A3 trial_key unique", "no duplicate trial_key", f"{int(dup.sum())} duplicated rows", not dup.any(),
+             True, _head(trials.loc[dup, "trial_key"].unique())),
+    ]
+
+
+def check_counts(trials: pd.DataFrame, j2: pd.DataFrame, *, odor10sp_expected=(414, 46)) -> list[dict]:
+    o = trials[(trials["cohort"] == "odor10sp") & (trials["phase"] == "testing")]
+    got = (len(o), int(o["fly_id"].nunique()))
+    out = [_row("A2 Odor10sP trials / flies", f"{odor10sp_expected[0]} trials / {odor10sp_expected[1]} flies",
+                f"{got[0]} trials / {got[1]} flies", got == tuple(odor10sp_expected))]
+    s = trials[(trials["cohort"] == "sensitivity") & trials["has_abdomen"].fillna(False).astype(bool)]
+    j = j2[j2["dataset"].isin(cd.COHORTS["sensitivity"].datasets)]
+    diff = set(s["trial_key"]) ^ set(j["trial_key"])
+    out.append(_row("A2 Sensitivity trials with abdomen = J2", f"{len(j)} trials (J2)", f"{len(s)} trials",
+                    len(s) == len(j), True, f"key-set symmetric difference: {len(diff)}"))
+    out.append(_row("A2 Sensitivity flies with abdomen = J2", f"{j['fly_id'].nunique()} flies (J2)",
+                    f"{s['fly_id'].nunique()} flies", s["fly_id"].nunique() == j["fly_id"].nunique()))
+    return out
+
+
+def check_tucks(trials: pd.DataFrame, events: pd.DataFrame, clear_tucks: pd.DataFrame,
+                tuck_summary: pd.DataFrame) -> list[dict]:
+    universe = set(trials["trial_key"]) & set(tuck_summary["trial_key"])
+    ct = clear_tucks[clear_tucks["tuck"].astype(bool) & clear_tucks["trial_key"].isin(universe)]
+    ev = events[(events["kind"] == "tuck") & events["trial_key"].isin(universe)]
+    theirs = {k: np.sort(g["t_rel"].to_numpy(float)) for k, g in ct.groupby("trial_key")}
+    mine = {k: np.sort(g["onset_s"].to_numpy(float)) for k, g in ev.groupby("trial_key")}
+    bad = []
+    for k in sorted(set(theirs) | set(mine)):
+        a, b = mine.get(k, np.array([])), theirs.get(k, np.array([]))
+        if len(a) != len(b) or (len(a) and np.max(np.abs(a - b)) > TUCK_TOL_S):
+            bad.append(k)
+    r1 = _row("A2 tucks = clear_tucks.csv", f"{len(ct)} tucks, onsets within {TUCK_TOL_S:.4f} s",
+              f"{len(ev)} tucks; {len(bad)} trials differ", not bad, True, _head(bad))
+    m = trials[trials["trial_key"].isin(universe)].set_index("trial_key")["tuck_onset"].fillna(False).astype(bool)
+    s = tuck_summary.drop_duplicates("trial_key").set_index("trial_key")["tucked_onset"].astype(bool)
+    s = s.reindex(m.index)
+    diff = m.index[(m != s).to_numpy() | s.isna().to_numpy()]
+    r2 = _row("A2 tuck_onset = trial_tuck_summary.csv", "tuck_onset equal on every shared trial",
+              f"{len(diff)} of {len(m)} trials differ", len(diff) == 0, True, _head(diff))
+    return [r1, r2]
+
+
+def odor_duration_table(trials: pd.DataFrame) -> pd.DataFrame:
+    nominal = trials["cohort"].map(lambda c: cd.COHORTS[c].odor_s)
+    off = (pd.to_numeric(trials["odor_dur_s"], errors="coerce") - nominal).abs() > 0.5
+    g = trials.assign(_off=off).groupby(["cohort", "odor"], sort=False)
+    return g.agg(n_trials=("_off", "size"), n_off_nominal=("_off", "sum")).astype(int).reset_index()
+
+
+def day_window_table(meta: dict) -> pd.DataFrame:
+    parts = []
+    for name, c in meta.get("cohorts", {}).items():
+        d = pd.DataFrame(c.get("day_window") or [])
+        if len(d):
+            parts.append(d.assign(cohort=name))
+    if not parts:
+        return pd.DataFrame(columns=["cohort"])
+    out = pd.concat(parts, ignore_index=True)
+    return out[["cohort"] + [c for c in out.columns if c != "cohort"]]
+
+
+def _cell_counts(df: pd.DataFrame) -> dict:
+    ab = df[df["has_abdomen"].fillna(False).astype(bool)]
+    return dict(n_trials=len(df), n_flies=int(df["fly_id"].nunique()), n_trials_abdomen=len(ab),
+                n_flies_abdomen=int(ab["fly_id"].nunique()))
+
+
+def _underpowered(c: dict) -> bool:
+    return c["n_flies_abdomen"] < FLY_FLOOR or c["n_trials_abdomen"] < TRIAL_FLOOR
+
+
+def _odor_order(odors) -> list:
+    known = [o for o in cd.ODOR_LABELS if o in set(odors)]
+    return known + sorted(set(odors) - set(known))
+
+
+def qc_counts(trials: pd.DataFrame) -> pd.DataFrame:
+    rows = []
+    for (cohort, phase), g in trials.groupby(["cohort", "phase"], sort=False):
+        for odor in _odor_order(g["odor"].unique()):
+            h = g[g["odor"] == odor]
+            c = _cell_counts(h)
+            label = h["odor_label"].dropna().iloc[0] if "odor_label" in h and h["odor_label"].notna().any() \
+                else cd.ODOR_LABELS.get(odor, odor)
+            rows.append(dict(cohort=cohort, phase=phase, odor=odor, odor_label=label, **c,
+                             n_scored=int(h["score"].notna().sum()) if "score" in h else 0,
+                             underpowered=_underpowered(c)))
+    cols = ["cohort", "phase", "odor", "odor_label", "n_trials", "n_flies", "n_trials_abdomen",
+            "n_flies_abdomen", "n_scored", "underpowered"]
+    return pd.DataFrame(rows, columns=cols)
+
+
+def set_counts(trials: pd.DataFrame) -> pd.DataFrame:
+    rows = []
+    for which in cd.SENSITIVITY_SETS:
+        sub = trials[cd.sensitivity_set_mask(trials, which)]
+        for odor in [*_odor_order(sub["odor"].unique()), "all odors"]:
+            h = sub if odor == "all odors" else sub[sub["odor"] == odor]
+            c = _cell_counts(h)
+            rows.append(dict(set=which, odor=odor, **c, underpowered=_underpowered(c)))
+    return pd.DataFrame(rows, columns=["set", "odor", "n_trials", "n_flies", "n_trials_abdomen",
+                                       "n_flies_abdomen", "underpowered"])
+
+
+def qc_title(counts: pd.DataFrame) -> str:
+    k = int((~counts["underpowered"].astype(bool)).sum())
+    return (f"{k} of {len(counts)} cohort × phase × odor cells reach {FLY_FLOOR} flies and {TRIAL_FLOOR} "
+            "trials with abdomen tracking")
+
+
+def plot_qc(counts: pd.DataFrame, path) -> Path:
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.patches import Patch
+
+    cohorts = list(dict.fromkeys(counts["cohort"]))
+    phases = list(dict.fromkeys(counts["phase"]))
+    odors = _odor_order(counts["odor"].unique())
+    xmax = max(1.0, float(counts["n_trials"].max())) * 1.6
+    fig, axes = plt.subplots(len(cohorts), len(phases), figsize=(5.2 * len(phases) + 2.5, 0.55 * len(odors) * len(cohorts) + 3.4 * len(cohorts) / 2 + 2.4),
+                             squeeze=False, sharex=True)
+    for i, cohort in enumerate(cohorts):
+        base = fs.GROUP.get(cohort, fs.CATEGORICAL[0])
+        for j, phase in enumerate(phases):
+            ax = axes[i, j]
+            cell = counts[(counts["cohort"] == cohort) & (counts["phase"] == phase)].set_index("odor")
+            ax.set_title(f"{cd.COHORTS[cohort].label if cohort in cd.COHORTS else cohort} · {phase}",
+                         loc="left", fontsize=10.5, color=fs.TEXT, fontweight="bold")
+            if cell.empty:
+                ax.text(0.5, 0.5, "not in this cohort", ha="center", va="center", transform=ax.transAxes,
+                        color=fs.TEXT2, fontsize=fs.FONT_MIN)
+                ax.set_yticks([])
+                fs.style_axes(ax)
+                continue
+            for y, odor in enumerate(odors):
+                if odor not in cell.index:
+                    continue
+                r = cell.loc[odor]
+                low = bool(r["underpowered"])
+                col = fs.NULL if low else base
+                ax.barh(y, r["n_trials"], color=col, alpha=0.35, height=0.7)
+                ax.barh(y, r["n_trials_abdomen"], color=col, height=0.7)
+                txt = (f"underpowered (n = {int(r['n_trials_abdomen'])} trials, {int(r['n_flies_abdomen'])} flies)"
+                       if low else f"{int(r['n_trials_abdomen'])} trials (abdomen), {int(r['n_flies_abdomen'])} flies")
+                ax.text(r["n_trials"] + xmax * 0.01, y, txt, va="center", ha="left", fontsize=fs.FONT_MIN, color=fs.TEXT)
+            ax.set_yticks(range(len(odors)))
+            ax.set_yticklabels([cd.ODOR_LABELS.get(o, o) for o in odors] if j == 0 else [], fontsize=fs.FONT_MIN)
+            ax.invert_yaxis()
+            ax.set_xlim(0, xmax)
+            fs.style_axes(ax)
+            if i == len(cohorts) - 1:
+                ax.set_xlabel("trials", color=fs.TEXT2, fontsize=fs.FONT_MIN)
+    handles = [Patch(facecolor=fs.TEXT2, alpha=0.35, label="all trials"),
+               Patch(facecolor=fs.TEXT2, label="trials with abdomen tracking")]
+    axes[0, -1].legend(handles=handles, frameon=False, fontsize=fs.FONT_MIN, loc="lower right")
+    tot, tot_ab = int(counts["n_trials"].sum()), int(counts["n_trials_abdomen"].sum())
+    sub = (f"Bars: trials per cohort, phase and odor (light = all trials, solid = trials with abdomen tracking); grey = "
+           f"underpowered. Floor: at least {FLY_FLOOR} flies and {TRIAL_FLOOR} trials with abdomen tracking. "
+           f"Unflagged flies, no light-only or training trials; Sensitivity: day-window flies (09:40-16:20 first "
+           f"pre-test). n = {tot} trials, {tot_ab} with abdomen tracking.")
+    fs.figure_header(fig, qc_title(counts), sub)
+    fig.tight_layout(rect=(0, 0, 1, 0.88))
+    return fs.save(fig, path)
