@@ -288,3 +288,50 @@ def test_window_test_paired_within_fly():
     assert abs(r["diff_ms"] + 100) < 25 and r["diff_hi_ms"] < 0
     keep = ~((flies == "f0") & (win != "before"))       # f0 has no "during" events left
     assert ll.window_test(lags[keep], flies[keep], win[keep], n_boot=100, n_perm=100)["n_flies"] == 11
+
+
+def _sync_data(n_trials, rng, *, locked, n_flies=12):
+    rows_p, rows_m = [], []
+    for i in range(n_trials):
+        for b in (-5.0, 0.0):                            # shared coarse timing: two 1-s bins
+            tp = b + rng.uniform(0, 1)
+            tm = tp + rng.normal(0, 0.01) if locked else b + rng.uniform(0, 1)
+            rows_p.append((f"t{i}", f"f{i % n_flies}", tp, tp))
+            rows_m.append((f"t{i}", tm, tm, True))
+    return (pd.DataFrame(rows_p, columns=["trial_key", "fly_id", "onset_s", "onset_ref_s"]),
+            pd.DataFrame(rows_m, columns=["trial_key", "onset_s", "onset_ref_s", "fit_ok"]))
+
+
+def test_jitter_onsets_stay_in_their_bin():
+    x = np.array([-9.99, -0.2, 0.0, 0.7, 12.3])
+    j = ll.jitter_onsets(x, np.random.default_rng(0))
+    assert np.array_equal(np.floor(j), np.floor(x)) and not np.allclose(j, x)
+
+
+def test_jitter_null_detects_fine_synchrony():
+    r = ll.jitter_null(*_sync_data(60, np.random.default_rng(0), locked=True), n_jitter=300)
+    assert list(r) == ll.JITTER_KEYS and r["tested"] and not r["underpowered"] and (r["n_events"], r["n_flies"]) == (120, 12)
+    assert r["p_sync"] < 0.01 and r["obs_sync"] > r["null_sync_hi"]
+
+
+def test_jitter_null_underpowered_is_not_tested():               # Review Focus 3
+    for n_trials, n_flies in ((40, 5), (8, 8)):                   # 80 events from 5 flies; 16 events from 8 flies
+        r = ll.jitter_null(*_sync_data(n_trials, np.random.default_rng(3), locked=True, n_flies=n_flies), n_jitter=50)
+        assert r["underpowered"] and not r["tested"] and (r["n_events"], r["n_flies"]) == (2 * n_trials, n_flies)
+        assert np.isnan(r["p_sync"]) and np.isnan(r["obs_sync"]) and np.isnan(r["null_sync_hi"])
+
+
+def test_jitter_null_calibrated_under_coarse_comodulation():
+    rng = np.random.default_rng(1)
+    ps = [ll.jitter_null(*_sync_data(40, rng, locked=False), n_jitter=200, seed=s)["p_sync"] for s in range(100)]
+    assert np.mean(np.array(ps) < 0.05) <= 0.10
+
+
+def test_jitter_null_observed_matches_pair_events():
+    per, mv = _sync_data(30, np.random.default_rng(2), locked=True)
+    mv.loc[::4, "fit_ok"] = False
+    ev = pd.concat([per.assign(kind="tuck", fit_ok=True), mv.assign(kind="abd_move")], ignore_index=True)
+    ev = ev.assign(direction=None, window="before", event_id=np.arange(len(ev)))
+    p = ll.pair_events(ev)
+    want = np.mean(p.kept & (p.lag_s.abs() <= ll.SYNC_S))
+    assert ll.jitter_null(per, mv, n_jitter=50)["obs_sync"] == pytest.approx(want)

@@ -383,3 +383,91 @@ def window_test(lags_s, flies, windows, *, before=("before",), during=("onset_0_
     out["p_signflip"] = fs.fly_sign_flip(d, both, n_perm=n_perm, seed=seed)
     out["tested"] = True
     return out
+
+
+# --------------------------------------------------------------------------- interval-jitter null (A)
+JITTER_BIN_S = 1.0
+SYNC_S = 0.1
+N_JITTER = 1000
+JITTER_KEYS = ["n_events", "n_flies", "underpowered", "tested", "obs_sync", "null_sync_mean", "null_sync_lo",
+               "null_sync_hi", "p_sync", "obs_median_ms", "null_median_lo_ms", "null_median_hi_ms"]
+
+
+def jitter_onsets(onsets_s: np.ndarray, rng: np.random.Generator, *, bin_s: float = JITTER_BIN_S) -> np.ndarray:
+    """Interval jitter: each onset moves uniformly within its own bin ``[floor(t/bin)*bin, +bin)``.
+    Bins are aligned to odor onset (time 0), so locking to the odor survives at ``bin_s`` resolution."""
+    t = np.asarray(onsets_s, float)
+    return np.floor(t / bin_s) * bin_s + rng.uniform(0.0, bin_s, size=t.shape)
+
+
+def _paired_lags(x_det, x_ref, trial_idx, abd_det, abd_ref, abd_ok, abd_trial, tol_s):
+    """Pair-events rule on one long time axis (trial i laid at ``i * 1e6`` s): nearest abdomen detector
+    onset within ``tol_s`` (tie -> earlier), kept only when that abdomen fit is ok.
+    Returns ``lag = abd_ref - x_ref`` (NaN where not kept). ``abd_*`` are sorted by ``abd_trial, abd_det``."""
+    lag = np.full(len(x_det), np.nan)
+    if not len(abd_det):
+        return lag
+    off_x = x_det + trial_idx * 1e6
+    off_a = abd_det + abd_trial * 1e6
+    i = np.searchsorted(off_a, off_x)                    # first abdomen onset >= x
+    lo = np.clip(i - 1, 0, len(off_a) - 1)
+    hi = np.clip(i, 0, len(off_a) - 1)
+    d_lo = np.abs(off_x - off_a[lo])
+    d_hi = np.abs(off_a[hi] - off_x)
+    pick = np.where(d_lo <= d_hi, lo, hi)                # tie -> earlier
+    d = np.minimum(d_lo, d_hi)
+    keep = (d <= tol_s + 1e-9) & (abd_trial[pick] == trial_idx) & abd_ok[pick]
+    lag[keep] = abd_ref[pick][keep] - x_ref[keep]
+    return lag
+
+
+def jitter_null(per: pd.DataFrame, moves: pd.DataFrame, *, n_jitter: int = N_JITTER,
+                bin_s: float = JITTER_BIN_S, tol_s: float = PAIR_TOL_S, sync_s: float = SYNC_S, seed: int = 0,
+                min_flies: int = MIN_FLIES, min_n: int = MIN_EVENTS) -> dict:
+    """Is fine (<= ``sync_s``) synchrony between PER and abdomen onsets above what shared coarse timing
+    gives? Observed share vs. a null that jitters each PER onset within its ``bin_s`` bin.
+    A cell below the floor makes no draws and returns NaN everywhere (so ``fs.holm`` skips it)."""
+    n_events = int(len(per))
+    n_flies = int(per["fly_id"].nunique()) if n_events else 0
+    out = dict.fromkeys(JITTER_KEYS, np.nan)
+    out.update(n_events=n_events, n_flies=n_flies)
+    if n_flies < min_flies or n_events < min_n:
+        out.update(underpowered=True, tested=False)
+        return out
+    out.update(underpowered=False, tested=True)
+
+    keys = pd.unique(pd.concat([per["trial_key"], moves["trial_key"]], ignore_index=True))
+    code = {k: i for i, k in enumerate(keys)}
+    p_trial = per["trial_key"].map(code).to_numpy(float)
+    p_det = per["onset_s"].to_numpy(float)
+    p_ref = per["onset_ref_s"].to_numpy(float)
+    mv = moves.assign(_tr=moves["trial_key"].map(code)).sort_values(["_tr", "onset_s"], kind="stable")
+    a_det = mv["onset_s"].to_numpy(float)
+    a_ref = mv["onset_ref_s"].to_numpy(float)
+    a_ok = mv["fit_ok"].to_numpy(bool)
+    a_tr = mv["_tr"].to_numpy(float)
+
+    def stats(lag):
+        kept = np.isfinite(lag)
+        sync = float(np.mean(kept & (np.abs(np.where(kept, lag, 0.0)) <= sync_s + 1e-9)))
+        med = float(np.median(lag[kept]) * 1000.0) if kept.any() else np.nan
+        return sync, med
+
+    obs_sync, obs_med = stats(_paired_lags(p_det, p_ref, p_trial, a_det, a_ref, a_ok, a_tr, tol_s))
+    rng = np.random.default_rng(seed)
+    null_sync = np.empty(n_jitter)
+    null_med = np.empty(n_jitter)
+    for b in range(n_jitter):
+        delta = jitter_onsets(p_det, rng, bin_s=bin_s) - p_det
+        null_sync[b], null_med[b] = stats(
+            _paired_lags(p_det + delta, p_ref + delta, p_trial, a_det, a_ref, a_ok, a_tr, tol_s))
+    # lag = abd_ref - (per_ref + delta): p_ref + delta is passed as x_ref above
+    sync_lo, sync_hi = np.percentile(null_sync, [2.5, 97.5])
+    if np.isfinite(null_med).any():
+        med_lo, med_hi = np.nanpercentile(null_med, [2.5, 97.5])
+    else:
+        med_lo = med_hi = np.nan
+    out.update(obs_sync=obs_sync, null_sync_mean=float(null_sync.mean()), null_sync_lo=float(sync_lo),
+               null_sync_hi=float(sync_hi), p_sync=float((1 + np.sum(null_sync >= obs_sync)) / (1 + n_jitter)),
+               obs_median_ms=obs_med, null_median_lo_ms=float(med_lo), null_median_hi_ms=float(med_hi))
+    return out
