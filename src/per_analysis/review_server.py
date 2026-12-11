@@ -5,15 +5,14 @@ the clips can seek, and writes each verdict straight into ``tuck_review.csv``.
 """
 from __future__ import annotations
 
-import json
-import mimetypes
 import os
 import tempfile
 import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pandas as pd
+
+from .local_http import GuardedHandler, GuardedServer, HTTPError, safe_join
 
 VERDICTS = ("tuck", "not tuck", "unsure", "")
 _LOCK = threading.Lock()
@@ -46,62 +45,36 @@ def read_verdicts(csv: Path) -> dict:
     return out
 
 
-def make_server(root: Path, port: int = 8765, host: str = "127.0.0.1") -> ThreadingHTTPServer:
+def make_server(root: Path, port: int = 8765, host: str = "127.0.0.1") -> GuardedServer:
+    """Guarded server (local_http: Host allow-list, JSON + Origin + token on POST, safe paths)."""
     root = Path(root).resolve()
     csv = root / "tuck_review.csv"
 
-    class Handler(BaseHTTPRequestHandler):
-        def log_message(self, *a):          # quiet
-            pass
-
-        def _send(self, code: int, body: bytes, ctype: str = "text/plain; charset=utf-8", extra=None):
-            self.send_response(code)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
-            for k, v in (extra or {}).items():
-                self.send_header(k, v)
-            self.end_headers()
-            if self.command != "HEAD":
-                self.wfile.write(body)
-
-        def do_GET(self):
-            path = self.path.split("?", 1)[0]
+    class ReviewHandler(GuardedHandler):
+        def route_get(self, path: str, query: dict) -> None:
             if path == "/api/verdicts":
-                return self._send(200, json.dumps(read_verdicts(csv)).encode(), "application/json")
-            rel = "tuck_review.html" if path in ("", "/") else path.lstrip("/")
-            f = (root / rel).resolve()
-            if root not in f.parents and f != root:
-                return self._send(403, b"forbidden")
+                return self.send_json(200, read_verdicts(csv))
+            if path in ("", "/"):
+                page = root / "tuck_review.html"
+                if not page.is_file():
+                    raise HTTPError(404, "not found")
+                return self.send_html(page.read_bytes())
+            f = safe_join(root, path)
+            if f is None:
+                raise HTTPError(403, "forbidden")
             if not f.is_file():
-                return self._send(404, b"not found")
-            ctype = mimetypes.guess_type(f.name)[0] or "application/octet-stream"
-            size = f.stat().st_size
-            rng = self.headers.get("Range")
-            if rng and rng.startswith("bytes="):
-                a, _, b = rng[6:].split(",")[0].partition("-")
-                start = int(a) if a else max(0, size - int(b))
-                end = min(size - 1, int(b)) if (a and b) else size - 1
-                if start >= size or start > end:
-                    return self._send(416, b"", extra={"Content-Range": f"bytes */{size}"})
-                with open(f, "rb") as fh:
-                    fh.seek(start)
-                    body = fh.read(end - start + 1)
-                return self._send(206, body, ctype, {"Content-Range": f"bytes {start}-{end}/{size}",
-                                                     "Accept-Ranges": "bytes"})
-            return self._send(200, f.read_bytes(), ctype, {"Accept-Ranges": "bytes"})
+                raise HTTPError(404, "not found")
+            if f.suffix.lower() == ".html":
+                return self.send_html(f.read_bytes())
+            return self.send_file(f)
 
-        do_HEAD = do_GET
-
-        def do_POST(self):
-            if self.path != "/api/verdict":
-                return self._send(404, b"not found")
+        def route_post(self, path: str, body: dict) -> None:
+            if path != "/api/verdict":
+                raise HTTPError(404, "not found")
             try:
-                n = int(self.headers.get("Content-Length", 0))
-                msg = json.loads(self.rfile.read(n) or b"{}")
-                save_verdict(csv, int(msg["item"]), str(msg.get("verdict", "")), str(msg.get("comment", "")))
+                save_verdict(csv, int(body["item"]), str(body.get("verdict", "")), str(body.get("comment", "")))
             except (ValueError, KeyError, TypeError) as e:
-                return self._send(400, str(e).encode())
-            return self._send(200, b"ok")
+                raise HTTPError(400, str(e)) from e
+            self.send_json(200, "ok")
 
-    return ThreadingHTTPServer((host, port), Handler)
+    return GuardedServer((host, port), ReviewHandler)
