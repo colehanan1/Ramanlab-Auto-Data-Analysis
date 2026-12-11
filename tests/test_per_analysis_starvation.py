@@ -5,8 +5,10 @@ import yaml
 from scipy import stats
 
 import _coupling_fixtures as fx
+from per_analysis import coupling_data as cd
+from per_analysis import fly_stats as fs
 from per_analysis import starvation as sv
-from _starvation_fixtures import make_layer, make_roster
+from _starvation_fixtures import SERIES_ODORS, make_layer, make_roster
 
 
 def _series(**kw):
@@ -330,3 +332,120 @@ def test_level_table_pools_trials_and_greys_underpowered_levels():
     assert np.isnan(lt.loc[30, "lo"]) and np.isnan(lt.loc[30, "hi"])
     st = sv.session_table(pre, "x")
     assert st["unit"].is_unique and len(st) == pre["unit"].nunique() == 14
+
+
+
+
+def _batched(batch_sd=0.0, effect=10.0, seed=0):
+    rng = np.random.default_rng(seed)
+    rows = []
+    for b in range(8):                                                    # 4 trained, 4 control batches
+        g = "trained" if b < 4 else "control"
+        be = rng.normal(0, batch_sd)
+        rows += [(f"b{b}", f"b{b}f{f}", g, (effect if g == "trained" else 0.0) + be + rng.normal(0, 0.1))
+                 for f in range(3) for _ in range(5)]
+    b, f, g, v = map(np.array, zip(*rows))
+    return v, f, b, g
+
+
+def test_window_means_respect_bounds_and_coverage():
+    x = np.zeros((2, cd.N_FRAMES))
+    x[0, (cd.T >= 0) & (cd.T < 2)] = 4.0
+    x[1, (cd.T >= 10) & (cd.T < 30)] = np.nan
+    w = sv.window_means(x)
+    assert w.shape == (2, 5) and w[0].tolist() == [0.0, 4.0, 0.0, 0.0, 0.0]
+    assert np.isnan(w[1, 4]) and np.isfinite(w[1, :4]).all()
+
+
+def test_trace_curve_bins_smooths_and_uses_the_named_statistic():
+    x = np.zeros((3, cd.N_FRAMES))
+    x[0, 1000:1004] = 15.0                                                # one 0.1 s bin of one trial
+    t, mean = sv.trace_curve(x, "mean")
+    assert len(t) == 450 and t[0] == pytest.approx(-9.9625)
+    assert mean[250] == pytest.approx(1.0) and mean.sum() == pytest.approx(5.0)   # 15 / 3 over 5 bins
+    assert np.allclose(sv.trace_curve(x, "median")[1], 0.0)
+
+
+def test_presentation_sets_number_repeated_odors_and_name_the_trained_odor():
+    t = make_layer(with_3oct=True)["trials"]
+    o = t[t["cohort"] == "3oct_july"].reset_index(drop=True)
+    sets = sv.presentation_sets(o)
+    assert len(sets) == 9 and sets["all"].all()
+    assert sets["3-octonol-0.1 #1"].sum() == 43 and set(o.loc[sets["3-octonol-0.1 #1"], "trial_num"]) == {1}
+    assert set(o.loc[sets["3-octonol-0.1 #2"], "trial_num"]) == {8}
+    assert set(sv.t2_test_masks(o)) == set(sv.T2_TEST_SETS)
+    with pytest.raises(ValueError, match="3-octonol-0.1"):
+        sv.t2_test_masks(o.assign(odor="hexanol-0.1"))
+
+
+def test_batch_contrast_permutes_batches_not_flies():
+    v, f, b, g = _batched()
+    r = sv.batch_contrast(v, f, b, g, n_perm=2000, n_boot=200, n_perm_mdd=200, seed=0)
+    assert r["diff"] == pytest.approx(10.0, abs=0.1) and r["lo"] > 9.5 and r["powered"]
+    assert r["p"] > 0.01                                     # 70 batch assignments; a fly-level test gives ~1/2001
+    assert r["p"] == fs.fly_perm_test(v, b, g, n_perm=2000, seed=0)
+    assert r["n_distinct"] == 70
+    assert (r["n_batches_trained"], r["n_flies_trained"], r["n_trials_trained"]) == (4, 12, 60)
+
+
+def test_mdd_grows_with_batch_to_batch_variation():
+    v0, _, b0, g0 = _batched(batch_sd=0.0, effect=0.0)
+    v2, _, b2, g2 = _batched(batch_sd=2.0, effect=0.0)
+    a = sv.mdd_batch(v0, b0, g0, n_perm=500, seed=0)
+    c = sv.mdd_batch(v2, b2, g2, n_perm=500, seed=0)
+    assert 0 < a < c < np.inf
+
+
+def test_t3_odor_table_is_the_intersection_of_the_series_and_every_placed_group():
+    t = make_layer(with_3oct=True)["trials"]
+    ref = sv.series_set(t)
+    placed = {"odor10sp": t[t["cohort"] == "odor10sp"], "3oct_july": t[t["cohort"] == "3oct_july"]}
+    tab = sv.t3_odor_table(ref, placed).set_index("odor")
+    assert sorted(tab.index[tab["used"]]) == sorted(SERIES_ODORS) and int(tab["used"].sum()) == 7
+    assert tab.loc["isoamylacetate-1", ["in_series", "in_odor10sp", "in_3oct_july", "used"]].all()   # acv = IAA (F1)
+    assert tab.loc["paraffinoil-100", "in_odor10sp"] and not tab.loc["paraffinoil-100", "used"]
+    assert "acv" not in tab.index                                         # the layer's odor is canonical
+
+
+def test_placement_table_places_groups_next_to_the_24h_level():
+    s = _series()
+    ref = s[s["phase"] == "testing"].assign(m=0.25)
+    ref.loc[ref["level"] == 1, "m"] = 0.75
+    t = make_layer()["trials"]
+    o = t[t["cohort"] == "odor10sp"].assign(m=1.0)
+    odors = sorted(set(ref["odor"]))
+    p = sv.placement_table(ref, {"odor10sp": o}, odors=odors, measures=("m",), n_boot=50, seed=0)
+    a = p[p["odor"] == "all"]
+    lv = a[a["kind"] == "series_level"].set_index("x_hours")
+    assert lv.loc[24.0, "mean"] == pytest.approx(0.25) and lv.loc[1.0, "mean"] == pytest.approx(0.75)
+    assert not lv.loc[30.0, "powered"] and np.isnan(lv.loc[30.0, "lo"])
+    g = a[a["name"] == "odor10sp"].iloc[0]
+    assert g["x_hours"] == 24.0 and g["mean"] == pytest.approx(1.0) and g["n_trials"] == 16 * 8   # IAA twice
+    assert g["diff_vs_24h"] == pytest.approx(0.75)
+    assert g["diff_lo"] == pytest.approx(0.75) and g["diff_hi"] == pytest.approx(0.75)   # constant data
+    assert set(p["odors"]) == {";".join(odors)} and "paraffinoil-100" not in g["odors"]
+
+
+def test_placement_table_has_an_odor_stratum_and_all_pools_trials():
+    s = _series()
+    ref = s[s["phase"] == "testing"].assign(m=0.0)
+    t = make_layer()["trials"]
+    o = t[t["cohort"] == "odor10sp"]
+    o = o.assign(m=(o["odor"] == "isoamylacetate-1").astype(float))     # only the IAA trials score 1
+    odors = sorted(set(ref["odor"]))
+    p = sv.placement_table(ref, {"odor10sp": o}, odors=odors, measures=("m",), n_boot=50, seed=0)
+    assert set(p["odor"]) == set(odors) | {"all"}
+    for od in odors + ["all"]:
+        assert set(p.loc[p["odor"] == od, "name"]) == {"1 h", "6 h", "12 h", "18 h", "24 h", "30 h", "odor10sp"}
+    g = p[p["name"] == "odor10sp"].set_index("odor")
+    assert g.loc["all", "mean"] == pytest.approx(2 / 8) and g.loc["all", "n_trials"] == 128   # Σ/N, not a mean of odor means
+    assert g.loc["isoamylacetate-1", ["mean", "n_trials", "n_flies"]].tolist() == [1.0, 32, 16]
+    assert g.loc["hexanol-0.1", "n_trials"] == 16 and not g.loc["hexanol-0.1", "powered"]   # 16 trials < 20
+    assert g.loc["all", "powered"] and np.isnan(g.loc["hexanol-0.1", "diff_vs_24h"])
+    lv24 = p[p["name"] == "24 h"].set_index("odor")
+    assert lv24.loc["isoamylacetate-1", "n_trials"] == 16 and not lv24.loc["isoamylacetate-1", "powered"]
+    assert np.isnan(g.loc["isoamylacetate-1", "diff_vs_24h"])           # the 24 h cell is below the floor
+    assert set(g["composition"]) == {"7 odors, 8 trials per fly (IAA twice)"}
+    assert set(lv24["composition"]) == {"7 odors, 7 trials per fly (none repeated)"}
+    both = s[s["cohort"] == "sensitivity"]                               # pre-test + post-test: every odor twice
+    assert sv.odor_composition(both, odors) == "7 odors, 14 trials per fly (every odor twice)"

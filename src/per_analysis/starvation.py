@@ -501,3 +501,241 @@ def calibrate(*, n_sims: int, beta=0.0, confound=0.0, date_sd=1.0, n_perm=199, s
         rej["unstrat"] += b["p"] < 0.05
     return dict(beta=beta, confound=confound, date_sd=date_sd, n_sims=n_sims, n_perm=n_perm,
                 reject_stratified=rej["strat"] / n_sims, reject_unstratified=rej["unstrat"] / n_sims)
+
+
+# ------------------------------------------------------------------- T2: batch-confounded contrasts (3Oct July)
+
+T2_WINDOWS = (("before", -10.0, 0.0), ("0-2 s", 0.0, 2.0), ("2-5 s", 2.0, 5.0), ("5-10 s", 5.0, 10.0),
+              ("10-30 s", 10.0, 30.0))
+T2_SIGNALS = ("abd_speed", "abd_dist", "per_eu")
+# J11/J12: abdomen traces are the median across trials, PER the mean (pooled over trials, never per-fly averages).
+T2_STAT = {"abd_speed": "median", "abd_dist": "median", "per_eu": "mean"}
+OCT3_TRAINED_ODOR = "3-octonol-0.1"
+T2_TEST_SETS = ("all", "3-octonol-0.1 #1")      # all odors; the trained odor at its first post-training test
+T2_SIGNAL_PART = {"abd_speed": "abdomen", "abd_dist": "abdomen", "per_eu": "per"}   # F4
+
+PLACED: dict[str, tuple[float, str]] = {
+    "odor10sp": (24.0, "Odor10sP trained + control (Dec, new glue, 24 h, tested after training)"),
+    "odor10sp_control": (24.0, "Odor10sP control only (Dec, new glue, 24 h, tested after training)"),
+    **{f"sensitivity_{s}": (1.0, f"{cd.SENSITIVITY_SET_LABELS[s]} (Oct–Nov, new glue, 1 h)") for s in SETS},
+    "3oct_july": (27.0, "3Oct July (Jul, old glue, ~27 h, tested after training)"),
+}
+
+
+def window_means(trace: np.ndarray, windows=T2_WINDOWS) -> np.ndarray:
+    """``(n, len(windows))`` nanmean of each trial over each window ``[lo, hi)``; NaN where fewer than
+    ``MIN_FINITE`` of the window's frames are finite."""
+    x = np.asarray(trace, dtype=float)
+    out = np.full((x.shape[0], len(windows)), np.nan)
+    for j, (_, lo, hi) in enumerate(windows):
+        seg = x[:, (cd.T >= lo) & (cd.T < hi)]
+        fin = np.isfinite(seg)
+        ok = fin.mean(axis=1) >= MIN_FINITE
+        with np.errstate(invalid="ignore", divide="ignore"):
+            m = np.where(fin, seg, 0.0).sum(axis=1) / fin.sum(axis=1)
+        out[:, j] = np.where(ok, m, np.nan)
+    return out
+
+
+def trace_curve(x: np.ndarray, stat: str) -> tuple[np.ndarray, np.ndarray]:
+    """Cohort curve of ``(n_trials, N_FRAMES)`` traces: each trial in 0.1 s bins (4 frames, nanmean), then the
+    across-trial ``nanmedian`` (``"median"``) or ``nanmean`` (``"mean"``) per bin, then a centred 0.5 s running
+    mean (5 bins, ``min_periods=1``). Returns ``(bin centres, curve)``."""
+    if stat not in ("median", "mean"):
+        raise ValueError(f"stat must be 'median' or 'mean', not {stat!r}")
+    a = np.asarray(x, dtype=float)
+    t = cd.T.reshape(-1, 4).mean(1)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        b = np.nanmean(a.reshape(a.shape[0], -1, 4), axis=2)
+        c = np.nanmedian(b, axis=0) if stat == "median" else np.nanmean(b, axis=0)
+    return t, pd.Series(c).rolling(5, center=True, min_periods=1).mean().to_numpy()
+
+
+def presentation_sets(trials: pd.DataFrame) -> dict[str, np.ndarray]:
+    """``"all"`` plus ``f"{odor} #{k}"`` (k = rank of the trial among the fly's trials of that odor, by
+    ``trial_num``): boolean masks over ``trials``' rows, in order."""
+    t = trials.reset_index(drop=True)
+    k = t.sort_values("trial_num", kind="stable").groupby(["fly_id", "odor"])["trial_num"].cumcount() + 1
+    k = k.reindex(t.index).to_numpy()
+    odor = t["odor"].to_numpy()
+    out = {"all": np.ones(len(t), dtype=bool)}
+    for o in sorted(set(odor)):
+        for r in sorted(set(k[odor == o])):
+            out[f"{o} #{r}"] = (odor == o) & (k == r)
+    return out
+
+
+def t2_test_masks(trials: pd.DataFrame) -> dict[str, np.ndarray]:
+    """The ``T2_TEST_SETS`` entries of ``presentation_sets``; ``ValueError`` when the trained odor is absent."""
+    sets = presentation_sets(trials)
+    missing = [s for s in T2_TEST_SETS if s not in sets]
+    if missing:
+        raise ValueError(f"the trained odor {OCT3_TRAINED_ODOR!r} is not in these trials (odors found: "
+                         f"{sorted(set(trials['odor']))}); missing sets {missing}")
+    return {s: sets[s] for s in T2_TEST_SETS}
+
+
+def mdd_batch(values, batches, groups, *, n_perm: int = 2000, seed: int = 0, alpha: float = 0.05) -> float:
+    """Minimum detectable difference of the batch-level permutation test at these data's spread: the observed
+    trained - control difference is removed (each group centred on the pooled mean), then the smallest shift
+    ``d >= 0`` added to the trained trials for which the test gives p < ``alpha``. A true difference of that size is
+    detected about half the time. ``inf`` when 6 doublings of 10 x the pooled SD never reach significance."""
+    v = np.asarray(values, dtype=float)
+    g = np.asarray(groups).astype(str)
+    b = np.asarray(batches)
+    trained = g == "trained"
+    pooled = float(np.nanmean(v))
+    c = v.copy()
+    c[trained] -= float(np.nanmean(v[trained])) - pooled
+    c[~trained] -= float(np.nanmean(v[~trained])) - pooled
+
+    def sig(d: float) -> bool:
+        w = c.copy()
+        w[trained] += d
+        return fs.fly_perm_test(w, b, g, n_perm=n_perm, seed=seed) < alpha
+
+    sd = float(np.nanstd(v))
+    hi = 10.0 * (sd if sd > 0 else 1.0)
+    for _ in range(7):                                  # hi, then at most 6 doublings
+        if sig(hi):
+            break
+        hi *= 2.0
+    else:
+        return float("inf")
+    lo = 0.0
+    if sig(lo):
+        return 0.0
+    for _ in range(25):
+        mid = 0.5 * (lo + hi)
+        lo, hi = (lo, mid) if sig(mid) else (mid, hi)
+    return float(hi)
+
+
+def batch_contrast(values, flies, batches, groups, *, n_perm: int = 10000, n_boot: int = 2000,
+                   n_perm_mdd: int = 2000, seed: int = 0) -> dict:
+    """Trained vs control (3Oct July) when every folder is all-trained or all-control.
+
+    The batch is the permuted unit (``p``), because batch is nested in group: a fly-level permutation would treat
+    the batches' shared conditions as independent flies. The fly-bootstrap CI (``lo``, ``hi``) ignores batches and
+    can exclude 0 when the batch test does not; the batch test is the one that counts. ``mdd`` is the shift this
+    design would just call significant at these data's spread (``mdd_batch``): a true difference of that size is
+    detected about half the time. Below the floor (``MIN_FLIES`` flies and ``MIN_TRIALS`` trials per group) the
+    group means are given and ``p, lo, hi, mdd`` are NaN."""
+    v = np.asarray(values, dtype=float)
+    fin = np.isfinite(v)
+    v = v[fin]
+    f = np.asarray(flies)[fin]
+    b = np.asarray(batches)[fin]
+    g = np.asarray(groups).astype(str)[fin]
+    out: dict = {}
+    for name, key in (("trained", "t"), ("control", "c")):
+        m = g == name
+        n = int(m.sum())
+        out[f"n_trials_{name}"] = n
+        out[f"n_flies_{name}"] = int(len(set(f[m])))
+        out[f"n_batches_{name}"] = int(len(set(b[m])))
+        out[f"mean_{key}"] = float(v[m].sum() / n) if n else float("nan")
+        out[f"lo_{key}"], out[f"hi_{key}"] = (fs.hier_ci(v[m], f[m], n_boot=n_boot, seed=seed) if n
+                                              else (float("nan"), float("nan")))
+    out["diff"] = out["mean_t"] - out["mean_c"]
+    out["n_distinct"] = math.comb(out["n_batches_trained"] + out["n_batches_control"], out["n_batches_trained"])
+    out["powered"] = bool(all(out[f"n_flies_{n}"] >= MIN_FLIES and out[f"n_trials_{n}"] >= MIN_TRIALS
+                              for n in ("trained", "control")))
+    nan = float("nan")
+    if not out["powered"]:
+        out.update(p=nan, lo=nan, hi=nan, mdd=nan)
+        return out
+    out["p"] = fs.fly_perm_test(v, b, g, n_perm=n_perm, seed=seed)
+    d = (fs.hier_bootstrap(v[g == "trained"], f[g == "trained"], n_boot=n_boot, seed=seed)
+         - fs.hier_bootstrap(v[g == "control"], f[g == "control"], n_boot=n_boot, seed=seed + 1))
+    out["lo"], out["hi"] = (float(x) for x in np.nanpercentile(d, [2.5, 97.5]))
+    out["mdd"] = mdd_batch(v, b, g, n_perm=n_perm_mdd, seed=seed)
+    return out
+
+
+# ------------------------------------------------------------------------------------------- T3: placement
+
+
+def t3_odor_table(ref: pd.DataFrame, placed: dict[str, pd.DataFrame]) -> pd.DataFrame:
+    """Which odors each group has: ``odor, in_series, in_<name>`` per placed group, ``used`` (in the series and in
+    every placed group); sorted by odor."""
+    sets = {"series": set(ref["odor"])} | {n: set(d["odor"]) for n, d in placed.items()}
+    rows = []
+    for o in sorted(set().union(*sets.values())):
+        r = {"odor": o, "in_series": o in sets["series"]}
+        r.update({f"in_{n}": o in sets[n] for n in placed})
+        r["used"] = all(r[k] for k in r if k.startswith("in_"))
+        rows.append(r)
+    return pd.DataFrame(rows, columns=["odor", "in_series"] + [f"in_{n}" for n in placed] + ["used"])
+
+
+_TIMES = {2: "twice", 3: "3 times"}
+
+
+def odor_composition(rows: pd.DataFrame, odors) -> str:
+    """The protocol of one group within ``odors``, for captions (B5): ``"7 odors, 8 trials per fly (IAA twice)"``.
+    Per odor, k = the most trials any fly of ``rows`` has with it; trials per fly = sum of k."""
+    r = rows[rows["odor"].isin(list(odors))]
+    k = r.groupby(["odor", "fly_id"]).size().groupby("odor").max()
+    n_odors, total = int(len(k)), int(k.sum())
+    rep = [(o, int(c)) for o, c in k.items() if c >= 2]
+    if not rep:
+        note = "none repeated"
+    elif len(rep) == n_odors and len({c for _, c in rep}) == 1:
+        note = f"every odor {_TIMES.get(rep[0][1], f'{rep[0][1]} times')}"
+    else:
+        note = ", ".join(f"{cd.ODOR_LABELS.get(o, o)} {_TIMES.get(c, f'{c} times')}" for o, c in rep)
+    return f"{n_odors} odors, {total} trials per fly ({note})"
+
+
+def _cell(d: pd.DataFrame, measure: str, n_boot: int, seed: int):
+    x = pd.to_numeric(d[measure], errors="coerce").to_numpy(float)
+    fin = np.isfinite(x)
+    x, fl = x[fin], d["fly_id"].to_numpy()[fin]
+    nt, nf = len(x), int(len(set(fl)))
+    powered = bool(nf >= MIN_FLIES and nt >= MIN_TRIALS)
+    lo, hi = fs.hier_ci(x, fl, n_boot=n_boot, seed=seed) if powered else (np.nan, np.nan)
+    return dict(mean=float(x.sum() / nt) if nt else np.nan, lo=lo, hi=hi, n_trials=nt, n_flies=nf,
+                powered=powered), x, fl
+
+
+def placement_table(ref: pd.DataFrame, placed: dict[str, pd.DataFrame], *, odors, measures=T3_MEASURES,
+                    n_boot: int = 2000, seed: int = 0) -> pd.DataFrame:
+    """Where placed groups sit on the series' hours scale, odor by odor (descriptive: no p-values).
+
+    Odor is a stratum, so a group is compared with the 24 h level odor by odor; the ``all`` rows pool trials
+    (sum / N, never a mean of odor means), and their composition differs between cohorts (Odor10sP tests IAA twice,
+    3Oct July 3-octanol twice), which captions name (``composition``). An underpowered cell keeps its mean but has
+    no CI and no diff. The diff is the group's mean minus the 24 h level's in the same odor cell, with a CI from
+    independent fly bootstraps (group seed, 24 h level seed + 1)."""
+    odors = list(odors)
+    ref = ref[ref["odor"].isin(odors)]
+    placed = {n: d[d["odor"].isin(odors)] for n, d in placed.items()}
+    levels = sorted(set(ref["level"]))
+    comp = {f"{lv} h": odor_composition(ref[ref["level"] == lv], odors) for lv in levels}
+    comp.update({n: odor_composition(d, odors) for n, d in placed.items()})
+    cols = ["measure", "odor", "kind", "name", "label", "x_hours", "mean", "lo", "hi", "n_trials", "n_flies",
+            "powered", "diff_vs_24h", "diff_lo", "diff_hi", "odors", "composition"]
+    rows = []
+    for m in measures:
+        for stratum in odors + ["all"]:
+            sel = (lambda d: d) if stratum == "all" else (lambda d, s=stratum: d[d["odor"] == s])
+            ref_s = sel(ref)
+            base = None
+            if 24 in levels:
+                base = _cell(ref_s[ref_s["level"] == 24], m, n_boot, seed)
+            items = [("series_level", f"{lv} h", f"{lv} h", float(lv), ref_s[ref_s["level"] == lv]) for lv in levels]
+            items += [("placed", n, PLACED[n][1], PLACED[n][0], sel(d)) for n, d in placed.items()]
+            for kind, name, label, xh, d in items:
+                c, x, fl = _cell(d, m, n_boot, seed)
+                diff = dlo = dhi = np.nan
+                if kind == "placed" and base is not None and c["powered"] and base[0]["powered"]:
+                    diff = c["mean"] - base[0]["mean"]
+                    bd = (fs.hier_bootstrap(x, fl, n_boot=n_boot, seed=seed)
+                          - fs.hier_bootstrap(base[1], base[2], n_boot=n_boot, seed=seed + 1))
+                    dlo, dhi = (float(v) for v in np.nanpercentile(bd, [2.5, 97.5]))
+                rows.append(dict(measure=m, odor=stratum, kind=kind, name=name, label=label, x_hours=xh, **c,
+                                 diff_vs_24h=diff, diff_lo=dlo, diff_hi=dhi, odors=";".join(odors),
+                                 composition=comp[name]))
+    return pd.DataFrame(rows, columns=cols)
