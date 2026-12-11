@@ -140,3 +140,190 @@ def fit_reml(y, X, fly, batch=None, *, starts=None) -> dict:
                 R=float(v_fly / tot) if tot > 0 else np.nan,
                 gamma=tuple(float(x) for x in g), nll=float(best.fun),
                 converged=bool(best.success))
+
+
+# --------------------------------------------------------------------------
+# Task 2: resampling engine, simulator, known-R calibration
+# --------------------------------------------------------------------------
+DESIGN_COLUMNS = ("dataset", "batch_id", "fly_id", "phase", "trial_num", "trial_pos", "odor")
+
+
+def design_codes(df: pd.DataFrame) -> dict:
+    """Integer codes for the resampling engine.
+
+    ``strata`` is one stimulus presentation (batch, phase, trial number): a
+    batch's flies are filmed together, so they share odor and moment and fly
+    labels may only be exchanged inside it.  ``boot`` is the dataset, inside
+    which whole flies are redrawn.
+    """
+    strata = (df["batch_id"].astype(str) + "|" + df["phase"].astype(str) + "|"
+              + df["trial_num"].astype(str))
+    return dict(fly=pd.factorize(df["fly_id"])[0].astype(int),
+                batch=pd.factorize(df["batch_id"])[0].astype(int),
+                strata=pd.factorize(strata)[0].astype(int),
+                boot=pd.factorize(df["dataset"])[0].astype(int))
+
+
+def permuted_flies(fly: np.ndarray, strata: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+    """Shuffle fly labels among the rows of each stratum (vectorised)."""
+    fly = np.asarray(fly)
+    strata = np.asarray(strata)
+    base = np.argsort(strata, kind="stable")
+    shuf = np.lexsort((rng.random(len(fly)), strata))
+    out = np.empty_like(fly)
+    out[base] = fly[shuf]
+    return out
+
+
+def boot_rows(fly, batch, stratum, rng):
+    """Whole-fly bootstrap draw -> ``(rows, new_fly, new_batch)``.
+
+    Within each stratum value (dataset) as many flies are drawn, with
+    replacement, as the stratum holds.  A drawn fly keeps all its rows in their
+    original order and gets a new consecutive fly code.  The first copy of a fly
+    keeps its batch; every further copy goes to a fresh batch, so twins do not
+    masquerade as batch variance.  Trials within a fly are never resampled.
+    """
+    fly = np.asarray(fly)
+    stratum = np.asarray(stratum)
+    has_batch = batch is not None
+    if has_batch:
+        batch = np.asarray(batch)
+    flies = np.unique(fly)
+    first_row = np.array([np.flatnonzero(fly == f)[0] for f in flies])
+    fly_rows = {f: np.flatnonzero(fly == f) for f in flies}
+    next_batch = int(batch.max()) + 1 if has_batch else 0
+    rows_l, nf_l, nb_l = [], [], []
+    seen: set = set()
+    code = 0
+    for s in np.unique(stratum):
+        members = flies[stratum[first_row] == s]
+        drawn = rng.choice(members, size=len(members), replace=True)
+        for f in drawn:
+            r = fly_rows[f]
+            rows_l.append(r)
+            nf_l.append(np.full(len(r), code))
+            if has_batch:
+                if f in seen:
+                    nb_l.append(np.full(len(r), next_batch))
+                    next_batch += 1
+                else:
+                    nb_l.append(batch[r])
+            seen.add(f)
+            code += 1
+    rows = np.concatenate(rows_l)
+    nf = np.concatenate(nf_l)
+    nb = np.concatenate(nb_l) if has_batch else None
+    return rows, nf, nb
+
+
+def _nan_repeat(fit: dict) -> dict:
+    out = {k: fit[k] for k in ("R", "v_fly", "v_batch", "v_resid", "gamma")}
+    out.update(ci_lo=np.nan, ci_hi=np.nan, boot=[], null_median=np.nan, null_q95=np.nan,
+               p_perm=np.nan, cat_lo=[], cat_hi=[], n_boot=0, n_perm=0)
+    return out
+
+
+def repeatability(y, X, fly, batch, *, strata, boot_stratum, n_boot=1000, n_perm=999, seed=0) -> dict:
+    """Adjusted repeatability with a whole-fly bootstrap CI and a stratified
+    fly-label permutation null.  Permuted fits are fitted exactly like the
+    observed fit (same starts, no warm start), which keeps the test exact."""
+    y = np.asarray(y, dtype=float)
+    X = np.asarray(X, dtype=float)
+    fly = np.asarray(fly, dtype=int)
+    batch = None if batch is None else np.asarray(batch, dtype=int)
+    fit = fit_reml(y, X, fly, batch)
+    if not np.isfinite(fit["R"]):
+        return _nan_repeat(fit)
+    out = {k: fit[k] for k in ("R", "v_fly", "v_batch", "v_resid", "gamma")}
+    out.update(ci_lo=np.nan, ci_hi=np.nan, boot=[], null_median=np.nan, null_q95=np.nan,
+               p_perm=np.nan, cat_lo=[], cat_hi=[], n_boot=int(n_boot), n_perm=int(n_perm))
+    if n_boot > 0:
+        rng = np.random.default_rng([seed, 0])
+        boots = []
+        for _ in range(int(n_boot)):
+            rows, nf, nb = boot_rows(fly, batch, boot_stratum, rng)
+            f = fit_reml(y[rows], full_rank(X[rows]), nf, nb, starts=[fit["gamma"]])
+            boots.append(float(f["R"]))
+        out["boot"] = boots
+        if np.isfinite(boots).any():
+            out["ci_lo"], out["ci_hi"] = (float(v) for v in np.nanpercentile(boots, [2.5, 97.5]))
+    if n_perm > 0:
+        rng = np.random.default_rng([seed, 1])
+        k = int(fly.max()) + 1
+        perm_R, perm_means = [], []
+        for _ in range(int(n_perm)):
+            pf = permuted_flies(fly, strata, rng)
+            f = fit_reml(y, X, pf, batch)
+            perm_R.append(float(f["R"]))
+            m = np.bincount(pf, weights=y, minlength=k) / np.maximum(np.bincount(pf, minlength=k), 1)
+            perm_means.append(np.sort(m[np.bincount(pf, minlength=k) > 0])[::-1])
+        pr = np.asarray(perm_R)
+        ok = np.isfinite(pr)
+        out["p_perm"] = float((1 + np.sum(pr[ok] >= fit["R"] - 1e-12)) / (1 + ok.sum()))
+        if ok.any():
+            out["null_median"] = float(np.percentile(pr[ok], 50))
+            out["null_q95"] = float(np.percentile(pr[ok], 95))
+        pm = np.vstack(perm_means)
+        out["cat_lo"] = [float(v) for v in np.percentile(pm, 2.5, axis=0)]
+        out["cat_hi"] = [float(v) for v in np.percentile(pm, 97.5, axis=0)]
+    return out
+
+
+def make_design(n_batches: int, flies_per_batch: int, n_trials: int, *, n_odors: int = 8,
+                n_datasets: int = 1, seed: int = 0) -> pd.DataFrame:
+    """Synthetic session layout: batches round-robin over datasets, one odor order
+    per batch shared by its flies."""
+    rng = np.random.default_rng(seed)
+    rows = []
+    for i in range(n_batches):
+        ds = f"ds{i % n_datasets}"
+        bid = f"{ds}/b{i:02d}"
+        order = rng.permutation(n_odors)
+        for f in range(flies_per_batch):
+            for t in range(1, n_trials + 1):
+                rows.append((ds, bid, f"{bid}/fly{f + 1}", "testing", t, t,
+                             f"o{order[(t - 1) % n_odors]}"))
+    return pd.DataFrame(rows, columns=list(DESIGN_COLUMNS))
+
+
+def simulate_nested(design: pd.DataFrame, r: float, *, v_batch: float = 0.1, seed: int = 0,
+                    value: str = "y") -> pd.DataFrame:
+    """Copy of ``design`` with ``value`` = batch N(0, v_batch) + fly N(0, r) +
+    row N(0, 1 - r - v_batch); the true adjusted repeatability is ``r``."""
+    if r + v_batch >= 1:
+        raise ValueError("r + v_batch must be < 1")
+    rng = np.random.default_rng(seed)
+    out = design.copy()
+    b, bi = np.unique(out["batch_id"], return_inverse=True)
+    f, fi = np.unique(out["fly_id"], return_inverse=True)
+    ub = rng.normal(0, np.sqrt(v_batch), len(b))
+    uf = rng.normal(0, np.sqrt(r), len(f))
+    out[value] = ub[bi] + uf[fi] + rng.normal(0, np.sqrt(1 - r - v_batch), len(out))
+    return out
+
+
+def calibration_run(design, r, *, fixed, n_sims=100, n_boot_sims=50, n_boot=200, n_perm=19,
+                    seed=0) -> dict:
+    """Recovery of a known R: bias, bootstrap-CI coverage and permutation
+    rejection rate (the false-positive rate at r = 0, power above)."""
+    c = design_codes(design)
+    X = design_matrix(design, list(fixed))
+    est, cover, rej = [], [], []
+    for s in range(int(n_sims)):
+        y = simulate_nested(design, r, seed=seed + s)["y"].to_numpy()
+        nb = int(n_boot) if s < n_boot_sims else 0
+        res = repeatability(y, X, c["fly"], c["batch"], strata=c["strata"],
+                            boot_stratum=c["boot"], n_boot=nb, n_perm=n_perm, seed=seed + s)
+        est.append(res["R"])
+        if nb > 0 and np.isfinite(res["ci_lo"]):
+            cover.append(res["ci_lo"] <= r <= res["ci_hi"])
+        if np.isfinite(res["p_perm"]):
+            rej.append(res["p_perm"] <= 0.05)
+    est = np.asarray(est, dtype=float)
+    return dict(true_R=float(r), n_sims=int(n_sims), mean_R=float(np.nanmean(est)),
+                sd_R=float(np.nanstd(est, ddof=1)) if len(est) > 1 else float("nan"),
+                bias=float(np.nanmean(est) - r),
+                coverage=float(np.mean(cover)) if cover else float("nan"),
+                n_cov_sims=int(min(n_boot_sims, n_sims)),
+                reject_rate=float(np.mean(rej)) if rej else float("nan"), n_perm=int(n_perm))

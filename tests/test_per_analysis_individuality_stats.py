@@ -67,3 +67,104 @@ def test_design_matrix_drops_constant_and_collinear_columns():
                        "odor": np.repeat(list("abcdef"), 4), "dataset": np.repeat(list("xxxyyy"), 4)})
     X = st.design_matrix(df, ["trial_pos", "phase", "odor", "dataset"])
     assert (X[:, 0] == 1).all() and X.shape[1] == np.linalg.matrix_rank(X) == 7
+
+
+def _args(d, fixed=("trial_pos", "odor")):
+    c = st.design_codes(d)
+    return st.design_matrix(d, list(fixed)), c
+
+
+def test_make_design_shares_odor_order_within_batch():
+    d = st.make_design(5, 3, 8, n_datasets=2, seed=0)
+    assert len(d) == 120 and d["fly_id"].nunique() == 15 and list(d.columns) == list(st.DESIGN_COLUMNS)
+    assert d.groupby(["batch_id", "trial_num"])["odor"].nunique().max() == 1
+    assert d.groupby("batch_id")["dataset"].nunique().max() == 1 and d["dataset"].nunique() == 2
+
+
+def test_permuted_flies_only_moves_labels_inside_strata():
+    c = st.design_codes(st.make_design(6, 3, 8, seed=1))
+    out = st.permuted_flies(c["fly"], c["strata"], np.random.default_rng(0))
+    for s in np.unique(c["strata"]):
+        m = c["strata"] == s
+        assert sorted(out[m]) == sorted(c["fly"][m])
+    assert (out != c["fly"]).any()
+
+
+def test_boot_rows_keeps_whole_flies_and_moves_extra_copies_to_new_batches():
+    c = st.design_codes(st.make_design(6, 3, 8, n_datasets=2, seed=2))
+    fly, batch = c["fly"], c["batch"]
+    rows, nf, nb = st.boot_rows(fly, batch, c["boot"], np.random.default_rng(3))
+    assert len(np.unique(nf)) == len(np.unique(fly))
+    for k in np.unique(nf):
+        src = np.unique(fly[rows[nf == k]])
+        assert len(src) == 1 and (rows[nf == k] == np.flatnonzero(fly == src[0])).all()
+        assert len(np.unique(nb[nf == k])) == 1
+    for s in np.unique(c["boot"]):                          # each dataset keeps its fly count
+        assert len(np.unique(nf[c["boot"][rows] == s])) == len(np.unique(fly[c["boot"] == s]))
+    dup = False
+    for f in np.unique(fly[rows]):
+        ks = np.unique(nf[fly[rows] == f])
+        bs = [nb[nf == k][0] for k in ks]
+        assert len(set(bs)) == len(ks) and batch[fly == f][0] in bs   # twins never share a batch
+        dup |= len(ks) > 1
+    assert dup                                              # seed 3 does draw a fly twice
+
+
+@pytest.mark.parametrize("R", [0.0, 0.3, 0.6])
+def test_known_R_is_recovered(R):
+    d = st.make_design(16, 3, 9, seed=1)
+    X, c = _args(d)
+    est = [st.fit_reml(st.simulate_nested(d, R, v_batch=0.1, seed=s)["y"].to_numpy(), X, c["fly"], c["batch"])["R"]
+           for s in range(100)]
+    assert abs(np.mean(est) - R) <= 0.07
+
+
+def _p(d, R, s, n_perm=19):
+    X, c = _args(d)
+    y = st.simulate_nested(d, R, v_batch=0.1, seed=s)["y"].to_numpy()
+    return st.repeatability(y, X, c["fly"], c["batch"], strata=c["strata"], boot_stratum=c["boot"],
+                            n_boot=0, n_perm=n_perm, seed=s)["p_perm"]
+
+
+def test_permutation_false_positive_rate_at_R0():
+    d = st.make_design(10, 3, 6, seed=2)
+    assert 0.015 <= np.mean([_p(d, 0.0, s) <= 0.05 for s in range(200)]) <= 0.09
+
+
+def test_permutation_detects_R03():
+    d = st.make_design(16, 3, 9, seed=1)
+    assert np.mean([_p(d, 0.3, s) <= 0.05 for s in range(50)]) >= 0.9
+
+
+def test_fly_bootstrap_ci_coverage():
+    d = st.make_design(16, 3, 9, n_datasets=2, seed=1)
+    X, c = _args(d)
+    cover = []
+    for s in range(50):
+        y = st.simulate_nested(d, 0.3, v_batch=0.1, seed=500 + s)["y"].to_numpy()
+        r = st.repeatability(y, X, c["fly"], c["batch"], strata=c["strata"], boot_stratum=c["boot"],
+                             n_boot=100, n_perm=0, seed=s)
+        cover.append(r["ci_lo"] <= 0.3 <= r["ci_hi"])
+    assert np.mean(cover) >= 0.80                           # ~0.96 when twins get new batches, ~0.48 if not
+
+
+def test_repeatability_returns_null_summary_and_caterpillar_band():
+    d = st.make_design(8, 3, 8, seed=4)
+    X, c = _args(d)
+    y = st.simulate_nested(d, 0.5, seed=0)["y"].to_numpy()
+    r = st.repeatability(y, X, c["fly"], c["batch"], strata=c["strata"], boot_stratum=c["boot"],
+                         n_boot=50, n_perm=49, seed=0)
+    assert len(r["boot"]) == 50 and len(r["cat_lo"]) == len(r["cat_hi"]) == 24
+    assert (np.asarray(r["cat_lo"]) <= np.asarray(r["cat_hi"])).all()
+    assert 1 / 50 <= r["p_perm"] <= 1 and r["ci_lo"] < r["ci_hi"] and r["null_median"] <= r["null_q95"]
+    none = st.repeatability(y, X, c["fly"], c["batch"], strata=c["strata"], boot_stratum=c["boot"],
+                            n_boot=0, n_perm=0, seed=0)
+    assert np.isnan(none["ci_lo"]) and np.isnan(none["p_perm"]) and none["boot"] == [] and none["cat_lo"] == []
+
+
+def test_calibration_run_reports_bias_coverage_and_rejection():
+    out = st.calibration_run(st.make_design(8, 3, 6, seed=5), 0.3, fixed=["trial_pos", "odor"],
+                             n_sims=6, n_boot_sims=3, n_boot=20, n_perm=19, seed=0)
+    assert set(out) == {"true_R", "n_sims", "mean_R", "sd_R", "bias", "coverage", "n_cov_sims", "reject_rate", "n_perm"}
+    assert out["n_sims"] == 6 and out["n_cov_sims"] == 3 and 0.0 <= out["coverage"] <= 1.0
+    assert out["bias"] == pytest.approx(out["mean_R"] - 0.3)
