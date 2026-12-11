@@ -131,3 +131,98 @@ def test_level_counts_and_unit_table_tabulate_the_design():
     u = sv.unit_table(s).set_index("unit")
     assert len(u) == 14 and u.loc["IAA-Sensitivity-1-1|october_12_batch_2", "first_pretest"] == "17:26"
     assert not u.loc["IAA-Sensitivity-1-1|october_12_batch_2", "in_window"]
+
+
+from per_analysis import coupling_data as cd
+
+
+PRE = (cd.T >= -10) & (cd.T < 0)
+ODOR = (cd.T >= 0) & (cd.T < 10)
+
+
+def _tr(n=1):
+    return {s: np.zeros((n, cd.N_FRAMES), np.float32) for s in sv.TRACE_SIGNALS}
+
+
+def _tt(n=1, responded=True):
+    return pd.DataFrame(dict(trial_key=[f"k{i}" for i in range(n)], rest_per_eu=0.5, responded=responded,
+                             tuck_onset=False))
+
+
+def _ev(rows):
+    return pd.DataFrame(rows, columns=["trial_key", "kind", "onset_s"])
+
+
+def test_abdomen_pre_measures_known_answers():
+    tr = _tr()
+    tr["abd_moving"][0, np.flatnonzero(PRE)[:100]] = 1
+    tr["abd_speed"][0, PRE] = 2.0
+    tr["abd_speed"][0, ODOR] = 5.0
+    tr["abd_bend"][0, PRE] = np.linspace(0, 100, 400)
+    ev = _ev([("k0", "abd_move", s) for s in (-10.0, -9.5, -0.01, 0.0, -10.01, 12.0)])
+    m = sv.trial_measures(_tt(), tr, ev).iloc[0]
+    assert m["pre_frac_moving"] == pytest.approx(0.25)
+    assert m["pre_abd_speed"] == pytest.approx(2.0)
+    assert m["pre_moves_per_min"] == pytest.approx(18.0)                 # 3 onsets in [-10, 0), x 6
+    assert m["pre_bend_range"] == pytest.approx(90.0, abs=1e-3)
+    assert m["evoked_abd_change"] == pytest.approx(3.0)
+
+
+def test_measures_are_nan_below_half_coverage():
+    tr = _tr()
+    pre = np.flatnonzero(PRE)
+    for s in ("abd_speed", "abd_bend", "abd_moving"):
+        tr[s][0, pre[150:]] = np.nan                                      # 150 of 400 finite
+    tr["per_eu"][0, pre[:201]] = np.nan                                   # 199 of 400 finite
+    m = sv.trial_measures(_tt(), tr, _ev([])).iloc[0]
+    for k in ("pre_frac_moving", "pre_abd_speed", "pre_moves_per_min", "pre_bend_range", "evoked_abd_change",
+              "pre_per_path", "pre_ext_per_min"):
+        assert np.isnan(m[k]), k
+    assert m["abd_cov_pre"] == pytest.approx(0.375) and m["per_cov_pre"] == pytest.approx(0.4975)
+    assert m["ext_10s"] == 0.0 and m["rest_per_eu"] == 0.5 and m["responded"] == 1.0
+
+
+def test_proboscis_measures_known_answers():
+    tr = _tr()
+    tr["per_speed"][0, PRE] = 0.04
+    ev = _ev([("k0", "extension", s) for s in (-5.0, 0.0, 9.99, 10.0)])
+    m = sv.trial_measures(_tt(), tr, ev).iloc[0]
+    assert m["pre_per_path"] == pytest.approx(0.04, rel=1e-5)
+    assert m["pre_ext_per_min"] == pytest.approx(6.0)
+    assert m["ext_10s"] == 1.0
+
+
+def test_ext_10s_counts_only_the_first_10s_and_needs_coverage():
+    tr = _tr(2)
+    tr["per_eu"][1, ODOR] = np.nan
+    ev = _ev([("k0", "extension", 10.0), ("k1", "extension", 2.0)])
+    m = sv.trial_measures(_tt(2), tr, ev)
+    assert m["ext_10s"].iloc[0] == 0.0 and np.isnan(m["ext_10s"].iloc[1])
+
+
+def test_t3_measures_read_nothing_after_10s():
+    rng = np.random.default_rng(0)
+    tr = {s: rng.random((3, cd.N_FRAMES)).astype(np.float32) for s in sv.TRACE_SIGNALS}
+    ev = _ev([(f"k{i}", k, s) for i in range(3) for k in ("extension", "abd_move") for s in (-4.0, 1.0, 9.0)])
+    a = sv.trial_measures(_tt(3), tr, ev)
+    late = {s: v.copy() for s, v in tr.items()}
+    for v in late.values():
+        v[:, cd.T >= 10] = 1e6
+    ev2 = pd.concat([ev, _ev([(f"k{i}", k, 12.0) for i in range(3) for k in ("extension", "abd_move")])])
+    b = sv.trial_measures(_tt(3), late, ev2)
+    pd.testing.assert_frame_equal(a[list(sv.T3_MEASURES)], b[list(sv.T3_MEASURES)])
+    assert "responded" not in sv.T3_MEASURES and "ext_10s" in sv.T3_MEASURES and len(sv.T3_MEASURES) == 10
+    assert all(sv.MEASURE_INFO[k].end_s <= 10.0 for k in sv.T3_MEASURES)
+    assert [k for k in sv.MEASURES if sv.MEASURE_INFO[k].part == "abdomen"] == [
+        "pre_frac_moving", "pre_abd_speed", "pre_moves_per_min", "pre_bend_range", "evoked_abd_change"]
+
+
+def test_trial_measures_keep_row_order_pass_nan_scores_and_need_every_signal():
+    tr = _tr(2)
+    tr["abd_speed"][1, PRE] = 7.0
+    m = sv.trial_measures(_tt(2, responded=[True, None]), tr, _ev([]))
+    assert m["trial_key"].tolist() == ["k0", "k1"] and m["pre_abd_speed"].tolist() == [0.0, 7.0]
+    assert m["responded"].iloc[0] == 1.0 and np.isnan(m["responded"].iloc[1])
+    del tr["per_speed"]
+    with pytest.raises(KeyError, match="per_speed"):
+        sv.trial_measures(_tt(2), tr, _ev([]))

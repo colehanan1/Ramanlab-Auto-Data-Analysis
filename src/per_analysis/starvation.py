@@ -12,7 +12,10 @@ T1 has no confirmatory test (user decision D2): the series is shown in two clock
 from __future__ import annotations
 
 import re
+import warnings
+from typing import NamedTuple
 
+import numpy as np
 import pandas as pd
 
 from per_analysis import config, coupling_data as cd, fly_stats as fs, tuck_data as td  # noqa: F401
@@ -30,6 +33,48 @@ SET_COHORTS = ("sensitivity", SERIES_COHORT)
 ALL_HOURS_CHECK_PCT = 30.0
 # Ruling R4: T has no primary view (D2). This only orders rows and panels; it is the window every other branch uses.
 PRIMARY_VIEW = "day_window"
+
+PRE_S = (-10.0, 0.0)
+ODOR10_S = (0.0, 10.0)
+MIN_FINITE = 0.5
+TRACE_SIGNALS = ("abd_moving", "abd_speed", "abd_bend", "per_eu", "per_speed")
+
+
+class MeasureInfo(NamedTuple):
+    label: str
+    unit: str
+    end_s: float
+    noun: str
+    part: str
+
+
+MEASURE_INFO: dict[str, MeasureInfo] = {
+    "pre_frac_moving": MeasureInfo("abdomen moving, share of the 10 s before odor", "fraction", 0.0,
+                                   "the time the abdomen moves before odor", "abdomen"),
+    "pre_abd_speed": MeasureInfo("abdomen speed before odor", "deg/s", 0.0, "pre-odor abdomen speed", "abdomen"),
+    "pre_moves_per_min": MeasureInfo("abdomen movements before odor", "per min", 0.0,
+                                     "the rate of pre-odor abdomen movements", "abdomen"),
+    "pre_bend_range": MeasureInfo("abdomen bend range (5\u201395 %) before odor", "deg", 0.0,
+                                  "the pre-odor abdomen bend range", "abdomen"),
+    "rest_per_eu": MeasureInfo("resting proboscis position", "eye widths", 0.0,
+                               "the resting proboscis position", "per"),
+    "pre_per_path": MeasureInfo("proboscis path before odor", "eye widths/s", 0.0,
+                                "pre-odor proboscis movement", "per"),
+    "pre_ext_per_min": MeasureInfo("proboscis extensions before odor", "per min", 0.0,
+                                   "the rate of pre-odor proboscis extensions", "per"),
+    "evoked_abd_change": MeasureInfo("abdomen speed change, first 10 s of odor minus the 10 s before", "deg/s", 10.0,
+                                     "the odor-evoked abdomen speed change", "abdomen"),
+    "responded": MeasureInfo("PER response (production score \u2265 threshold)", "fraction of trials", float("inf"),
+                             "the PER response rate", "per"),
+    "tuck_onset": MeasureInfo("tuck starting 0\u20133 s after odor onset", "fraction of trials", 3.0,
+                              "the rate of onset tucks", "per"),
+    "ext_10s": MeasureInfo("extension starting in the first 10 s of odor", "fraction of trials", 10.0,
+                           "the rate of extensions in the first 10 s of odor", "per"),
+}
+MEASURES = tuple(MEASURE_INFO)
+T3_MEASURES = tuple(m for m in MEASURES if MEASURE_INFO[m].end_s <= 10.0)
+PRIMARY_MEASURE = "pre_frac_moving"
+PRIMARY_SETS = SETS
 
 
 def set_rows(series: pd.DataFrame, which: str) -> pd.DataFrame:
@@ -164,3 +209,62 @@ def unit_table(series: pd.DataFrame) -> pd.DataFrame:
             in_window=bool(g["in_window"].astype(bool).all()), n_flies=int(g["fly_id"].nunique())))
     return pd.DataFrame(rows, columns=["unit", "dataset", "session", "rig_folders", "level", "date",
                                        "first_pretest", "in_window", "n_flies"])
+
+
+def _count(events: pd.DataFrame, kind: str, lo: float, hi: float, keys: pd.Series) -> np.ndarray:
+    ev = events[(events["kind"] == kind) & (events["onset_s"] >= lo) & (events["onset_s"] < hi)]
+    return ev.groupby("trial_key").size().reindex(keys, fill_value=0).to_numpy(float)
+
+
+def trial_measures(trials: pd.DataFrame, traces: dict[str, np.ndarray], events: pd.DataFrame) -> pd.DataFrame:
+    """One row per trial (same order): ``trial_key``, the 11 ``MEASURES`` and the four window coverages.
+
+    Windows are half-open on ``cd.T``. An abdomen measure is NaN when its signal is finite on < ``MIN_FINITE`` of the
+    window's frames (Part O's rule); T3's measures read nothing after 10 s of odor.
+    """
+    missing = [s for s in TRACE_SIGNALS if s not in traces]
+    if missing:
+        raise KeyError(f"missing trace signal(s): {missing}")
+    pre = (cd.T >= PRE_S[0]) & (cd.T < PRE_S[1])
+    od = (cd.T >= ODOR10_S[0]) & (cd.T < ODOR10_S[1])
+    keys = trials["trial_key"]
+    n = len(trials)
+
+    def cov(sig: str, m: np.ndarray) -> np.ndarray:
+        return np.isfinite(traces[sig][:, m]).mean(axis=1)
+
+    def nanstat(fn, a: np.ndarray) -> np.ndarray:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            return fn(a, axis=1)
+
+    abd_cov_pre, abd_cov_od = cov("abd_speed", pre), cov("abd_speed", od)
+    bend_cov_pre = cov("abd_bend", pre)
+    per_cov_pre, per_cov_od = cov("per_eu", pre), cov("per_eu", od)
+    ok_abd_pre = abd_cov_pre >= MIN_FINITE
+    ok_per_pre = per_cov_pre >= MIN_FINITE
+
+    speed_pre = nanstat(np.nanmean, traces["abd_speed"][:, pre])
+    speed_od = nanstat(np.nanmean, traces["abd_speed"][:, od])
+    moving = np.where(np.isfinite(traces["abd_speed"][:, pre]), traces["abd_moving"][:, pre].astype(float), np.nan)
+    bend = traces["abd_bend"][:, pre].astype(float)
+    bend_rng = (nanstat(lambda a, axis: np.nanpercentile(a, 95, axis=axis), bend)
+                - nanstat(lambda a, axis: np.nanpercentile(a, 5, axis=axis), bend))
+
+    out = pd.DataFrame({"trial_key": keys.to_numpy()})
+    nan = np.full(n, np.nan)
+    out["pre_frac_moving"] = np.where(ok_abd_pre, nanstat(np.nanmean, moving), nan)
+    out["pre_abd_speed"] = np.where(ok_abd_pre, speed_pre, nan)
+    out["pre_moves_per_min"] = np.where(ok_abd_pre, _count(events, "abd_move", *PRE_S, keys) * 6.0, nan)
+    out["pre_bend_range"] = np.where(bend_cov_pre >= MIN_FINITE, bend_rng, nan)
+    out["rest_per_eu"] = trials["rest_per_eu"].astype(float).to_numpy()
+    out["pre_per_path"] = np.where(ok_per_pre, nanstat(np.nanmean, traces["per_speed"][:, pre]), nan)
+    out["pre_ext_per_min"] = np.where(ok_per_pre, _count(events, "extension", *PRE_S, keys) * 6.0, nan)
+    out["evoked_abd_change"] = np.where(ok_abd_pre & (abd_cov_od >= MIN_FINITE), speed_od - speed_pre, nan)
+    out["responded"] = trials["responded"].astype(float).to_numpy()
+    out["tuck_onset"] = trials["tuck_onset"].astype(float).to_numpy()
+    out["ext_10s"] = np.where(per_cov_od >= MIN_FINITE,
+                              (_count(events, "extension", *ODOR10_S, keys) > 0).astype(float), nan)
+    out["abd_cov_pre"], out["abd_cov_odor10"] = abd_cov_pre, abd_cov_od
+    out["per_cov_pre"], out["per_cov_odor10"] = per_cov_pre, per_cov_od
+    return out
