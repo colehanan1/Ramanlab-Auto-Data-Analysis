@@ -24,6 +24,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
 from per_analysis import config  # noqa: E402
@@ -51,8 +52,31 @@ def cmd_build(a) -> dict:
     return meta
 
 
+def part_a_reference(ev_a: pd.DataFrame, idx_a: pd.DataFrame, eye_table: pd.DataFrame) -> tuple:
+    """Part A's own view of each Odor10sP trial today, for A2's stale-input rule: ``(index rows, recompute)``.
+
+    ``ev_a, idx_a`` come from ``per_retractions._odor10sp_events()`` (the path that wrote clear_tucks.csv). The
+    rows carry the eye size Part A looks up (``td.eye_scale``); ``recompute(row)`` returns Part A's clear-tuck
+    onsets in s from odor onset, or None for a trial Part A does not index.
+    """
+    part_a = idx_a.assign(eye_px=[td.eye_scale(eye_table, d, b, f) for d, b, f in
+                                  zip(idx_a["dataset"], idx_a["batch"], idx_a["fly_number"])],
+                          distances_path=idx_a["distances_path"].astype(str))
+    tk = ev_a[ev_a["tuck"].astype(bool)] if len(ev_a) else ev_a
+    onsets = {k: np.sort((g["onset_s"] - g["odor_on_s"]).to_numpy(float)) for k, g in tk.groupby("trial_key")} \
+        if len(tk) else {}
+    known = set(part_a["trial_key"])
+
+    def recompute(row):
+        k = row["trial_key"]
+        return onsets.get(k, np.array([])) if k in known else None
+
+    return part_a[["trial_key", "eye_px", "odor_on_s", "fps", "distances_path"]], recompute
+
+
 def run_checks() -> list[dict]:
     from per_abdomen_odor_split import _j2_index, one_trial   # J's own code, scripts only
+    from per_retractions import _odor10sp_events             # Part A's own code (wrote clear_tucks.csv)
     built = _built()
     trials = cd.load_trials_all_hours(built)
     window = trials[trials["in_window"].astype(bool)]
@@ -69,8 +93,10 @@ def run_checks() -> list[dict]:
     out = [qc.check_j_identity(traces, data / "abdomen_odor_raw_windows.npz", ours=window, j_index=j2,
                                recompute=recompute)]
     out += qc.check_counts(window, j2)
+    ev_a, idx_a, _ = _odor10sp_events()
+    part_a, recompute_a = part_a_reference(ev_a, idx_a, td.eye_scale_table())
     out += qc.check_tucks(trials, events, pd.read_csv(data / "clear_tucks.csv"),
-                          pd.read_csv(data / "trial_tuck_summary.csv"))
+                          pd.read_csv(data / "trial_tuck_summary.csv"), part_a_index=part_a, recompute=recompute_a)
     out += qc.check_invariants(trials, flagged)
     out.append(qc.check_tip_frame(traces))
     out.append(qc.check_bend_sign(trials))

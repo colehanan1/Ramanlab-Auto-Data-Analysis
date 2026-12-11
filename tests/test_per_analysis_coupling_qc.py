@@ -124,6 +124,79 @@ def test_tuck_check_matches_onsets_trial_by_trial():
     assert not all(r["passed"] for r in qc.check_tucks(tr, ev.assign(onset_s=[1.2, -20.0, 5.0]), clear, summ))
 
 
+def _tuck_inputs(**part_a_over):
+    """clear_tucks.csv written with older eye sizes; ours and Part A's index rows read today's tables."""
+    clear = pd.DataFrame({"trial_key": ["f1/testing_1", "f2/testing_1"], "t_rel": [1.0, 5.0], "tuck": True,
+                          "eye_px": [50.0, 42.0], "odor_on_s": 30.0, "fps": 40.0,
+                          "distances_path": ["/p/f1_1", "/p/f2_1"]})
+    summ = pd.DataFrame({"trial_key": ["f1/testing_1", "f2/testing_1", "f3/testing_1"], "tucked_onset": [True, False, False]})
+    tr = pd.DataFrame({"trial_key": ["f1/testing_1", "f2/testing_1", "f3/testing_1"], "cohort": "odor10sp",
+                       "tuck_onset": [True, False, False], "eye_px": [44.0, 42.0, 40.0], "odor_on_s": 30.0,
+                       "fps": 40.0, "distances_path": ["/p/f1_1", "/p/f2_1", "/p/f3_1"]})
+    part_a = tr[["trial_key", "eye_px", "odor_on_s", "fps", "distances_path"]].assign(**part_a_over)
+    return clear, summ, tr, part_a
+
+
+def test_tuck_check_separates_stale_part_a_inputs_from_real_mismatches():
+    clear, summ, tr, part_a = _tuck_inputs()
+    ev = pd.DataFrame({"trial_key": ["f1/testing_1", "f1/testing_1", "f2/testing_1", "f3/testing_1"], "kind": "tuck",
+                       "onset_s": [-7.0, 1.0, 5.0, 9.0]})
+    today = {"f1/testing_1": [1.0, -7.0], "f2/testing_1": [5.0], "f3/testing_1": []}   # f1: Part A today agrees; f3 not
+    seen = []
+
+    def recompute(row):
+        seen.append(row["trial_key"])
+        return np.array(today[row["trial_key"]])
+
+    a2 = "A2 tucks = clear_tucks.csv"
+    r = {x["check"]: x for x in qc.check_tucks(tr, ev, clear, summ, part_a_index=part_a, recompute=recompute)}[a2]
+    assert not r["passed"] and r["stale_keys"] == ["f1/testing_1"] and "mismatched: f3/testing_1" in r["detail"]
+    assert "f1/testing_1 (eye_px clear_tucks.csv=50.0 today=44.0)" in r["detail"]
+    assert sorted(seen) == ["f1/testing_1", "f3/testing_1"]                      # only where the stored file differs
+    r = {x["check"]: x for x in qc.check_tucks(tr, ev.iloc[:3], clear, summ, part_a_index=part_a,
+                                               recompute=recompute)}[a2]
+    assert r["passed"] and r["expected"] == ("2 tucks in 2 trials (clear_tucks.csv), onsets within 0.0125 s; "
+                                             "stale Part A inputs listed")
+    assert r["observed"] == ("3 tucks in 2 trials; 2/3 trials equal to clear_tucks.csv; 1 stale Part A input; "
+                             "0 mismatched; 0 index-field differences")
+    r = {x["check"]: x for x in qc.check_tucks(tr, ev.iloc[:3], clear, summ)}[a2]   # no recompute: a difference fails
+    assert not r["passed"] and r["stale_keys"] == [] and "mismatched: f1/testing_1" in r["detail"]
+
+
+def test_tuck_check_fails_on_an_index_field_even_when_recompute_agrees():
+    clear, summ, tr, part_a = _tuck_inputs(eye_px=[45.0, 42.0, 40.0])             # Part A reads a different eye size
+    ev = pd.DataFrame({"trial_key": ["f1/testing_1", "f1/testing_1", "f2/testing_1"], "kind": "tuck",
+                       "onset_s": [-7.0, 1.0, 5.0]})
+    seen = []
+
+    def recompute(row):                                                # a recompute agreeing with us must not rescue f1
+        seen.append(row["trial_key"])
+        return np.array([-7.0, 1.0])
+
+    r = qc.check_tucks(tr, ev, clear, summ, part_a_index=part_a, recompute=recompute)[0]
+    assert not r["passed"] and r["stale_keys"] == [] and seen == []
+    assert "index: f1/testing_1: eye_px ours=44.0 Part A=45.0" in r["detail"]
+
+
+def test_part_a_reference_uses_part_a_tucks_and_eye_lookup():
+    """The CLI turns Part A's own events into the A2 recompute: tucks only, onsets from odor onset."""
+    from pathlib import Path
+    from scripts.analysis import per_coupling_data as cli
+    ev_a = pd.DataFrame({"trial_key": ["D/b_rig_2/fly1/testing_1"] * 2, "onset_s": [31.0, 40.0],
+                         "odor_on_s": 30.0, "tuck": [True, False]})
+    idx_a = pd.DataFrame({"trial_key": ["D/b_rig_2/fly1/testing_1", "D/b_rig_2/fly2/testing_1"], "dataset": "D",
+                          "batch": "b_rig_2", "fly_number": ["1", "2"], "odor_on_s": 30.0, "fps": 40.0,
+                          "distances_path": [Path("/p/1"), Path("/p/2")]})
+    eyes = pd.DataFrame({"dataset": ["D", "E"], "batch": ["b_rig_2", "c_rig_2"], "rig": [2, 2],
+                         "fly_number": ["1", "1"], "eye_px": [40.0, 50.0]})
+    part_a, recompute = cli.part_a_reference(ev_a, idx_a, eyes)
+    assert part_a["eye_px"].tolist() == [40.0, 45.0]                  # fly 2: its rig's median, as Part A looks it up
+    assert part_a["distances_path"].tolist() == ["/p/1", "/p/2"]
+    assert recompute({"trial_key": "D/b_rig_2/fly1/testing_1"}).tolist() == [1.0]
+    assert recompute({"trial_key": "D/b_rig_2/fly2/testing_1"}).tolist() == []
+    assert recompute({"trial_key": "D/b_rig_2/fly9/testing_1"}) is None
+
+
 def test_odor_duration_table_counts_paraffin_clicks_and_other_off_nominal_trials():
     tr = pd.DataFrame({"cohort": ["sensitivity"] * 4 + ["odor10sp"],
                        "odor": ["paraffinoil-100"] * 3 + ["isoamylacetate-1"] * 2,

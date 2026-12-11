@@ -17,6 +17,7 @@ from per_analysis import fig_style as fs
 from per_analysis import tuck_data as td
 
 J_INDEX_FIELDS = ("eye_px", "odor_on_s", "odor_off_s", "fps", "distances_path", "geometry_dir")
+TUCK_INDEX_FIELDS = ("eye_px", "odor_on_s", "fps", "distances_path")   # the tuck detector's per-trial inputs
 FLY_FLOOR, TRIAL_FLOOR = 8, 20
 TRACE_TOL = 1e-5
 TUCK_TOL_S = 0.5 / cd.FPS
@@ -42,8 +43,10 @@ def _same(a, b, tol=TRACE_TOL) -> bool:
     return bool(not m.any() or np.max(np.abs(a[m] - b[m])) <= tol)
 
 
-def _field_diff(field, ours_row, j_row):
-    """None when equal, else ``"<field> ours=… J=…"``; None also where ours cannot be compared."""
+def _field_diff(field, ours_row, j_row, labels=("ours", "J")):
+    """None when equal, else ``"<field> ours=… J=…"`` (``labels`` name the two rows); None also where ours cannot
+    be compared."""
+    a_lab, b_lab = labels
     if field == "geometry_dir":
         gp = ours_row.get("geometry_path")
         if gp is None or (not isinstance(gp, str) and pd.isna(gp)):
@@ -51,14 +54,14 @@ def _field_diff(field, ours_row, j_row):
         mine = str(Path(gp).parent)
         theirs = str(Path(td.ABDOMEN_ROOT) / j_row["dataset"] / j_row["batch"] / "geometry"
                      / Path(j_row["distances_path"]).parent.name)
-        return None if mine == theirs else f"{field} ours={mine} J={theirs}"
+        return None if mine == theirs else f"{field} {a_lab}={mine} {b_lab}={theirs}"
     a, b = ours_row.get(field), j_row.get(field)
     if field == "distances_path":
-        return None if str(a) == str(b) else f"{field} ours={a} J={b}"
+        return None if str(a) == str(b) else f"{field} {a_lab}={a} {b_lab}={b}"
     a, b = float(a), float(b)
     if np.isnan(a) and np.isnan(b):
         return None
-    return None if abs(a - b) <= 1e-9 else f"{field} ours={a} J={b}"
+    return None if abs(a - b) <= 1e-9 else f"{field} {a_lab}={a} {b_lab}={b}"
 
 
 def check_j_identity(traces: dict, j_npz, *, ours: pd.DataFrame, j_index: pd.DataFrame, recompute=None) -> dict:
@@ -191,20 +194,76 @@ def check_counts(trials: pd.DataFrame, j2: pd.DataFrame, *, odor10sp_expected=(4
     return out
 
 
+def _onsets_equal(a, b) -> bool:
+    return len(a) == len(b) and (not len(a) or float(np.max(np.abs(a - b))) <= TUCK_TOL_S)
+
+
+def _stale_evidence(key, stored: pd.DataFrame, today_row: dict) -> str:
+    """The detector inputs clear_tucks.csv used for this trial (the eye size: for this fly) that differ today."""
+    rows = stored[stored["trial_key"] == key]
+    fly = stored[stored["trial_key"].astype(str).str.rsplit("/", n=1).str[0] == key.rsplit("/", 1)[0]]
+    diffs = []
+    for f in TUCK_INDEX_FIELDS:
+        src = fly if (f == "eye_px" and not len(rows)) else rows
+        if f in src and len(src):
+            d = _field_diff(f, src.iloc[0].to_dict(), today_row, labels=("clear_tucks.csv", "today"))
+            if d is not None:
+                diffs.append(d)
+    return "; ".join(diffs) or "no input change visible in clear_tucks.csv"
+
+
 def check_tucks(trials: pd.DataFrame, events: pd.DataFrame, clear_tucks: pd.DataFrame,
-                tuck_summary: pd.DataFrame) -> list[dict]:
+                tuck_summary: pd.DataFrame, *, part_a_index: pd.DataFrame | None = None,
+                recompute=None) -> list[dict]:
+    """A2: our tucks equal ``clear_tucks.csv`` trial by trial (count, onsets within half a frame).
+
+    A1's stale-input rule applies: a trial that differs passes as ``stale Part A input`` only where Part A's own
+    code today, ``recompute(row) -> onsets (s from odor onset) or None``, run on Part A's own row from
+    ``part_a_index``, gives exactly our tucks; the detail names the inputs clear_tucks.csv used that changed. An
+    index-field difference between our row and Part A's (``TUCK_INDEX_FIELDS``) and every other difference fail.
+    """
     universe = set(trials["trial_key"]) & set(tuck_summary["trial_key"])
     ct = clear_tucks[clear_tucks["tuck"].astype(bool) & clear_tucks["trial_key"].isin(universe)]
     ev = events[(events["kind"] == "tuck") & events["trial_key"].isin(universe)]
     theirs = {k: np.sort(g["t_rel"].to_numpy(float)) for k, g in ct.groupby("trial_key")}
     mine = {k: np.sort(g["onset_s"].to_numpy(float)) for k, g in ev.groupby("trial_key")}
-    bad = []
-    for k in sorted(set(theirs) | set(mine)):
-        a, b = mine.get(k, np.array([])), theirs.get(k, np.array([]))
-        if len(a) != len(b) or (len(a) and np.max(np.abs(a - b)) > TUCK_TOL_S):
-            bad.append(k)
-    r1 = _row("A2 tucks = clear_tucks.csv", f"{len(ct)} tucks, onsets within {TUCK_TOL_S:.4f} s",
-              f"{len(ev)} tucks; {len(bad)} trials differ", not bad, True, _head(bad))
+    ours_rows = trials.drop_duplicates("trial_key").set_index("trial_key").to_dict("index")
+    a_rows = {} if part_a_index is None else \
+        part_a_index.drop_duplicates("trial_key").set_index("trial_key").to_dict("index")
+    none = np.array([])
+    n_equal, stale, evidence, mism, index_diffs = 0, [], {}, [], []
+    for k in sorted(universe):
+        if k in a_rows:
+            diffs = [d for f in TUCK_INDEX_FIELDS
+                     if (d := _field_diff(f, ours_rows[k], a_rows[k], labels=("ours", "Part A"))) is not None]
+            if diffs:
+                index_diffs.append(f"{k}: " + "; ".join(diffs))
+                continue
+        a = mine.get(k, none)
+        if _onsets_equal(a, theirs.get(k, none)):
+            n_equal += 1
+            continue
+        today = recompute({"trial_key": k, **a_rows[k]}) if (recompute is not None and k in a_rows) else None
+        if today is not None and _onsets_equal(a, np.sort(np.asarray(today, float))):
+            stale.append(k)
+            evidence[k] = _stale_evidence(k, clear_tucks, a_rows[k])
+        else:
+            mism.append(k)
+    parts = []
+    if stale:
+        parts.append("stale Part A input: " + _head(f"{k} ({evidence[k]})" for k in stale))
+    if mism:
+        parts.append("mismatched: " + _head(mism))
+    if index_diffs:
+        parts.append("index: " + _head(index_diffs))
+    r1 = _row("A2 tucks = clear_tucks.csv",
+              f"{len(ct)} tucks in {ct['trial_key'].nunique()} trials (clear_tucks.csv), onsets within "
+              f"{TUCK_TOL_S:.4f} s; stale Part A inputs listed",
+              f"{len(ev)} tucks in {ev['trial_key'].nunique()} trials; {n_equal}/{len(universe)} trials equal to "
+              f"clear_tucks.csv; {len(stale)} stale Part A input; {len(mism)} mismatched; "
+              f"{len(index_diffs)} index-field differences",
+              not (mism or index_diffs), True, "; ".join(parts))
+    r1["stale_keys"] = stale
     m = trials[trials["trial_key"].isin(universe)].set_index("trial_key")["tuck_onset"].fillna(False).astype(bool)
     s = tuck_summary.drop_duplicates("trial_key").set_index("trial_key")["tucked_onset"].astype(bool)
     s = s.reindex(m.index)
