@@ -1,6 +1,8 @@
 """per_analysis.fly_stats: fly-level resampling statistics (spec §8) with known-answer tests."""
 from __future__ import annotations
 
+import time
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -100,3 +102,85 @@ def test_matched_shuffle_partner_never_returns_the_same_fly_at_scale():
 
 def test_holm_is_re_exported():
     assert fs.holm is stats.holm
+
+
+def _two_groups(rng, n_flies=20, m=5, effect=0.0):
+    flies = np.repeat([f"f{i}" for i in range(n_flies)], m)
+    labels = np.repeat(np.where(np.arange(n_flies) < n_flies // 2, "a", "b"), m)
+    y = np.repeat(rng.normal(0, 1, n_flies), m) + rng.normal(0, 1, n_flies * m) + effect * (labels == "b")
+    return y, flies, labels
+
+
+def test_fly_perm_test_false_positive_rate_and_power():
+    rng = np.random.default_rng(0)
+    ps = np.array([fs.fly_perm_test(*_two_groups(rng), n_perm=199, seed=i) for i in range(1000)])
+    assert 0.03 <= np.mean(ps <= 0.05) <= 0.07
+    y, f, lab = _two_groups(np.random.default_rng(1), effect=3.0)
+    assert fs.fly_perm_test(y, f, lab, n_perm=999, seed=0) <= 0.002
+
+
+def test_fly_perm_test_strata_that_pin_the_labels_give_p_1():
+    y, f, lab = _two_groups(np.random.default_rng(2), effect=3.0)
+    assert fs.fly_perm_test(y, f, lab, strata=lab, n_perm=200, seed=0) == 1.0
+
+
+def test_fly_perm_test_rejects_labels_that_vary_within_a_fly():
+    with pytest.raises(ValueError, match="within a fly"):
+        fs.fly_perm_test(np.ones(4), np.array(list("aabb")), np.array(list("abab")))
+
+
+def test_fly_sign_flip_enumerates_small_designs_exactly_and_holds_its_size():
+    y = np.array([1.0, 2.0, 1.5, 0.5, 3.0, 2.0])
+    assert fs.fly_sign_flip(y, np.array(list("aabbcc")), n_perm=5000) == pytest.approx(2 / 8)
+    rng = np.random.default_rng(3)
+    ps = np.array([fs.fly_sign_flip(*_two_groups(rng, n_flies=16)[:2], n_perm=199, seed=i) for i in range(1000)])
+    assert 0.03 <= np.mean(ps <= 0.05) <= 0.07
+
+
+def _traces(rng, n_flies=16, m=5, T=60, effect=0.0, where=slice(25, 40)):
+    flies = np.repeat([f"f{i}" for i in range(n_flies)], m)
+    noise = np.apply_along_axis(lambda r: np.convolve(r, np.ones(5) / 5, mode="same"), 1,
+                                rng.normal(0, 1, (n_flies * m, T)))
+    x = np.repeat(rng.normal(0, 0.5, (n_flies, 1)), m, axis=0) + noise
+    x[:, where] += effect
+    return x, flies
+
+
+def test_cluster_false_positive_rate_under_the_null():
+    rng = np.random.default_rng(0)
+    hits = sum(any(c["p"] <= 0.05 for c in fs.cluster_perm_test(*_traces(rng), n_perm=199, seed=i))
+               for i in range(1000))
+    assert 0.03 <= hits / 1000 <= 0.07
+
+
+def test_cluster_detects_an_injected_effect_one_and_two_sample():
+    rng = np.random.default_rng(1)
+    best = min(fs.cluster_perm_test(*_traces(rng, effect=1.0), n_perm=999, seed=0), key=lambda c: c["p"])
+    assert best["p"] <= 0.01 and best["start"] <= 27 and best["stop"] >= 38 and best["mass"] > 0
+    a, fa = _traces(rng)
+    b, fb = _traces(rng, effect=1.0)
+    best = min(fs.cluster_perm_test(a, fa, b, np.char.add("g", fb), n_perm=999, seed=0), key=lambda c: c["p"])
+    assert best["p"] <= 0.01 and best["start"] <= 27 and best["stop"] >= 38
+
+
+def test_paired_equals_one_sample_on_differences_and_shared_flies_are_refused():
+    rng = np.random.default_rng(2)
+    a, f = _traces(rng)
+    b, _ = _traces(rng)
+    assert fs.cluster_perm_test(a, f, b, n_perm=199, seed=4) == fs.cluster_perm_test(a - b, f, n_perm=199, seed=4)
+    with pytest.raises(ValueError, match="both groups"):
+        fs.cluster_perm_test(a, f, b, f, n_perm=10)
+
+
+def test_cluster_nan_samples_break_clusters_and_the_docstring_limits_the_claim():
+    x, f = _traces(np.random.default_rng(6), effect=1.5)
+    x[:, 32] = np.nan
+    assert all(not (c["start"] <= 32 < c["stop"]) for c in fs.cluster_perm_test(x, f, n_perm=199, seed=0))
+    assert "differs somewhere in this window" in fs.cluster_perm_test.__doc__
+
+
+def test_cluster_perm_test_handles_a_full_trace_quickly():
+    x, f = _traces(np.random.default_rng(5), n_flies=40, m=10, T=1800)
+    t0 = time.perf_counter()
+    fs.cluster_perm_test(x, f, n_perm=2000, seed=0)
+    assert time.perf_counter() - t0 < 30
