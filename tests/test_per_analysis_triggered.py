@@ -511,3 +511,73 @@ def test_significance_label_stays_inside_the_axes_for_a_late_wide_cluster():
     txt = [t for t in ax.texts if "p_holm" in t.get_text()][0]
     assert txt.get_window_extent().x0 >= box.x0 - 1
     plt.close("all")
+
+
+# ---------------------------------------------------------------------------------------------- Analyses review round 2
+def test_abdomen_panels_carry_the_pooled_median_over_events(tmp_path):
+    # ruling R3: solid curve and tests stay the mean; abdomen panels add the pooled median as a thin line
+    atr, ev, traces, kw = _run(tmp_path)
+    r = pt.analyze(atr, ev, traces, **{**kw, "c1_events": _c1_events(ev)})
+    c = r["L_curves"]
+    med = c[c["curve"] == "observed_median"]
+    assert len(med) and set(med["signal"]) <= {"abd_bend_rel", "abd_dist", "abd_speed"}
+    assert not c[c["signal"].isin(["per_eu", "per_speed"])]["curve"].eq("observed_median").any()
+    obs = c[c["curve"] == "observed"]
+    assert set(med["signal"]) == set(obs.loc[obs["signal"].str.startswith("abd_"), "signal"])
+    figs = [pt.fig_primary(c, r["L_tests"]),
+            pt.fig_groups(c, r["L_tests"], "tuck", "groups"),
+            pt.fig_groups(c, r["L_tests"], "abd_up", "groups"),
+            pt.fig_c1(c, r["L5_comparison_with_C1"])]
+    n_med = 0
+    for fig in figs:
+        for ax in fig.axes:
+            has_obs = any(ln.get_gid() == "observed" for ln in ax.lines)
+            powered = bool(ax.collections) and any(co.get_gid() == "observed_band" for co in ax.collections)
+            lines = [ln for ln in ax.lines if ln.get_gid() == "observed_median"]
+            if powered and ax.get_ylabel().startswith("abdomen") or lines:
+                n_med += len(lines)
+            assert has_obs or not lines
+    assert n_med > 0
+    assert "pooled median over events" in _all_text(figs[0])
+    # an observed_median line sits in every abdomen-signal panel of the tuck figure's response rows
+    fig = figs[1]
+    abd_rows = [a for a in fig.axes if a.get_ylabel().startswith("abdomen") and a.get_visible()]
+    assert abd_rows and all(any(ln.get_gid() == "observed_median" for ln in a.lines)
+                            for a in abd_rows if any(co.get_gid() == "observed_band" for co in a.collections))
+    plt.close("all")
+
+
+def test_c1_comparison_figure_draws_no_jitter_null(tmp_path):
+    atr, ev, traces, kw = _run(tmp_path)
+    r = pt.analyze(atr, ev, traces, **{**kw, "c1_events": _c1_events(ev)})
+    fig = pt.fig_c1(r["L_curves"], r["L5_comparison_with_C1"])
+    assert not [ln for ax in fig.axes for ln in ax.lines if ln.get_gid() == "jitter_null"]
+    assert [ln for ax in fig.axes for ln in ax.lines if ln.get_gid() == "c1_circular_null"]
+    plt.close("all")
+
+
+def test_odor10sp_caption_names_trained_and_control_pooled():
+    assert "trained-starved" not in pt._SENS_NOTE
+    assert "starved-after-training (trained + control) vs unstarved-naive" in pt._SENS_NOTE
+
+
+def test_p_labels_never_round_a_significant_p_up_to_0_05():
+    assert pt._fmt_p(0.049975) != "p_holm = 0.050" and "0.0499" in pt._fmt_p(0.049975)
+    assert pt._fmt_p(0.0004) == "p_holm < 0.001"
+    assert pt._fmt_p(0.019).endswith("0.0190") or "0.019" in pt._fmt_p(0.019)
+
+
+def test_fallback_significance_label_has_a_white_box_over_the_data():
+    import types
+    tau = np.linspace(-2, 3, 201)
+    z = np.zeros(201)
+    idx = {("tuck", "groups", "odor10sp", "all", "abd_speed", "observed"): pd.DataFrame(
+        dict(t_s=tau, mean=z, lo=z - 1, hi=z + 1, n_events=30, n_trials=30, n_flies=12, powered=True))}
+    v = types.SimpleNamespace(p_holm=0.021, best_start_s=-1.9, best_stop_s=2.99)
+    tl = {("tuck", "groups", "odor10sp", "all", "abd_speed", "vs_shuffle_null"): v}
+    fig, ax = plt.subplots(figsize=(3, 3))
+    pt._draw_panel(ax, idx, tl, "tuck", "groups", "odor10sp", "all", "abd_speed")
+    txt = [t for t in ax.texts if "p_holm" in t.get_text()][0]
+    patch = txt.get_bbox_patch()
+    assert patch is not None and matplotlib.colors.to_hex(patch.get_facecolor()) == "#ffffff"
+    plt.close("all")

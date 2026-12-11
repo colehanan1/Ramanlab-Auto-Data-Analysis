@@ -57,6 +57,7 @@ WINDOWS = ("before", "onset_0_3", "during", "after")
 TRIGGERS = {"extension": ("extension", None), "tuck": ("tuck", None),
             "abd_up": ("abd_move", "up"), "abd_down": ("abd_move", "down")}
 _ABD_RESP = ("abd_bend_rel", "abd_dist", "abd_speed")
+ABD_SIGNALS = _ABD_RESP
 _PER_RESP = ("per_eu", "per_speed")
 RESPONSES = {"extension": _ABD_RESP, "tuck": _ABD_RESP, "abd_up": _PER_RESP, "abd_down": _PER_RESP}
 CONTEXT = {"extension": "per_eu", "tuck": "per_eu", "abd_up": "abd_bend_rel", "abd_down": "abd_bend_rel"}
@@ -358,6 +359,11 @@ def analyze_cell(trace: np.ndarray, atr: pd.DataFrame, ev: pd.DataFrame, signal:
                mean=np.nanmean(obs, 0) if n_ev else nan.copy(), lo=nan.copy(), hi=nan.copy())
     if ok:
         out["mean"], out["lo"], out["hi"] = band(obs, flies, n_boot=n_boot, seed=seed)
+    if signal in ABD_SIGNALS:           # ruling R3: pooled median over events, display only (tests use the mean)
+        import warnings
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            out["median"] = np.nanmedian(obs, 0) if n_ev else nan.copy()
     if partners is None:
         return out
     for name in ("shuffle", "jitter"):

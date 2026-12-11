@@ -29,6 +29,7 @@ import argparse
 import hashlib
 import itertools
 import json
+import math
 import multiprocessing as mp
 import os
 import re
@@ -325,6 +326,14 @@ def _curve_rows(spec: dict, res: dict) -> list[pd.DataFrame]:
             curve=name, t_s=tg.TAU, mean=np.asarray(res[f"{pre}mean"], float), lo=np.asarray(res[f"{pre}lo"], float),
             hi=np.asarray(res[f"{pre}hi"], float), n_events=res["n_events"], n_trials=res["n_trials"],
             n_flies=res["n_flies"], powered=bool(res["powered"]))))
+    if "median" in res:                                       # R3: pooled median over events, display only
+        nan = np.full(len(tg.TAU), np.nan)
+        out.append(pd.DataFrame(dict(
+            figure=spec["figure"], trigger=spec["trigger"], split=spec["split"], group=spec["group"],
+            stratum=spec["stratum"], signal=spec["signal"], role=spec["role"], primary=spec["primary"],
+            curve="observed_median", t_s=tg.TAU, mean=np.asarray(res["median"], float), lo=nan, hi=nan,
+            n_events=res["n_events"], n_trials=res["n_trials"], n_flies=res["n_flies"],
+            powered=bool(res["powered"]))))
     return out
 
 
@@ -521,7 +530,7 @@ _GROUP_SHORT = {"odor10sp": "Odor10sP", "3oct_july": "3Oct July", "odor10sp_cont
 _FIG_ORDER = [*tg.GROUP_ORDER, "trained", "control"]
 _PANEL_W, _MIN_H, _HEAD_IN = 3.55, 8.8, 1.6
 _SENS_NOTE = ("unstarved = Sensitivity pre-test (naive), post-exposure test, both pooled; Odor10sP has no pre-test, "
-              "so its pre comparison is trained-starved vs naive-unstarved")
+              "so its pre comparison is starved-after-training (trained + control) vs unstarved-naive")
 _FLOOR = "<8 flies or <20 events: greyed, not tested"
 
 
@@ -552,7 +561,12 @@ def _wrap(s: str, n: int = 34) -> str:
 
 
 def _fmt_p(p: float, name: str = "p_holm") -> str:
-    return f"{name} < 0.001" if p < 0.001 else f"{name} = {p:.3f}"
+    if p < 0.001:
+        return f"{name} < 0.001"
+    s = f"{p:.3g}"                                   # 3 significant figures
+    if p < 0.05 <= float(s):                          # never let a significant p round up to the 0.05 line
+        s = f"{math.floor(p * 1e4) / 1e4:.4f}"
+    return f"{name} = {s}"
 
 
 def _index(curves: pd.DataFrame) -> dict:
@@ -570,8 +584,18 @@ def _groups_of(curves: pd.DataFrame, split: str) -> list[str]:
     return [g for g in _FIG_ORDER if g in have]
 
 
-def _draw_panel(ax, idx, tl, trigger, split, group, stratum, signal, *, show_nulls=True, head=None, bar=True,
-                omitted=False):
+def _draw_median(ax, idx, key, tau, color, lows, highs):
+    """Ruling R3: the pooled median over events as a thin dash-dot line (abdomen signals only; display only)."""
+    m = idx.get((*key, "observed_median"))
+    if m is None or not np.isfinite(m["mean"]).any():
+        return
+    ax.plot(tau, m["mean"], color=color, lw=1, linestyle="-.", gid="observed_median", zorder=3.8)
+    lows.append(np.nanmin(m["mean"]))
+    highs.append(np.nanmax(m["mean"]))
+
+
+def _draw_panel(ax, idx, tl, trigger, split, group, stratum, signal, *, show_nulls=True, show_jitter=True,
+                head=None, bar=True, omitted=False):
     """One panel (observed + band + nulls, greyed when underpowered). Returns the y-range of what it drew."""
     from per_analysis import fig_style as st
     ax.set_gid(group)
@@ -600,6 +624,7 @@ def _draw_panel(ax, idx, tl, trigger, split, group, stratum, signal, *, show_nul
     if not powered:
         ax.set_facecolor("#f4f4f4")
         ax.plot(tau, mean, color=st.TEXT2, lw=1, gid="observed", zorder=3)
+        _draw_median(ax, idx, (trigger, split, group, stratum, signal), tau, st.TEXT2, lows, highs)
         ax.set_title(f"{head}\n{e} events in {t} trials, {f} flies\nunderpowered (n = {e} events, {f} flies): not tested",
                      loc="left", fontsize=9)
         lows.append(np.nanmin(mean) if np.isfinite(mean).any() else np.nan)
@@ -608,6 +633,7 @@ def _draw_panel(ax, idx, tl, trigger, split, group, stratum, signal, *, show_nul
         col = group_color(group)
         ax.fill_between(tau, obs["lo"], obs["hi"], color=col, alpha=0.2, lw=0, zorder=2, gid="observed_band")
         ax.plot(tau, mean, color=col, lw=2, gid="observed", zorder=4)
+        _draw_median(ax, idx, (trigger, split, group, stratum, signal), tau, col, lows, highs)
         lows += [np.nanmin(obs["lo"])]
         highs += [np.nanmax(obs["hi"])]
         nc = null_color(group)
@@ -618,7 +644,7 @@ def _draw_panel(ax, idx, tl, trigger, split, group, stratum, signal, *, show_nul
             ax.plot(tau, sh["mean"], color=nc, linestyle="--", lw=1.5, gid="shuffle_null", zorder=3.5)
             lows.append(np.nanmin(sh["lo"]))
             highs.append(np.nanmax(sh["hi"]))
-        jt = idx.get((trigger, split, group, stratum, signal, "jitter_null")) if show_nulls else None
+        jt = idx.get((trigger, split, group, stratum, signal, "jitter_null")) if show_nulls and show_jitter else None
         if jt is not None:
             ax.plot(tau, jt["mean"], color=nc, linestyle=":", lw=1.5, gid="jitter_null", zorder=3.5)
             lows.append(np.nanmin(jt["mean"]))
@@ -636,7 +662,7 @@ def _draw_panel(ax, idx, tl, trigger, split, group, stratum, signal, *, show_nul
             else:                                      # no room beside the bar: above its right end, inside the axes
                 x, y, ha = 2.95, 0.10, "right"
             ax.text(x, y, _fmt_p(v.p_holm), transform=ax.get_xaxis_transform(), fontsize=9, va="center", ha=ha,
-                    color="black", zorder=5)
+                    color="black", zorder=5, bbox=dict(facecolor="white", edgecolor="none", alpha=0.9, pad=1.5))
     lo, hi = np.nanmin(lows) if np.isfinite(lows).any() else np.nan, np.nanmax(highs) if np.isfinite(highs).any() else np.nan
     return (lo, hi) if np.isfinite(lo) and np.isfinite(hi) else None
 
@@ -652,13 +678,16 @@ def _set_ylim(axes, ranges, head: float = 0.0):
         ax.set_ylim(lo - pad - 0.06 * span, hi + pad + head * span)
 
 
-def _legend_handles(c1: bool = False):
+def _legend_handles(c1: bool = False, median: bool = True):
     from matplotlib.lines import Line2D
     from matplotlib.patches import Patch
     from per_analysis import fig_style as st
     h = [(Line2D([], [], color=st.TEXT, lw=2), "observed (band: 95 % fly bootstrap)"),
          ((Patch(facecolor="none", edgecolor=st.TEXT2, hatch="////", lw=0.6), Line2D([], [], color=st.TEXT2, ls="--", lw=1.5)),
           "matched-shuffle null (dashed; hatched band: 95 %)")]
+    if median:
+        h.insert(1, (Line2D([], [], color=st.TEXT, lw=1, ls="-."),
+                     "pooled median over events (thin dash-dot; display only, tests use the mean)"))
     if not c1:
         h.append((Line2D([], [], color=st.TEXT2, ls=":", lw=1.5), "interval-jitter null (dotted)"))
     else:
@@ -667,7 +696,8 @@ def _legend_handles(c1: bool = False):
     return h
 
 
-def _new_figure(ncols: int, nrows: int, title: str, subtitle: str, *, c1: bool = False, row_h: float = 2.9):
+def _new_figure(ncols: int, nrows: int, title: str, subtitle: str, *, c1: bool = False, row_h: float = 2.9,
+                median: bool = True):
     from matplotlib.legend_handler import HandlerTuple
     from per_analysis import fig_style as st
     row_h = max(row_h, (_MIN_H - _HEAD_IN - 0.9) / nrows)
@@ -675,9 +705,9 @@ def _new_figure(ncols: int, nrows: int, title: str, subtitle: str, *, c1: bool =
     h = max(h, _MIN_H)
     fig = plt.figure(figsize=(w, h))
     st.figure_header(fig, title, subtitle, width=int(max(150, min(220, (w - 0.6) / 0.078))))   # ~0.078 in per character at 10 pt
-    hs = _legend_handles(c1)
+    hs = _legend_handles(c1, median)
     leg_y = 1 - (0.055 * h + 0.62) / h
-    fig.legend([a for a, _ in hs], [b for _, b in hs], loc="upper left", bbox_to_anchor=(0.01, leg_y), ncol=len(hs),
+    fig.legend([a for a, _ in hs], [b for _, b in hs], loc="upper left", bbox_to_anchor=(0.01, leg_y), ncol=2 if len(hs) > 3 else len(hs),
                frameon=False, fontsize=9, handler_map={tuple: HandlerTuple(ndivide=None)})
     top = 1 - (0.055 * h + _HEAD_IN) / h
     axes = fig.subplots(nrows, ncols, squeeze=False,
@@ -794,7 +824,8 @@ def fig_strata(curves: pd.DataFrame, tests: pd.DataFrame, underpowered: pd.DataF
         extra = "IAA = Odor10sP trials 1, 9; paraffin = first pre-test, last post-test trial"
         none_note = ("no powered cell: " + ", ".join(cd.ODOR_LABELS.get(o, o) for o in none)) if none else ""
     sub = _subtitle(_BASE, _bar_note("Holm within figure"), extra + (f" ({none_note})" if none_note else ""), _SENS_NOTE)
-    fig, axes = _new_figure(max(len(strata), 1), max(len(groups), 1), _title(trigger, split), sub)
+    fig, axes = _new_figure(max(len(strata), 1), max(len(groups), 1), _title(trigger, split), sub,
+                            median=sig in tg.ABD_SIGNALS)
     ranges = []
     for i, g in enumerate(groups):
         for j, s in enumerate(strata):
@@ -826,7 +857,8 @@ def fig_c1(curves: pd.DataFrame, table: pd.DataFrame):
         rr = []
         for j, (split, g) in enumerate(cols):
             ax = axes[i][j]
-            r = _draw_panel(ax, idx, {}, trig, split, g, "all", sig, show_nulls=True, bar=False)
+            r = _draw_panel(ax, idx, {}, trig, split, g, "all", sig, show_nulls=True, show_jitter=False,
+                            bar=False)
             rr.append(r)
             lo_hi = []
             m = idx.get((trig, split, g, "all", "abd_bend", "c1_method"))
