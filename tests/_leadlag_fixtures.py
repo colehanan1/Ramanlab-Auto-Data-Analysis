@@ -212,3 +212,14 @@ def write_fake_c_g(root, layer) -> None:
     lag_s = np.arange(-50, 51) / 10.0
     xc = np.tile(0.2 * np.exp(-0.5 * ((lag_s + 0.1) / 0.5) ** 2), (len(keys), 1))
     np.savez(root / "_data" / "abdomen_phase_xcorr.npz", xc=xc, xn=0.0 * xc, keys=keys)
+
+
+def build_and_analyze(root, monkeypatch, **layer_kw) -> dict:
+    """Install a synthetic layer, write fake C/G inputs, run ``build`` then ``analyze`` on ``root``."""
+    from scripts.analysis import per_leadlag as pl
+    lay = make_layer(**layer_kw)
+    install(monkeypatch, pl, lay)
+    write_fake_c_g(root, lay)
+    assert pl.main(["build", "--root", str(root), "--workers", "1"]) == 0
+    assert pl.main(["analyze", "--root", str(root), "--n-boot", "100", "--n-perm", "200", "--n-jitter", "100"]) == 0
+    return lay

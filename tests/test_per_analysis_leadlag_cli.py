@@ -84,3 +84,120 @@ def test_build_data_parallel_refine_equals_serial():
     pd.testing.assert_frame_equal(a["pairs"], b["pairs"])
     pd.testing.assert_frame_equal(a["refined"], b["refined"])
     assert np.array_equal(a["xcorr"]["obs_span"], b["xcorr"]["obs_span"], equal_nan=True)
+
+
+@pytest.fixture(scope="module")
+def built(tmp_path_factory):
+    root = tmp_path_factory.mktemp("m_root")
+    with pytest.MonkeyPatch.context() as mp:            # 3Oct: 6 flies, under the 8-fly floor (Review Focus 3)
+        lay = fx.build_and_analyze(root, mp, with_3oct=True, extra_odor=True, lag_frames=-4.0, n_flies_3oct=3)
+    return root, lay
+
+
+def test_analyze_writes_every_table_with_its_columns(built):
+    root, _ = built
+    for name, cols in pl.TABLES.items():
+        assert list(pd.read_csv(root / "M_lead_lag" / name).columns) == cols, name
+    assert list(pd.read_csv(root / "M_lead_lag" / "M0_examples.csv").columns) == pl.EXAMPLE_COLUMNS
+    assert (root / "_data" / "M_trial_peaks.parquet").exists()
+
+
+def test_primary_rules(built):                                    # Review Focus 5 + §4.1
+    root, lay = built
+    prim = pd.read_csv(root / "M_lead_lag" / "M_primary_lags.csv")
+    assert set(prim.set) == set(pl.PRIMARY_SETS) and set(prim.kind) == {"tuck", "extension"}
+    pairs = pd.read_parquet(root / "_data" / "M_pairs.parquet")
+    tr = lay["trials"]
+    tucks = pairs.kept & (pairs.kind == "tuck") & pairs.per_onset_s.between(-10, 10, inclusive="left")
+    post = set(tr.trial_key[(tr.cohort == "sensitivity") & (tr.phase == "testing")])
+    sel = tucks & pairs.trial_key.isin(post) & (pairs.odor != "linalool-1")
+    row = prim[(prim.set == "sensitivity_post") & (prim.kind == "tuck")].iloc[0]
+    assert row.n == sel.sum() < (pairs.kept & (pairs.kind == "tuck") & pairs.cohort.eq("sensitivity")).sum()
+    o10 = prim[(prim.set == "odor10sp") & (prim.kind == "tuck")].iloc[0]
+    assert o10.n_flies <= tr[tr.cohort == "odor10sp"].fly_id.nunique()                    # no 3Oct fly inside
+    assert "control only" in prim[prim.set == "odor10sp_control"].label.iloc[0]
+    tr3 = tr[tr.cohort == "3oct_july"]                                                    # F1: acv is IAA, a shared odor
+    sel3 = tucks & pairs.trial_key.isin(set(tr3.trial_key))
+    row3 = prim[(prim.set == "3oct_july") & (prim.kind == "tuck")].iloc[0]
+    assert row3.n == sel3.sum() and pairs[sel3].trial_key.isin(set(tr3.trial_key[tr3.odor_raw == "acv"])).any()
+    assert row3.n_flies == 6 and row3.verdict.startswith("underpowered")
+
+
+def test_primary_recovers_planted_lag(built):
+    root, _ = built
+    prim = pd.read_csv(root / "M_lead_lag" / "M_primary_lags.csv")
+    r = prim[(prim.set == "odor10sp") & (prim.kind == "tuck")].iloc[0]
+    assert abs(r.median_ms + 100.0) <= 6.25 and r.verdict == "abdomen first"   # -4 frames, clear of the 50 ms edge
+
+
+def test_three_sensitivity_sets_from_the_shared_selector(built, monkeypatch):   # D1
+    root, lay = built
+    tr = lay["trials"]
+    calls, real = [], cd.sensitivity_set_mask
+    monkeypatch.setattr(cd, "sensitivity_set_mask",                    # same parameter names: keyword calls work
+                        lambda trials, which, **k: calls.append(which) or real(trials, which, **k))
+    sets = pl.analysis_sets(tr)
+    assert set(calls) == set(cd.SENSITIVITY_SETS)
+    assert pl.SENS_SETS == ("sensitivity_pre", "sensitivity_post", "sensitivity_pooled")
+    for w in cd.SENSITIVITY_SETS:
+        assert sets[f"sensitivity_{w}"].equals(real(tr, w))
+        assert pl.set_label(f"sensitivity_{w}") == cd.SENSITIVITY_SET_LABELS[w]
+    assert not (sets["odor10sp"] & sets["3oct_july"]).any()                              # never pooled (spec §7)
+    n = pd.read_csv(root / "M_lead_lag" / "M_primary_lags.csv").set_index(["set", "kind"]).n
+    for k in ("tuck", "extension"):
+        assert n["sensitivity_pooled", k] == n["sensitivity_pre", k] + n["sensitivity_post", k] > 0
+    g = pd.read_csv(root / "M_lead_lag" / "M_group_tests.csv")
+    starv = g[g.contrast.str.startswith("starvation")]
+    assert len(g) == 21 and len(starv) == 18                                              # one Holm family
+    for _, c in starv.groupby("contrast"):
+        assert sorted(c.sensitivity_set) == sorted(3 * list(cd.SENSITIVITY_SETS))
+    assert set(starv.label_b) == set(cd.SENSITIVITY_SET_LABELS.values())
+    assert set(starv.diff_basis) == {"odor-adjusted"} and set(g[g.contrast == "training"].diff_basis) == {"raw"}
+
+
+def test_pooled_and_jitter_tables_apply_the_floor(built):                        # Review Focus 3
+    root, _ = built
+    out = root / "M_lead_lag"
+    jit = pd.read_csv(out / "M_jitter_null.csv")
+    j3, jo = jit[jit.set == "3oct_july"], jit[jit.set == "odor10sp"]
+    assert len(j3) == 2 and j3.underpowered.all() and not j3.tested.any() and (j3.n_flies == 6).all()
+    assert j3.p_sync.isna().all() and j3.p_holm.isna().all()
+    assert jo.tested.all() and jo.p_sync.notna().all()
+    pooled = pd.read_csv(out / "M_xcorr_pooled.csv")
+    p3, po = pooled[pooled.set == "3oct_july"], pooled[pooled.set == "odor10sp"]
+    bands = ["obs_lo", "obs_hi", "null_lo", "null_hi", "coupling_lo", "coupling_hi"]
+    assert len(p3) and p3.underpowered.all() and p3.coupling.notna().all() and p3[bands].isna().all().all()
+    assert not po.underpowered.any() and po[bands].notna().all().all()
+    pk3 = pd.read_csv(out / "M_xcorr_peaks.csv").query("set == '3oct_july'")
+    assert len(pk3) == 2 * len(ll.SEGMENTS) and pk3.verdict.str.startswith("underpowered").all()
+    assert "3oct_july" not in set(pd.read_csv(out / "M_xcorr_clusters.csv").set)
+
+
+def test_event_counts_count_events_outside_the_trace(built):                     # Review Focus 2
+    root, lay = built
+    c = pd.read_csv(root / "M_lead_lag" / "M_event_counts.csv")
+    out = c[c.status == ll.OUTSIDE_TRACE]
+    assert out.n_events.sum() == lay["n_outside"] > 0 and set(out.kind) == {"tuck", "abd_move"}
+    per_in = c[(c.status != ll.OUTSIDE_TRACE) & c.kind.isin(ll.PER_KINDS)]
+    assert per_in.n_events.sum() == len(pd.read_parquet(root / "_data" / "M_pairs.parquet"))
+
+
+def test_holm_within_each_table(built):
+    root, _ = built
+    for name, p in (("M_group_tests.csv", "p_perm"), ("M_window_tests.csv", "p_signflip"),
+                    ("M_jitter_null.csv", "p_sync"), ("M_xcorr_clusters.csv", "p")):
+        df = pd.read_csv(root / "M_lead_lag" / name)
+        if len(df):
+            np.testing.assert_allclose(df.p_holm, fs.holm(df[p]), equal_nan=True, err_msg=name)
+
+
+def test_comparison_tables_read_c3_and_g2(built):
+    root, _ = built
+    vs = pd.read_csv(root / "M_lead_lag" / "M_vs_C3_G2.csv")
+    c2 = pd.read_csv(root / "C_abdomen_coupling" / "C2_curl_within_1s.csv").query("when == 'all'")
+    c3 = vs[vs.source.str.startswith("C3")].merge(c2, on=["kind", "group"])
+    assert len(c3) == len(c2) and np.allclose(c3.median_ms, 1000 * c3.median_lag_s)
+    assert {"M detector onsets (up + down moves)", "M refined (estimator A)",
+            "G2 (10 Hz, raw, whole trial)", "M (40 Hz, raw, whole trial)"} <= set(vs.source)
+    cur = pd.read_csv(root / "M_lead_lag" / "M_vs_G2_curves.csv")
+    assert cur.lag_ms.abs().max() <= 1000 and set(cur.source) >= {"G2 (10 Hz, raw, whole trial)"}

@@ -327,7 +327,7 @@ def median_diff_stat(lags_s, in_b) -> Callable:
 
 
 def group_test(values_s, flies, labels, *, order, odor=None, n_boot: int = N_BOOT, n_perm: int = N_PERM,
-               seed: int = 0, min_flies: int = MIN_FLIES, min_n: int = MIN_EVENTS) -> dict:
+               seed: int = 0, min_flies: int = MIN_FLIES, min_n: int = MIN_EVENTS, unit: str = "events") -> dict:
     """Fly-level two-group test of the lag: permutation p on ranks, bootstrap CI of the median difference."""
     la, lb = order
     v = np.asarray(values_s, dtype=float).ravel()
@@ -343,8 +343,8 @@ def group_test(values_s, flies, labels, *, order, odor=None, n_boot: int = N_BOO
                n_flies_a=int(np.unique(fl[a]).size), n_flies_b=int(np.unique(fl[b]).size),
                diff_basis="odor-adjusted" if od is not None else "raw", tested=False, note="")
     if min(out["n_flies_a"], out["n_flies_b"]) < min_flies or min(out["n_a"], out["n_b"]) < min_n:
-        out["note"] = (f"underpowered: {la} n = {out['n_a']} events, {out['n_flies_a']} flies; "
-                       f"{lb} n = {out['n_b']} events, {out['n_flies_b']} flies")
+        out["note"] = (f"underpowered: {la} n = {out['n_a']} {unit}, {out['n_flies_a']} flies; "
+                       f"{lb} n = {out['n_b']} {unit}, {out['n_flies_b']} flies")
         return out
     out["raw_median_a_ms"] = float(np.median(v[a]) * 1000)
     out["raw_median_b_ms"] = float(np.median(v[b]) * 1000)

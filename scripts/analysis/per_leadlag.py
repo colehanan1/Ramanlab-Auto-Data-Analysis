@@ -124,7 +124,7 @@ def build_data(trials: pd.DataFrame, events: pd.DataFrame, traces: dict, *, work
     per_speed = np.asarray(traces["per_speed"], dtype=float)[order]
     abd_speed = np.asarray(traces["abd_speed"], dtype=float)[order]
     partner = ll.null_partners(m, n_null=ll.N_NULL)
-    xc = dict(keys=m["trial_key"].astype(str).to_numpy(), lags=LAGS, partner=partner)
+    xc = dict(keys=np.asarray(m["trial_key"].astype(str).tolist(), dtype="U"), lags=LAGS, partner=partner)
     for name, seg in ll.SEGMENTS.items():
         xc[f"obs_{name}"] = ll.correlograms(per_speed, abd_speed, seg=seg).astype(np.float32)
         xc[f"null_{name}"] = np.stack([ll.correlograms(per_speed, abd_speed, seg=seg, partner=partner[d])
@@ -265,6 +265,481 @@ def cmd_simulate(args) -> int:
     return 3
 
 
+# ---------------------------------------------------------------------------------------------- analyze
+SPAN = ll.SEGMENTS["span"]
+SENS_SETS = tuple(f"sensitivity_{w}" for w in cd.SENSITIVITY_SETS)
+PRIMARY_SETS = ("odor10sp", "odor10sp_control", *SENS_SETS, "3oct_july")
+EXAMPLE_SETS = ("odor10sp", "sensitivity_pre", "sensitivity_post", "3oct_july")
+KINDS = ("tuck", "extension")
+MS_PER_FRAME = 1000.0 / cd.FPS
+CONDITION_SETS = ("odor10sp", *SENS_SETS, "3oct_july")
+WINDOWS = ("before", "onset_0_3", "during", "after")
+
+PRIMARY_COLUMNS = ["set", "label", "kind", *ll.SUMMARY_KEYS]
+CONDITION_COLUMNS = ["split", "set", "label", "level", "kind", *ll.SUMMARY_KEYS]
+GROUP_COLUMNS = ["contrast", "sensitivity_set", "estimator", "unit", "kind", *ll.GROUP_TEST_KEYS, "p_holm"]
+WINDOW_COLUMNS = ["set", "label", "kind", *ll.WINDOW_TEST_KEYS, "p_holm"]
+JITTER_COLUMNS = ["set", "label", "kind", *ll.JITTER_KEYS, "p_holm"]
+POOLED_COLUMNS = ["segment", "set", "label", "lag_ms", "obs", "obs_lo", "obs_hi", "null", "null_lo", "null_hi",
+                  "coupling", "coupling_lo", "coupling_hi", "n_trials", "n_flies", "underpowered"]
+PEAK_COLUMNS = ["segment", "set", "label", "statistic", "lag_ms", "ci_lo_ms", "ci_hi_ms", "peak_r", "frac_edge",
+                "n_trials", "n_flies", "underpowered", "verdict"]
+CLUSTER_COLUMNS = ["segment", "set", "label", "start_ms", "stop_ms", "mass", "p", "p_holm"]
+COMPARE_COLUMNS = ["comparison", "source", "kind", "group", "n", "n_flies", "median_ms", "ci_lo_ms", "ci_hi_ms",
+                   "frac_lag_neg", "peak_lag_ms", "peak_r"]
+CURVE_COLUMNS = ["source", "group", "lag_ms", "r"]
+EXAMPLE_COLUMNS = ["example", "set", "trial_key", "kind", "per_onset_s", "per_onset_ref_s", "abd_onset_ref_s",
+                   "lag_ms", "dbic_per", "dbic_abd"]
+TABLES = {
+    "M_primary_lags.csv": PRIMARY_COLUMNS, "M_jitter_null.csv": JITTER_COLUMNS,
+    "M_lags_by_condition.csv": CONDITION_COLUMNS, "M_group_tests.csv": GROUP_COLUMNS,
+    "M_window_tests.csv": WINDOW_COLUMNS, "M_xcorr_pooled.csv": POOLED_COLUMNS,
+    "M_xcorr_clusters.csv": CLUSTER_COLUMNS, "M_xcorr_peaks.csv": PEAK_COLUMNS,
+    "M_vs_C3_G2.csv": COMPARE_COLUMNS, "M_vs_G2_curves.csv": CURVE_COLUMNS,
+    "M_event_counts.csv": ll.COUNT_COLUMNS,
+}
+C3_SOURCE = "C3 (curl onsets, detector frames)"
+G2_SOURCE = "G2 (10 Hz, raw, whole trial)"
+M_DET_SOURCE = "M detector onsets (up + down moves)"
+M_REF_SOURCE = "M refined (estimator A)"
+M_RAW_SOURCE = "M (40 Hz, raw, whole trial)"
+M_COUP_SOURCE = "M (40 Hz, prewhitened coupling, −10..+10 s)"
+UNSTARVED_REF = "Unstarved (reference)"
+
+
+def analysis_sets(trials: pd.DataFrame) -> dict[str, pd.Series]:
+    """Boolean masks over ``trials`` (index kept), all from branch 0's selector (D1)."""
+    cohort = trials["cohort"]
+    sets = {}
+    odor = cd.starved_contrast_mask(trials) & (cohort == "odor10sp")
+    sets["odor10sp"] = odor
+    sets["odor10sp_control"] = odor & (trials["group"] == "control")
+    for w in cd.SENSITIVITY_SETS:
+        sets[f"sensitivity_{w}"] = cd.sensitivity_set_mask(trials, w)
+    if (cohort == "3oct_july").any():
+        sets["3oct_july"] = cd.starved_contrast_mask(trials) & (cohort == "3oct_july")
+    return sets
+
+
+def set_label(set_id: str) -> str:
+    if set_id.startswith("sensitivity_"):
+        return cd.SENSITIVITY_SET_LABELS[set_id.split("_", 1)[1]]
+    if set_id == "odor10sp_control":
+        return cd.COHORTS["odor10sp"].label + ", control only"
+    return cd.COHORTS[set_id].label
+
+
+def shared_odors(trials: pd.DataFrame, sets: dict) -> list[str]:
+    """Odors present in Odor10sP and in every Sensitivity set."""
+    common = set(trials.loc[sets["odor10sp"], "odor"].astype(str))
+    for s in SENS_SETS:
+        common &= set(trials.loc[sets[s], "odor"].astype(str))
+    return sorted(common)
+
+
+def _present(sets: dict, wanted) -> list[str]:
+    return [s for s in wanted if s in sets]
+
+
+def _pair_rows(pairs: pd.DataFrame, trials: pd.DataFrame, mask, *, kind=None, odors=None, span=True,
+               kept=True) -> pd.DataFrame:
+    sel = pairs["trial_key"].isin(set(trials.loc[mask, "trial_key"]))
+    if kept:
+        sel &= pairs["kept"].astype(bool)
+    if kind is not None:
+        sel &= pairs["kind"] == kind
+    if odors is not None:
+        sel &= pairs["odor"].isin(list(odors))
+    if span:
+        sel &= pairs["per_onset_s"].between(SPAN[0], SPAN[1], inclusive="left")
+    return pairs[sel]
+
+
+def _summ(rows: pd.DataFrame, col: str, *, n_boot: int) -> dict:
+    return ll.lag_summary(rows[col].to_numpy(float), rows["fly_id"].to_numpy(), n_boot=n_boot)
+
+
+def _frame(records: list, columns: list) -> pd.DataFrame:
+    return pd.DataFrame(records, columns=columns)
+
+
+def primary_table(pairs: pd.DataFrame, trials: pd.DataFrame, *, n_boot: int) -> pd.DataFrame:
+    sets = analysis_sets(trials)
+    shared = shared_odors(trials, sets)
+    recs = []
+    for s in _present(sets, PRIMARY_SETS):
+        for kind in KINDS:
+            rows = _pair_rows(pairs, trials, sets[s], kind=kind, odors=shared)
+            recs.append(dict(set=s, label=set_label(s), kind=kind, **_summ(rows, "lag_s", n_boot=n_boot)))
+    return _frame(recs, PRIMARY_COLUMNS)
+
+
+def condition_table(pairs: pd.DataFrame, trials: pd.DataFrame, *, n_boot: int) -> pd.DataFrame:
+    sets = analysis_sets(trials)
+    shared = shared_odors(trials, sets)
+    recs = []
+
+    def add(split, s, level, rows_of_kind):
+        for kind in KINDS:
+            recs.append(dict(split=split, set=s, label=set_label(s), level=level, kind=kind,
+                             **_summ(rows_of_kind(kind), "lag_s", n_boot=n_boot)))
+
+    cond = _present(sets, CONDITION_SETS)
+    for s in cond:
+        add("cohort_phase", s, "all windows",
+            lambda k, s=s: _pair_rows(pairs, trials, sets[s], kind=k, odors=shared, span=False))
+    for lvl in ("trained", "control"):
+        m = sets["odor10sp"] & (trials["group"] == lvl)
+        add("training", "odor10sp", lvl, lambda k, m=m: _pair_rows(pairs, trials, m, kind=k, odors=shared, span=False))
+    for s in cond:
+        for w in WINDOWS:
+            add("window", s, w, lambda k, s=s, w=w: _pair_rows(
+                pairs, trials, sets[s], kind=k, odors=shared, span=False).query("window == @w"))
+    for s in _present(sets, ("odor10sp", *SENS_SETS)):
+        for od in shared:
+            add("odor", s, od, lambda k, s=s, od=od: _pair_rows(pairs, trials, sets[s], kind=k, odors=[od]))
+    return _frame(recs, CONDITION_COLUMNS)
+
+
+def _peak_seconds(trial_peaks: pd.DataFrame, keys: pd.Series, segment: str = "span") -> np.ndarray:
+    tp = trial_peaks[trial_peaks["segment"] == segment].set_index("trial_key")["peak_lag"]
+    return keys.map(tp).to_numpy(float) / cd.FPS
+
+
+def group_tests_table(pairs: pd.DataFrame, trial_peaks: pd.DataFrame, trials: pd.DataFrame, *, n_boot: int,
+                      n_perm: int) -> pd.DataFrame:
+    sets = analysis_sets(trials)
+    shared = shared_odors(trials, sets)
+    lab_o10 = set_label("odor10sp")
+    in_contrast = trials["cohort"].isin(["odor10sp", "sensitivity"])
+    recs = []
+
+    def run(contrast, w, mask, order, *, adjust):
+        tmask = mask & trials["odor"].isin(shared) if adjust else mask
+        sub = trials[tmask]
+        lab_of = dict(zip(sub["trial_key"], sub["cohort"]))
+        rename = {"odor10sp": order[0], "sensitivity": order[1]}
+        for kind in KINDS:
+            rows = _pair_rows(pairs, trials, tmask, kind=kind, odors=shared if adjust else None)
+            labels = (rows["trial_key"].map(lab_of).map(rename) if adjust
+                      else rows["trial_key"].map(dict(zip(sub["trial_key"], sub["group"]))))
+            res = ll.group_test(rows["lag_s"].to_numpy(float), rows["fly_id"].to_numpy(), labels.to_numpy(),
+                                order=order, odor=rows["odor"].to_numpy() if adjust else None,
+                                n_boot=n_boot, n_perm=n_perm)
+            recs.append(dict(contrast=contrast, sensitivity_set=w, estimator="A", unit="events", kind=kind, **res))
+        v = _peak_seconds(trial_peaks, sub["trial_key"])
+        labels = (sub["cohort"].map(rename) if adjust else sub["group"])
+        res = ll.group_test(v, sub["fly_id"].to_numpy(), labels.to_numpy(), order=order,
+                            odor=sub["odor"].to_numpy() if adjust else None, n_boot=n_boot, n_perm=n_perm,
+                            unit="trials")
+        recs.append(dict(contrast=contrast, sensitivity_set=w, estimator="B", unit="trials", kind="all", **res))
+
+    for w in cd.SENSITIVITY_SETS:
+        m = cd.contrast_set_mask(trials, w) & in_contrast
+        run("starvation", w, m, (lab_o10, cd.SENSITIVITY_SET_LABELS[w]), adjust=True)
+    for w in cd.SENSITIVITY_SETS:
+        m = cd.contrast_set_mask(trials, w) & in_contrast
+        m &= ~((trials["cohort"] == "odor10sp") & (trials["group"] != "control"))
+        run("starvation_control_only", w, m, (set_label("odor10sp_control"), cd.SENSITIVITY_SET_LABELS[w]),
+            adjust=True)
+    run("training", "", sets["odor10sp"], ("trained", "control"), adjust=False)
+    out = _frame(recs, GROUP_COLUMNS[:-1])
+    out["p_holm"] = fs.holm(out["p_perm"])
+    return out[GROUP_COLUMNS]
+
+
+def window_tests_table(pairs: pd.DataFrame, trials: pd.DataFrame, *, n_boot: int, n_perm: int) -> pd.DataFrame:
+    sets = analysis_sets(trials)
+    shared = shared_odors(trials, sets)
+    recs = []
+    for s in _present(sets, CONDITION_SETS):
+        for kind in KINDS:
+            rows = _pair_rows(pairs, trials, sets[s], kind=kind, odors=shared, span=False)
+            res = ll.window_test(rows["lag_s"].to_numpy(float), rows["fly_id"].to_numpy(),
+                                 rows["window"].to_numpy(), n_boot=n_boot, n_perm=n_perm)
+            recs.append(dict(set=s, label=set_label(s), kind=kind, **res))
+    out = _frame(recs, WINDOW_COLUMNS[:-1])
+    out["p_holm"] = fs.holm(out["p_signflip"])
+    return out[WINDOW_COLUMNS]
+
+
+def jitter_table(refined: pd.DataFrame, trials: pd.DataFrame, *, n_jitter: int) -> pd.DataFrame:
+    sets = analysis_sets(trials)
+    shared = shared_odors(trials, sets)
+    fly = trials.set_index("trial_key")["fly_id"]
+    odor = trials.set_index("trial_key")["odor"]
+    ok = refined[refined["fit_ok"].astype(bool)]
+    recs = []
+    for s in _present(sets, PRIMARY_SETS):
+        keys = set(trials.loc[sets[s] & trials["odor"].isin(shared), "trial_key"])
+        moves = ok[(ok["kind"] == ll.ABD_KIND) & ok["trial_key"].isin(keys)]
+        for kind in KINDS:
+            per = ok[(ok["kind"] == kind) & ok["trial_key"].isin(keys)
+                     & ok["onset_s"].between(SPAN[0], SPAN[1], inclusive="left")].copy()
+            per["fly_id"] = per["trial_key"].map(fly)
+            per["odor"] = per["trial_key"].map(odor)
+            recs.append(dict(set=s, label=set_label(s), kind=kind, **ll.jitter_null(per, moves, n_jitter=n_jitter)))
+    out = _frame(recs, JITTER_COLUMNS[:-1])
+    out["p_holm"] = fs.holm(out["p_sync"])
+    return out[JITTER_COLUMNS]
+
+
+def _trial_peaks(xc: dict) -> pd.DataFrame:
+    parts = []
+    for name in ll.SEGMENTS:
+        pk = ll.parabolic_peak(xc[f"obs_{name}"].astype(float), xc["lags"])
+        pk.insert(0, "segment", name)
+        pk.insert(0, "trial_key", np.asarray(xc["keys"]).astype(str))
+        parts.append(pk)
+    return pd.concat(parts, ignore_index=True)
+
+
+def _aligned(trials: pd.DataFrame, xc: dict) -> pd.DataFrame:
+    """``trials`` rows in the order of the correlogram rows."""
+    return trials.set_index("trial_key").loc[np.asarray(xc["keys"]).astype(str)].reset_index()
+
+
+def _mean_rows(R: np.ndarray) -> np.ndarray:
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        return np.nanmean(R, axis=0)
+
+
+def _powered(n_trials: int, n_flies: int) -> bool:
+    return n_trials >= ll.MIN_EVENTS and n_flies >= ll.MIN_FLIES
+
+
+def _cell_curves(xc: dict, seg: str, rows: np.ndarray) -> dict:
+    """Observed rows, matched-null mean per trial and the coupling rows of one cell."""
+    import warnings
+    obs = xc[f"obs_{seg}"][rows].astype(float)
+    null = xc[f"null_{seg}"][:, rows, :].astype(float)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        null_mean = np.nanmean(null, axis=0)
+    return dict(obs=obs, null=null, coupling=obs - null_mean)
+
+
+def xcorr_tables(xc: dict, trials: pd.DataFrame, *, n_boot: int, n_perm: int):
+    import warnings
+    tr = _aligned(trials, xc)
+    sets = analysis_sets(tr)
+    shared = shared_odors(tr, sets)
+    lags = np.asarray(xc["lags"])
+    lag_ms = lags * MS_PER_FRAME
+    trial_peaks = _trial_peaks(xc)
+    tp = trial_peaks.set_index(["segment", "trial_key"])
+    pooled_parts, peak_recs, cluster_recs = [], [], []
+    for seg in ll.SEGMENTS:
+        for s in _present(sets, PRIMARY_SETS):
+            rows = np.flatnonzero((sets[s] & tr["odor"].isin(shared)).to_numpy())
+            flies = tr["fly_id"].to_numpy()[rows]
+            cell = _cell_curves(xc, seg, rows)
+            finite = np.isfinite(cell["obs"]).any(axis=1)
+            n_t, n_f = int(finite.sum()), int(np.unique(flies[finite]).size)
+            powered = _powered(n_t, n_f)
+            nan = np.full(len(lags), np.nan)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                draw_means = np.nanmean(cell["null"][:, finite, :], axis=1) if n_t else np.full((1, len(lags)), np.nan)
+                null_mean = np.nanmean(draw_means, axis=0)
+            res = dict(obs=_mean_rows(cell["obs"][finite]), null=null_mean,
+                       coupling=_mean_rows(cell["coupling"][finite]), obs_lo=nan, obs_hi=nan, null_lo=nan,
+                       null_hi=nan, coupling_lo=nan, coupling_hi=nan)
+            pc_c = None
+            if powered:
+                pc_o = ll.pooled_curve(cell["obs"], flies, n_boot=n_boot)
+                pc_c = ll.pooled_curve(cell["coupling"], flies, n_boot=n_boot)
+                res.update(obs_lo=pc_o["lo"], obs_hi=pc_o["hi"], coupling_lo=pc_c["lo"], coupling_hi=pc_c["hi"])
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", RuntimeWarning)
+                    res["null_lo"], res["null_hi"] = np.nanpercentile(draw_means, [2.5, 97.5], axis=0)
+            pooled_parts.append(pd.DataFrame(dict(
+                segment=seg, set=s, label=set_label(s), lag_ms=lag_ms, **{k: res[k] for k in
+                ("obs", "obs_lo", "obs_hi", "null", "null_lo", "null_hi", "coupling", "coupling_lo", "coupling_hi")},
+                n_trials=n_t, n_flies=n_f, underpowered=not powered)))
+            keys = tr["trial_key"].to_numpy()[rows]
+            pk = tp.loc[[(seg, k) for k in keys]]
+            under = f"underpowered (n = {n_t} trials, {n_f} flies)"
+            edge = float(pk["edge"][np.isfinite(pk["peak_lag"].to_numpy())].mean()) if powered else np.nan
+            base = dict(segment=seg, set=s, label=set_label(s), n_trials=n_t, n_flies=n_f, underpowered=not powered)
+            if powered:
+                cp = ll.curve_peak(pc_c["mean"], pc_c["boot"], lags)
+                lo, hi = cp["lo"] * MS_PER_FRAME, cp["hi"] * MS_PER_FRAME
+                peak_recs.append(dict(base, statistic="coupling_peak", lag_ms=cp["lag"] * MS_PER_FRAME,
+                                      ci_lo_ms=lo, ci_hi_ms=hi, peak_r=cp["peak_r"], frac_edge=edge,
+                                      verdict=ll.lag_verdict(cp["lag"] * MS_PER_FRAME, lo, hi)))
+                v = pk["peak_lag"].to_numpy(float)
+                fin = np.isfinite(v)
+                med = float(np.median(v[fin]) * MS_PER_FRAME) if fin.any() else np.nan
+                lo, hi = (np.array(fs.hier_ci(v[fin] * MS_PER_FRAME, flies[fin], stat=np.nanmedian, n_boot=n_boot))
+                          if fin.any() else (np.nan, np.nan))
+                peak_recs.append(dict(base, statistic="trial_peak_median", lag_ms=med, ci_lo_ms=lo, ci_hi_ms=hi,
+                                      peak_r=float(np.median(pk["peak_r"].to_numpy(float)[fin])) if fin.any()
+                                      else np.nan, frac_edge=edge, verdict=ll.lag_verdict(med, lo, hi)))
+                good = np.isfinite(cell["coupling"]).any(axis=1)
+                for c in fs.cluster_perm_test(cell["coupling"][good], flies[good], n_perm=n_perm):
+                    cluster_recs.append(dict(segment=seg, set=s, label=set_label(s),
+                                             start_ms=lag_ms[c["start"]], stop_ms=lag_ms[c["stop"] - 1],
+                                             mass=c["mass"], p=c["p"]))
+            else:
+                for stat in ("coupling_peak", "trial_peak_median"):
+                    peak_recs.append(dict(base, statistic=stat, lag_ms=np.nan, ci_lo_ms=np.nan, ci_hi_ms=np.nan,
+                                          peak_r=np.nan, frac_edge=np.nan, verdict=under))
+    pooled = pd.concat(pooled_parts, ignore_index=True)[POOLED_COLUMNS] if pooled_parts else _frame([], POOLED_COLUMNS)
+    peaks = _frame(peak_recs, PEAK_COLUMNS)
+    clusters = _frame(cluster_recs, CLUSTER_COLUMNS[:-1])
+    clusters["p_holm"] = fs.holm(clusters["p"]) if len(clusters) else pd.Series(dtype=float)
+    return pooled, peaks, clusters[CLUSTER_COLUMNS], trial_peaks
+
+
+def _dataset_group(dataset: str) -> str | None:
+    if dataset in cd.COHORTS["odor10sp"].datasets:
+        return "Odor10sP Trained" if "Training" in dataset else "Odor10sP Control"
+    if dataset in cd.COHORTS["sensitivity"].datasets:
+        return "Sensitivity"
+    return None
+
+
+def comparison_tables(pairs: pd.DataFrame, xc: dict, trials: pd.DataFrame, root: Path, *, n_boot: int = ll.N_BOOT):
+    root = Path(root)
+    vs, curves = [], []
+    ref_label = {"Odor10sP Trained": "Odor10sP Trained", "Odor10sP Control": "Odor10sP Control",
+                 "Unstarved": UNSTARVED_REF, "Sensitivity": UNSTARVED_REF}
+    c2p = root / "C_abdomen_coupling" / "C2_curl_within_1s.csv"
+    if c2p.exists():
+        c2 = pd.read_csv(c2p)
+        c2 = c2[c2["when"] == "all"]
+        for r in c2.itertuples(index=False):
+            vs.append(dict(comparison=ref_label.get(r.group, r.group), source=C3_SOURCE, kind=r.kind, group=r.group,
+                           n=r.n_events, n_flies=r.n_flies, median_ms=1000 * r.median_lag_s,
+                           frac_lag_neg=r.abdomen_first_pct / 100.0))
+    else:
+        print(f"[analyze] missing {c2p}; comparison rows skipped")
+    groups = {"Odor10sP Trained": (trials["cohort"] == "odor10sp") & (trials["group"] == "trained"),
+              "Odor10sP Control": (trials["cohort"] == "odor10sp") & (trials["group"] == "control")}
+    for w in cd.SENSITIVITY_SETS:
+        groups[cd.SENSITIVITY_SET_LABELS[w]] = cd.sensitivity_set_mask(trials, w)
+    for g, mask in groups.items():
+        for kind in KINDS:
+            rows = _pair_rows(pairs, trials, mask, kind=kind, span=False, kept=False)
+            for source, col, sub in ((M_DET_SOURCE, "det_lag_s", rows[rows["abd_event_id"].notna()]),
+                                     (M_REF_SOURCE, "lag_s", rows[rows["kept"].astype(bool)])):
+                s = _summ(sub, col, n_boot=n_boot)
+                vs.append(dict(comparison=g, source=source, kind=kind, group=g, n=s["n"], n_flies=s["n_flies"],
+                               median_ms=s["median_ms"], ci_lo_ms=s["ci_lo_ms"], ci_hi_ms=s["ci_hi_ms"],
+                               frac_lag_neg=s["frac_lag_neg"]))
+    tr = _aligned(trials, xc)
+    lags = np.asarray(xc["lags"])
+    lag_ms = lags * MS_PER_FRAME
+    tr_groups = {"Odor10sP Trained": (tr["cohort"] == "odor10sp") & (tr["group"] == "trained"),
+                 "Odor10sP Control": (tr["cohort"] == "odor10sp") & (tr["group"] == "control")}
+    for w in cd.SENSITIVITY_SETS:
+        tr_groups[cd.SENSITIVITY_SET_LABELS[w]] = cd.sensitivity_set_mask(tr, w)
+    for g, mask in tr_groups.items():
+        rows = np.flatnonzero(mask.to_numpy())
+        flies = tr["fly_id"].to_numpy()[rows]
+        for source, curve in ((M_RAW_SOURCE, _mean_rows(xc["raw_whole"][rows].astype(float))),
+                              (M_COUP_SOURCE, _mean_rows(_cell_curves(xc, "span", rows)["coupling"]))):
+            n_t = int(np.isfinite(xc["raw_whole"][rows]).any(axis=1).sum())
+            n_f = int(np.unique(flies[np.isfinite(xc["raw_whole"][rows]).any(axis=1)]).size)
+            pk = ll.parabolic_peak(curve[None], lags).iloc[0]
+            ok = _powered(n_t, n_f) and np.isfinite(pk["peak_lag"])
+            vs.append(dict(comparison=g, source=source, kind="all", group=g, n=n_t, n_flies=n_f,
+                           peak_lag_ms=pk["peak_lag"] * MS_PER_FRAME if ok else np.nan,
+                           peak_r=pk["peak_r"] if ok else np.nan))
+            curves += [dict(source=source, group=g, lag_ms=a, r=b) for a, b in zip(lag_ms, curve)]
+    g2p = root / "G_abdomen_phase" / "G2_speed_xcorr.csv"
+    if g2p.exists():
+        for r in pd.read_csv(g2p).itertuples(index=False):
+            vs.append(dict(comparison=ref_label.get(r.group, r.group), source=G2_SOURCE, kind="all", group=r.group,
+                           n=r.n_trials, peak_lag_ms=1000 * r.peak_lag_s, peak_r=r.peak_r))
+    else:
+        print(f"[analyze] missing {g2p}; comparison rows skipped")
+    npz = root / "_data" / "abdomen_phase_xcorr.npz"
+    if npz.exists():
+        try:
+            z = np.load(npz, allow_pickle=False)
+            z["keys"]
+        except ValueError:                                  # G2 saved its keys as an object array
+            z = np.load(npz, allow_pickle=True)
+        keys = z["keys"].astype(str)
+        grp = np.array([_dataset_group(k.split("/")[0]) or "" for k in keys])
+        lag_s = np.linspace(-5.0, 5.0, z["xc"].shape[1])
+        keep = np.abs(lag_s * 1000) <= 1000 + 1e-9
+        for g in ("Odor10sP Trained", "Odor10sP Control", "Sensitivity"):
+            m = grp == g
+            if m.any():
+                cur = _mean_rows(z["xc"][m].astype(float))
+                curves += [dict(source=G2_SOURCE, group=g, lag_ms=1000 * a, r=b)
+                           for a, b, k in zip(lag_s, cur, keep) if k]
+    else:
+        print(f"[analyze] missing {npz}; comparison rows skipped")
+    return _frame(vs, COMPARE_COLUMNS), _frame(curves, CURVE_COLUMNS)
+
+
+def examples_table(pairs: pd.DataFrame, refined: pd.DataFrame, trials: pd.DataFrame, *, seed: int = 0) -> pd.DataFrame:
+    sets = analysis_sets(trials)
+    set_of = {}
+    for s in _present(sets, EXAMPLE_SETS):
+        for k in trials.loc[sets[s], "trial_key"]:
+            set_of[k] = s
+    ok = pairs[pairs["kept"].astype(bool) & pairs["trial_key"].isin(set_of)].copy()
+    ok["set"] = ok["trial_key"].map(set_of)
+    dbic = refined.set_index("event_id")["dbic"]
+    rng = np.random.default_rng(seed)
+    recs = []
+    for kind in KINDS:
+        sub = ok[ok["kind"] == kind]
+        sub = sub.iloc[rng.permutation(len(sub))]
+        sub = sub.drop_duplicates("fly_id").head(3)
+        for i, r in enumerate(sub.itertuples(index=False), 1):
+            recs.append(dict(example=f"{kind} {i}", set=r.set, trial_key=r.trial_key, kind=kind,
+                             per_onset_s=r.per_onset_s, per_onset_ref_s=r.per_onset_ref_s,
+                             abd_onset_ref_s=r.abd_onset_ref_s, lag_ms=1000 * r.lag_s,
+                             dbic_per=dbic.get(r.per_event_id, np.nan), dbic_abd=dbic.get(r.abd_event_id, np.nan)))
+    return _frame(recs, EXAMPLE_COLUMNS)
+
+
+def cmd_analyze(args) -> int:
+    p = paths(args.root)
+    need = [p.data / f for f in BUILD_FILES]
+    if not all(f.exists() for f in need):
+        print("[analyze] build outputs missing: run `build` first", file=sys.stderr)
+        return 1
+    try:
+        trials = m_trials(cd.load_trials())
+    except (FileNotFoundError, ValueError, RuntimeError) as e:
+        print(f"[analyze] data layer not usable: {e}", file=sys.stderr)
+        return 1
+    pairs = pd.read_parquet(p.data / "M_pairs.parquet")
+    refined = pd.read_parquet(p.data / "M_events_refined.parquet")
+    outside = pd.read_parquet(p.data / "M_events_outside.parquet")
+    with np.load(p.data / "M_xcorr.npz", allow_pickle=False) as z:
+        xc = {k: z[k] for k in z.files}
+    nb = args.n_boot
+    pooled, peaks, clusters, trial_peaks = xcorr_tables(xc, trials, n_boot=nb, n_perm=args.n_perm)
+    vs, curves = comparison_tables(pairs, xc, trials, Path(args.root), n_boot=nb)
+    tables = {
+        "M_primary_lags.csv": primary_table(pairs, trials, n_boot=nb),
+        "M_jitter_null.csv": jitter_table(refined, trials, n_jitter=args.n_jitter),
+        "M_lags_by_condition.csv": condition_table(pairs, trials, n_boot=nb),
+        "M_group_tests.csv": group_tests_table(pairs, trial_peaks, trials, n_boot=nb, n_perm=args.n_perm),
+        "M_window_tests.csv": window_tests_table(pairs, trials, n_boot=nb, n_perm=args.n_perm),
+        "M_xcorr_pooled.csv": pooled, "M_xcorr_clusters.csv": clusters, "M_xcorr_peaks.csv": peaks,
+        "M_vs_C3_G2.csv": vs, "M_vs_G2_curves.csv": curves,
+        "M_event_counts.csv": ll.event_counts(pairs, refined, trials, outside=outside),
+    }
+    p.out.mkdir(parents=True, exist_ok=True)
+    for name, df in tables.items():
+        df[TABLES[name]].to_csv(p.out / name, index=False)
+    examples_table(pairs, refined, trials).to_csv(p.out / "M0_examples.csv", index=False)
+    trial_peaks.to_parquet(p.data / "M_trial_peaks.parquet")
+    print(f"[analyze] wrote {len(tables) + 1} tables -> {p.out}")
+    return 0
+
+
 # --------------------------------------------------------------------------------------------- main
 def _later(name: str):
     def run(args) -> int:
@@ -286,7 +761,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--n-jitter", type=int, default=ll.N_JITTER)
     ap.add_argument("--only", default="")
     args = ap.parse_args(argv)
-    cmds = {"build": cmd_build, "simulate": cmd_simulate, "analyze": _later("analyze"), "plot": _later("plot"),
+    cmds = {"build": cmd_build, "simulate": cmd_simulate, "analyze": cmd_analyze, "plot": _later("plot"),
             "all": _later("all")}
     return cmds[args.cmd](args)
 
