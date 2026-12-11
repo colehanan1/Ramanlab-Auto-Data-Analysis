@@ -103,3 +103,44 @@ def test_ellipse_95_matches_known_covariance():
     u, v = np.array([[np.cos(th), np.sin(th)], [-np.sin(th), np.cos(th)]]) @ (pts - c).T
     assert 0.94 <= np.mean((u / ax[0]) ** 2 + (v / ax[1]) ** 2 <= 1) <= 0.96
     assert np.isnan(pp.ellipse_95(np.full((5, 2), np.nan))[0]).all()
+
+
+def test_trial_xcorr_equals_lagged_corr_row_by_row():
+    from per_analysis.abdomen_phase import lagged_corr
+    rng = np.random.default_rng(0)
+    a = rng.normal(size=(6, 120)); b = np.roll(a, 3, axis=1) + rng.normal(scale=0.5, size=a.shape)
+    a[rng.random(a.shape) < 0.2] = np.nan; b[rng.random(b.shape) < 0.2] = np.nan
+    a[5] = 2.0                                                    # constant row: NaN, as lagged_corr
+    lags, r = pp.trial_xcorr(a, b, 20)
+    assert r.shape == (6, 41) and list(lags) == list(range(-20, 21))
+    for i in range(6):
+        ref = lagged_corr(a[i], b[i], 20)[1]
+        assert np.array_equal(np.isnan(r[i]), np.isnan(ref)) and np.allclose(r[i], ref, atol=1e-9, equal_nan=True)
+
+
+def test_trial_xcorr_recovers_abdomen_lag_of_200ms():
+    rng = np.random.default_rng(2)
+    j = rng.uniform(-0.1, 0.1, 30)[:, None]                       # onset jitter shared within a trial
+    per = bump(T[None, W] - j) + rng.normal(scale=0.05, size=(30, W.sum()))
+    abd = 0.8 * bump(T[None, W] - j - 0.2) + rng.normal(scale=0.05, size=(30, W.sum()))
+    lags, r = pp.trial_xcorr(per, abd, 120)
+    lag_s, r_pk, edge = pp.peak_lag(lags, np.nanmean(r, 0), 40.0)
+    assert abs(lag_s - 0.2) <= 0.025 and r_pk > 0.5 and edge is False
+
+
+def test_peak_lag_flags_edge_and_all_nan():
+    lags = np.arange(-3, 4)
+    assert pp.peak_lag(lags, np.arange(7.0), 40.0)[2] is True
+    lag_s, r, edge = pp.peak_lag(lags, np.array([0, 1, 5, 2, 1, 0, 0.]), 40.0)
+    assert lag_s == pytest.approx(-1 / 40) and r == 5 and edge is False
+    assert np.isnan(pp.peak_lag(lags, np.full(7, np.nan), 40.0)[0])
+
+
+def test_delay_control_is_the_loop_a_pure_delay_draws():
+    y = bump(T); x = 0.1 + 0.8 * bump(T - 0.2)
+    sel = np.flatnonzero(W)
+    xc, alpha, beta = pp.delay_control(x, y, sel, 8)               # 8 frames = 200 ms, abdomen follows
+    assert np.allclose(xc, x[sel], atol=1e-9) and alpha == pytest.approx(0.1) and beta == pytest.approx(0.8)
+    assert pp.signed_area(xc, y[sel]) < 0                          # rising PER: clockwise = PER leads
+    x0, _, _ = pp.delay_control(x, y, sel, 0)
+    assert abs(pp.signed_area(x0, y[sel])) < 1e-12                 # no delay: a line, no loop

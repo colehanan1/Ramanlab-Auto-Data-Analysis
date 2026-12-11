@@ -178,3 +178,68 @@ def ellipse_95(points: np.ndarray) -> tuple[np.ndarray, np.ndarray, float]:
 def floor_ok(n_trials: int, n_flies: int) -> bool:
     """A cell is analysed only with at least MIN_TRIALS trials from MIN_FLIES flies."""
     return n_trials >= MIN_TRIALS and n_flies >= MIN_FLIES
+
+
+# ---------------------------------------------------------------------------
+# Task 2: lag tools and the filter-only (pure-delay) control
+# ---------------------------------------------------------------------------
+
+def trial_xcorr(a: np.ndarray, b: np.ndarray, max_lag: int) -> tuple[np.ndarray, np.ndarray]:
+    """Per-trial Pearson r of the pairs (a[t], b[t + k]) for k = -max_lag..max_lag.
+
+    ``a`` and ``b`` are (n_trials, n_t). Row i equals ``abdomen_phase.lagged_corr(a[i], b[i], max_lag)[1]``
+    (NaN with <= 10 finite pairs or a zero variance), but the loop runs over lags only, vectorized over trials.
+    """
+    a, b = np.asarray(a, float), np.asarray(b, float)
+    if a.ndim == 1:
+        a, b = a[None], b[None]
+    n = a.shape[1]
+    lags = np.arange(-max_lag, max_lag + 1)
+    r = np.full((a.shape[0], len(lags)), np.nan)
+    for i, k in enumerate(lags):
+        x, y = (a[:, : n - k], b[:, k:]) if k >= 0 else (a[:, -k:], b[:, : n + k])
+        if x.shape[1] == 0:
+            continue
+        ok = np.isfinite(x) & np.isfinite(y)
+        cnt = ok.sum(axis=1)
+        xz, yz = np.where(ok, x, 0.0), np.where(ok, y, 0.0)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            mx, my = xz.sum(1) / cnt, yz.sum(1) / cnt
+            dx, dy = np.where(ok, x - mx[:, None], 0.0), np.where(ok, y - my[:, None], 0.0)
+            vx, vy = (dx ** 2).sum(1) / cnt, (dy ** 2).sum(1) / cnt
+            cov = (dx * dy).sum(1) / cnt
+            rr = cov / np.sqrt(vx * vy)
+        good = (cnt > 10) & (vx > 0) & (vy > 0)
+        r[good, i] = rr[good]
+    return lags, r
+
+
+def peak_lag(lags: np.ndarray, r_mean: np.ndarray, fps: float) -> tuple[float, float, bool]:
+    """(lag_s, r_peak, at_edge) at nanargmax; at_edge is True on the first or last lag; all-NaN gives NaN."""
+    r_mean = np.asarray(r_mean, float)
+    if not np.isfinite(r_mean).any():
+        return float("nan"), float("nan"), False
+    i = int(np.nanargmax(r_mean))
+    return float(np.asarray(lags)[i] / fps), float(r_mean[i]), bool(i == 0 or i == len(r_mean) - 1)
+
+
+def delay_control(x_curve: np.ndarray, y_mean: np.ndarray, sel: np.ndarray,
+                  lag_frames: int) -> tuple[np.ndarray, float, float]:
+    """The loop a pure delay draws: x_ctrl = alpha + beta * y_mean[sel - lag_frames].
+
+    alpha, beta come from a least-squares fit of x_curve[sel] on the shifted PER over finite pairs. Indices
+    outside the array give NaN. A positive lag_frames means the abdomen follows the PER.
+    """
+    x_curve, y_mean = np.asarray(x_curve, float), np.asarray(y_mean, float)
+    sel = np.asarray(sel)
+    idx = sel - int(lag_frames)
+    inside = (idx >= 0) & (idx < len(y_mean))
+    ys = np.full(len(sel), np.nan)
+    ys[inside] = y_mean[idx[inside]]
+    xs = x_curve[sel]
+    ok = np.isfinite(ys) & np.isfinite(xs)
+    if ok.sum() < 2:
+        return np.full(len(sel), np.nan), float("nan"), float("nan")
+    A = np.column_stack([np.ones(ok.sum()), ys[ok]])
+    (alpha, beta), *_ = np.linalg.lstsq(A, xs[ok], rcond=None)
+    return float(alpha) + float(beta) * ys, float(alpha), float(beta)
