@@ -398,3 +398,123 @@ def simulate_trials(n_flies=80, n_trials=12, *, beta_state=0.0, beta_trait=0.0, 
     df["abd_pre_finite"] = 1.0
     df["per_pre_finite"] = 1.0
     return df
+
+
+# ---- Task 4: weighted metrics, flies-then-trials bootstrap, sample-size floor ----
+N_BOOT = 2000
+MIN_FLIES = 8
+MIN_TRIALS = 20
+MIN_EVENTS = 20
+
+
+def weighted_auc(y, p, w=None):
+    """Exact weighted ROC-AUC, ties counting 1/2.  1-D w -> float, 2-D (B, n) w -> (B,)."""
+    y = np.asarray(y, dtype=float) > 0.5
+    p = np.asarray(p, dtype=float)
+    scalar = w is None or np.ndim(w) == 1
+    W = np.ones((1, y.size)) if w is None else np.atleast_2d(np.asarray(w, dtype=float))
+    order = np.argsort(p, kind="stable")
+    ps, ys, Ws = p[order], y[order], W[:, order]
+    if ps.size == 0:
+        out = np.full(W.shape[0], np.nan)
+        return float(out[0]) if scalar else out
+    starts = np.flatnonzero(np.r_[True, np.diff(ps) != 0])
+    wpos = np.add.reduceat(Ws * ys, starts, axis=1)
+    wneg = np.add.reduceat(Ws * ~ys, starts, axis=1)
+    below = np.cumsum(wneg, axis=1) - wneg
+    num = (wpos * (below + 0.5 * wneg)).sum(axis=1)
+    den = wpos.sum(axis=1) * wneg.sum(axis=1)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        out = np.where(den > 0, num / den, np.nan)
+    return float(out[0]) if scalar else out
+
+
+def weighted_r2(y, p, w=None):
+    y = np.asarray(y, dtype=float)
+    p = np.asarray(p, dtype=float)
+    scalar = w is None or np.ndim(w) == 1
+    W = np.ones((1, y.size)) if w is None else np.atleast_2d(np.asarray(w, dtype=float))
+    sw = W.sum(axis=1)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        ybar = (W * y).sum(axis=1) / sw
+        sse = (W * (y - p) ** 2).sum(axis=1)
+        sst = (W * (y[None, :] - ybar[:, None]) ** 2).sum(axis=1)
+        out = np.where(sst > 0, 1.0 - sse / sst, np.nan)
+    return float(out[0]) if scalar else out
+
+
+def boot_metric_delta(y, flies, P_a, P_b=None, *, metric="auc", n_boot=N_BOOT, seed=0) -> dict:
+    """metric(P_a) - metric(P_b) (or the plain metric) with a flies-then-trials bootstrap CI.
+
+    P_a / P_b are (n_repeats, n) out-of-fold predictions.  The point estimate is the mean over
+    repeats with unit weights; resamples are weighted by ``fly_stats.hier_counts``.  Resamples
+    where the metric is undefined (one class absent) are dropped and counted.
+    """
+    from per_analysis import fly_stats
+
+    fn = weighted_auc if metric == "auc" else weighted_r2
+    y = np.asarray(y, dtype=float)
+    P_a = np.atleast_2d(np.asarray(P_a, dtype=float))
+    P_b = None if P_b is None else np.atleast_2d(np.asarray(P_b, dtype=float))
+    C = fly_stats.hier_counts(flies, n_boot=n_boot, seed=seed).astype(float)
+
+    def per_repeat(w):
+        rows = []
+        for r in range(P_a.shape[0]):
+            v = fn(y, P_a[r], w)
+            if P_b is not None:
+                v = v - fn(y, P_b[r], w)
+            rows.append(v)
+        return np.asarray(rows, dtype=float)
+
+    est_r = per_repeat(None)
+    boot = per_repeat(C).mean(axis=0)
+    ok = np.isfinite(boot)
+    lo, hi = (np.percentile(boot[ok], [2.5, 97.5]) if ok.any() else (np.nan, np.nan))
+    return dict(estimate=float(est_r.mean()), ci_lo=float(lo), ci_hi=float(hi),
+                rep_sd=float(est_r.std(ddof=1)) if est_r.size > 1 else 0.0,
+                n_boot_used=int(ok.sum()))
+
+
+def binary_metrics(y, P) -> dict:
+    from sklearn.metrics import average_precision_score, brier_score_loss, roc_auc_score
+
+    y = np.asarray(y, dtype=float)
+    P = np.atleast_2d(np.asarray(P, dtype=float))
+    auc = np.array([roc_auc_score(y, p) for p in P])
+    prev = float(y.mean())
+    return dict(roc_auc=float(auc.mean()),
+                roc_auc_rep_sd=float(auc.std(ddof=1)) if auc.size > 1 else 0.0,
+                pr_auc=float(np.mean([average_precision_score(y, p) for p in P])),
+                prevalence=prev,
+                brier=float(np.mean([brier_score_loss(y, p) for p in P])),
+                brier_ref=prev * (1.0 - prev))
+
+
+def cell_ok(n_flies, n_trials, n_events=None, n_event_flies=None) -> bool:
+    """The sample-size floor: >= 8 flies and >= 20 trials; a binary cell also needs
+    >= 20 minority-class events from >= 8 flies."""
+    if n_flies < MIN_FLIES or n_trials < MIN_TRIALS:
+        return False
+    if n_events is None:
+        return True
+    if n_event_flies is None or not (n_events >= MIN_EVENTS and n_event_flies >= MIN_FLIES):
+        return False
+    return True
+
+
+def cell_counts(df: pd.DataFrame, y_col: str) -> dict:
+    d = df[df[y_col].notna()]
+    n_trials, n_flies = int(len(d)), int(d["fly_id"].nunique())
+    vals = d[y_col].dropna().unique()
+    if len(vals) > 2:
+        n_events = n_event_flies = np.nan
+        ok = cell_ok(n_flies, n_trials)
+    else:
+        pos = d[y_col].astype(float) > 0.5
+        minority = pos if pos.sum() <= (~pos).sum() else ~pos
+        n_events = int(minority.sum())
+        n_event_flies = int(d.loc[minority, "fly_id"].nunique())
+        ok = cell_ok(n_flies, n_trials, n_events, n_event_flies)
+    return dict(n_trials=n_trials, n_flies=n_flies, n_events=n_events,
+                n_event_flies=n_event_flies, floor_ok=bool(ok))

@@ -227,3 +227,80 @@ def test_simulate_trials_has_feature_table_columns():
     df = sp.simulate_trials(16, 6, seed=0)
     assert len(df) == 96 and df.fly_id.nunique() == 16 and set(df.cohort) == set(sp.TRAIN_COHORTS)
     assert set(sp.STATE_FEATURES) | {c + "_g" for c in sp.STATE_FEATURES} | set(sp.TARGETS) <= set(df.columns)
+
+
+# ---- Task 4: weighted metrics, bootstrap, floor ----
+from sklearn.metrics import roc_auc_score, r2_score
+from per_analysis import fly_stats
+
+
+def _yp(n=300, seed=0):
+    rng = np.random.default_rng(seed)
+    return (rng.random(n) < 0.3).astype(float), np.round(rng.random(n), 1), rng   # rounded -> ties
+
+
+def test_weighted_auc_matches_sklearn_with_ties():
+    y, p, _ = _yp()
+    assert sp.weighted_auc(y, p) == pytest.approx(roc_auc_score(y, p), abs=1e-12)
+
+
+def test_weighted_auc_integer_weights_equal_duplication_and_rows_match_loop():
+    y, p, rng = _yp()
+    w = rng.integers(0, 4, y.size)
+    assert sp.weighted_auc(y, p, w) == pytest.approx(roc_auc_score(np.repeat(y, w), np.repeat(p, w)), abs=1e-12)
+    W = rng.integers(0, 3, (5, y.size)).astype(float)
+    assert np.allclose(sp.weighted_auc(y, p, W), [sp.weighted_auc(y, p, r) for r in W])
+
+
+def test_weighted_r2_matches_sklearn():
+    rng = np.random.default_rng(1)
+    y, p, w = rng.normal(size=200), rng.normal(size=200), rng.integers(0, 4, 200)
+    assert sp.weighted_r2(y, p) == pytest.approx(r2_score(y, p))
+    assert sp.weighted_r2(y, p, w) == pytest.approx(r2_score(np.repeat(y, w), np.repeat(p, w)))
+
+
+def test_boot_delta_draws_come_from_fly_stats_hier_counts(monkeypatch):
+    y, p, _ = _yp(120)
+    flies = np.repeat(np.arange(20), 6)
+    calls, real = [], fly_stats.hier_counts
+    monkeypatch.setattr(fly_stats, "hier_counts", lambda f, **k: calls.append(k) or real(f, **k))
+    r = sp.boot_metric_delta(y, flies, np.vstack([p, p]), n_boot=300, seed=7)
+    want = np.nanpercentile(sp.weighted_auc(y, p, real(flies, n_boot=300, seed=7).astype(float)), [2.5, 97.5])
+    assert calls == [dict(n_boot=300, seed=7)] and (r["ci_lo"], r["ci_hi"]) == pytest.approx(tuple(want))
+
+
+def test_boot_delta_skips_single_class_resamples():
+    rng = np.random.default_rng(3)
+    flies = np.repeat(np.arange(10), 6)
+    y = np.where(flies < 2, rng.random(60) < 0.5, 0).astype(float)    # positives in 2 flies only
+    r = sp.boot_metric_delta(y, flies, rng.random((2, 60)), rng.random((2, 60)), n_boot=500)
+    assert 0 < r["n_boot_used"] < 500 and np.isfinite([r["ci_lo"], r["ci_hi"]]).all()
+
+
+def test_boot_delta_identical_models_is_zero():
+    y, p, _ = _yp(120)
+    P = np.vstack([p, p])
+    r = sp.boot_metric_delta(y, np.repeat(np.arange(20), 6), P, P, n_boot=200)
+    assert r["estimate"] == 0 and r["ci_lo"] == 0 and r["ci_hi"] == 0
+
+
+def test_cell_ok_floor():
+    assert sp.cell_ok(8, 20, 20, 8) and sp.cell_ok(8, 20)
+    assert not sp.cell_ok(7, 500, 100, 7) and not sp.cell_ok(8, 19)
+    assert not sp.cell_ok(30, 400, 19, 12) and not sp.cell_ok(30, 400, 25, 7)
+
+
+def test_cell_counts_minority_class_and_nan_rows():
+    d = pd.DataFrame(dict(fly_id=np.repeat([f"f{i}" for i in range(10)], 4),
+                          y=[1.0, 1.0, 1.0, np.nan] * 10))
+    c = sp.cell_counts(d, "y")
+    assert (c["n_trials"], c["n_flies"], c["n_events"], c["floor_ok"]) == (30, 10, 0, False)
+
+
+def test_binary_metrics_and_r2_bootstrap_basics():
+    y, p, _ = _yp(200)
+    m = sp.binary_metrics(y, np.vstack([p, p]))
+    assert m["roc_auc"] == pytest.approx(roc_auc_score(y, p)) and m["roc_auc_rep_sd"] == 0
+    assert m["brier_ref"] == pytest.approx(y.mean() * (1 - y.mean()))
+    r = sp.boot_metric_delta(y, np.repeat(np.arange(20), 10), np.vstack([p, p]), metric="r2", n_boot=100)
+    assert np.isfinite(r["estimate"])
