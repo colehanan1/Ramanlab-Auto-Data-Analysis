@@ -6,7 +6,9 @@ Spec: docs/superpowers/specs/2026-12-08-per-retraction-analysis-design.md §5.6-
     PYTHONPATH=src python3 scripts/analysis/per_rest_activity.py build     # per-trial table -> _data/activity_table.csv
     PYTHONPATH=src python3 scripts/analysis/per_rest_activity.py analyze   # tables + figures -> D_resting_position/, E_preodor_activity/
 
-Starved (24 h) = IAA-Odor10sP-Training/Control-24-1 (testing trials). Unstarved = the two
+Starved (24 h) = the ``PER_COHORT`` Training/Control pair (``per_analysis.cohort``; default
+IAA-Odor10sP-Training/Control-24-1, or ``PER_COHORT=3oct-july`` for the July 3Oct-24-0.1 roster;
+outputs go under that cohort's ``results_root``), testing trials. Unstarved = the two
 IAA-Pair*-Control-1-1 (testing) and Paraffin-/Hex-Sensitivity (pretest + testing), unflagged and
 in the day window (first pre-test start in config_new ``analysis.b2b_pair_figures.windows[0]``).
 Light-only trials are never used. Per-fly value = median over the fly's trials (and, separately,
@@ -28,17 +30,33 @@ import pandas as pd  # noqa: E402
 
 from per_analysis import activity as act  # noqa: E402
 from per_analysis import tuck_data as td  # noqa: E402
+from per_analysis.cohort import COHORT, Cohort  # noqa: E402
 from per_analysis.tucks import ClearParams  # noqa: E402
 
-STARVED = ["IAA-Odor10sP-Training-24-1", "IAA-Odor10sP-Control-24-1"]
+
+def starved_short(cohort: Cohort) -> dict[str, str]:
+    """Tick labels of the starved pair: '<cohort label>\nTrained' / '...\nControl'."""
+    return {cohort.training: f"{cohort.label}\nTrained", cohort.control: f"{cohort.label}\nControl"}
+
+
+STARVED = COHORT.datasets                       # [training, control]
+TRAINED, CONTROL = "Trained (24 h)", "Control (24 h)"
 PAIR = ["IAA-PairFirst-Control-1-1", "IAA-PairSecond-Control-1-1"]
 SENS = ["Hex-Sensitivity-1-0.1", "Paraffin-Sensitivity-1-100"]
-SHORT = {"IAA-Odor10sP-Training-24-1": "Odor10sP\nTrained", "IAA-Odor10sP-Control-24-1": "Odor10sP\nControl",
+SHORT = {**starved_short(COHORT),
          "IAA-PairFirst-Control-1-1": "PairFirst\nControl", "IAA-PairSecond-Control-1-1": "PairSecond\nControl",
          "Hex-Sensitivity-1-0.1": "Hex\nSensitivity", "Paraffin-Sensitivity-1-100": "Paraffin\nSensitivity"}
 COHORT_ORDER = STARVED + PAIR + SENS
-PARAMS_JSON = td.RESULTS_ROOT / "_validation" / "detector_params.json"
-OVERLAY = Path("/home/ramanlab/Documents/cole/VSCode/Ramanlab-Auto-Data-Analysis/logs/abdomen_odor10sp_2026-12-09/abdomen_odor10sp.yaml")
+PARAMS_JSON = td.RESULTS_ROOT / "_validation" / "detector_params.json"   # the frozen Odor10sP detector (copied)
+_LOGS = Path("/home/ramanlab/Documents/cole/VSCode/Ramanlab-Auto-Data-Analysis/logs")
+#: abdomen overlay per cohort (only mounting.curl_rise_deg / curl_min_s are read: 10 deg / 0.3 s in both)
+OVERLAYS = {"odor10sp": _LOGS / "abdomen_odor10sp_2026-12-09" / "abdomen_odor10sp.yaml",
+            "3oct-july": _LOGS / "abdomen_3oct_july_2026-12-10" / "abdomen_3oct_july.yaml"}
+OVERLAY = OVERLAYS[COHORT.key]
+#: starved cohorts that span a within-cohort date shift: (cut date, label before, label from).
+#: Odor10sP: Nov 24 vs Dec 4-8. 3Oct July (Jul 20-30) has none.
+ERA_SPLITS = {"odor10sp": ("2026-12-01", "starved_nov", "starved_dec")}
+GLUE_CHANGE = pd.Timestamp("2026-10-06")         # mounting glue switch (proboscis held differently after)
 MIN_FLIES = 8                                    # no between-group test with fewer flies per group
 TABLE = td.RESULTS_ROOT / "_data" / "activity_table.csv"
 D_DIR = td.RESULTS_ROOT / "D_resting_position"
@@ -64,7 +82,7 @@ def build_index() -> pd.DataFrame:
     win = day_window()
     print(f"[build] unstarved day window {win[0]}-{win[1]} (config_new b2b_pair_figures.windows[0])")
     parts = []
-    r = td.load_roster(STARVED)                      # Odor10sP: sessions 11:54-15:36, all in the window
+    r = td.load_roster(STARVED)                      # starved: every roster fly, no day-window cut
     i = td.trial_index(r, phases=("training", "testing"))
     i["odor_set"] = i["phase"].eq("testing")
     parts.append(i)
@@ -89,8 +107,8 @@ def cmd_build(a) -> None:
     idx = build_index()
     t = act.activity_table(idx, td.eye_scale_table(), p, abd_root=td.ABDOMEN_ROOT, curl=curl, workers=a.workers)
     t["starved"] = t["dataset"].isin(STARVED)
-    t["group"] = np.where(t["dataset"].eq(STARVED[0]), "Trained (24 h)",
-                          np.where(t["dataset"].eq(STARVED[1]), "Control (24 h)", "Unstarved"))
+    t["group"] = np.where(t["dataset"].eq(STARVED[0]), TRAINED,
+                          np.where(t["dataset"].eq(STARVED[1]), CONTROL, "Unstarved"))
     t["tod_bin"] = t["start_hour"].map(act.hour_bin)
     TABLE.parent.mkdir(parents=True, exist_ok=True)
     t.drop(columns=[c for c in ("in_window",) if c in t]).to_csv(TABLE, index=False)
@@ -122,7 +140,7 @@ def comparisons(t: pd.DataFrame, measures: list[str], out: Path, n_perm: int) ->
         pfs[view] = pf
         pf.to_csv(out / f"per_fly_{view}.csv", index=False)
         for fam, sub, col, a, b in (("starved_vs_unstarved", pf, "starved", True, False),
-                                    ("trained_vs_control", pf[pf["starved"]], "group", "Trained (24 h)", "Control (24 h)")):
+                                    ("trained_vs_control", pf[pf["starved"]], "group", TRAINED, CONTROL)):
             r = act.compare_groups(sub, col, a, b, measures, n_perm=n_perm, min_n=MIN_FLIES)
             ta = tv[tv["fly_id"].isin(sub.loc[sub[col] == a, "fly_id"])]
             tb = tv[tv["fly_id"].isin(sub.loc[sub[col] == b, "fly_id"])]
@@ -134,7 +152,7 @@ def comparisons(t: pd.DataFrame, measures: list[str], out: Path, n_perm: int) ->
             if sub["starved"].nunique() == 2:
                 r = act.compare_groups(sub, "starved", True, False, measures, n_perm=n_perm, min_n=MIN_FLIES)
                 rig_rows.append(r.assign(view=view, rig=int(rig), comparison="starved_vs_unstarved_within_rig"))
-            for grp, g in sub.groupby("starved"):
+            for grp, g in sub.groupby("starved"):  # noqa: B007
                 for m in measures:
                     v = g[m].dropna()
                     cover.append(dict(view=view, rig=int(rig), starved=grp, measure=m, n_flies=len(v),
@@ -157,6 +175,7 @@ def comparisons(t: pd.DataFrame, measures: list[str], out: Path, n_perm: int) ->
                 rho, p_rho = spearmanr(ok["start_hour"], ok[m]) if len(ok) >= 4 else (np.nan, np.nan)
                 tod_tests.append(dict(view=view, starved=st, measure=m, n_flies=len(ok), n_bins=len(ok_bins),
                                       p_kruskal=kw, spearman_rho=rho, p_spearman=p_rho))
+        rig_rows.append(trained_vs_control_by_rig(pf, measures, n_perm=n_perm).assign(view=view))
     from per_analysis.stats import add_corrections
     res = pd.concat(tests, ignore_index=True)
     res.to_csv(out / "tests_groups.csv", index=False)
@@ -169,20 +188,42 @@ def comparisons(t: pd.DataFrame, measures: list[str], out: Path, n_perm: int) ->
     return dict(pf=pfs, tests=res, tod=tt)
 
 
-def mixed_models(t: pd.DataFrame, measures: list[str], out: Path) -> pd.DataFrame:
-    """``value ~ C(starved) + start_hour + C(rig)``: random intercept per fly on the odor-set
-    trials; OLS on first trials (one row per fly)."""
+def trained_vs_control_by_rig(pf: pd.DataFrame, measures: list[str], *, n_perm: int) -> pd.DataFrame:
+    """Within each rig, the starved cohort's Trained vs Control per-fly values (no test when an
+    arm has fewer than MIN_FLIES flies on that rig). Holm across measures within each rig."""
+    s = pf[pf["starved"].astype(bool)]
+    rows = []
+    for rig in sorted(s["rig"].dropna().unique()):
+        sub = s[s["rig"] == rig]
+        if sub["group"].isin([TRAINED, CONTROL]).any():
+            r = act.compare_groups(sub, "group", TRAINED, CONTROL, measures, n_perm=n_perm, min_n=MIN_FLIES)
+            rows.append(r.assign(rig=int(rig), comparison="trained_vs_control_within_rig"))
+    return pd.concat(rows, ignore_index=True) if rows else pd.DataFrame()
+
+
+def _starved_frame(d: pd.DataFrame) -> pd.DataFrame:
+    return d.assign(starved=d["starved"].astype(int))
+
+
+def _trained_frame(d: pd.DataFrame) -> pd.DataFrame:
+    d = d[d["starved"].astype(bool)]
+    return d.assign(trained=d["group"].eq(TRAINED).astype(int))
+
+
+def _models(t: pd.DataFrame, measures: list[str], *, col: str, formula: str, prep) -> pd.DataFrame:
+    """``formula`` with a random intercept per fly on the odor-set trials (view ``all``); OLS HC3
+    on first trials (one row per fly). ``prep`` adds the 0/1 ``col``. Holm across measures per
+    (view, term). The model summaries are in ``.attrs['text']``."""
     import statsmodels.formula.api as smf
     from per_analysis.stats import fit_mixedlm, holm
     rows, text = [], []
     for view in ("all", "first"):
-        d = (t[t["odor_set"]] if view == "all" else t[t["first_trial"]]).copy()
-        d["starved"] = d["starved"].astype(int)
+        d = prep((t[t["odor_set"]] if view == "all" else t[t["first_trial"]]).copy())
         for m in measures:
-            dm = d[["fly_id", "starved", "start_hour", "rig", m]].dropna().rename(columns={m: "value"})
-            if dm["starved"].nunique() < 2 or dm.groupby("starved")["fly_id"].nunique().min() < MIN_FLIES:
+            dm = d[["fly_id", col, "start_hour", "rig", m]].dropna().rename(columns={m: "value"})
+            if dm[col].nunique() < 2 or dm.groupby(col)["fly_id"].nunique().min() < MIN_FLIES:
                 continue
-            f = "value ~ C(starved) + start_hour + C(rig)"
+            f = formula
             if view == "all":
                 with warnings.catch_warnings():
                     warnings.simplefilter("ignore")
@@ -206,8 +247,25 @@ def mixed_models(t: pd.DataFrame, measures: list[str], out: Path) -> pd.DataFram
         res["p_holm_measures"] = np.nan
         for (v, term), g in res.groupby(["view", "term"]):
             res.loc[g.index, "p_holm_measures"] = holm(g["p"].to_numpy(float))
+    res.attrs["text"] = "\n\n".join(text)
+    return res
+
+
+def mixed_models(t: pd.DataFrame, measures: list[str], out: Path) -> pd.DataFrame:
+    """``value ~ C(starved) + start_hour + C(rig)``: random intercept per fly on the odor-set
+    trials; OLS on first trials (one row per fly)."""
+    res = _models(t, measures, col="starved", formula="value ~ C(starved) + start_hour + C(rig)", prep=_starved_frame)
     res.to_csv(out / "models_starved_hour_rig.csv", index=False)
-    (out / "models_starved_hour_rig.txt").write_text("\n\n".join(text))
+    (out / "models_starved_hour_rig.txt").write_text(res.attrs["text"])
+    return res
+
+
+def trained_models(t: pd.DataFrame, measures: list[str], out: Path) -> pd.DataFrame:
+    """Starved flies only: ``value ~ C(trained) + start_hour + C(rig)`` (trained vs control
+    adjusted for rig and start hour), same model types as ``mixed_models``."""
+    res = _models(t, measures, col="trained", formula="value ~ C(trained) + start_hour + C(rig)", prep=_trained_frame)
+    res.to_csv(out / "models_trained_hour_rig.csv", index=False)
+    (out / "models_trained_hour_rig.txt").write_text(res.attrs["text"])
     return res
 
 
@@ -226,18 +284,57 @@ def session_drift(t: pd.DataFrame, measures: list[str], out: Path, n_perm: int) 
             rows.append(dict(dataset=ds, measure=m, n_flies=len(v), median_change=v.median() if len(v) else np.nan,
                              first_median=first.reindex(g.index)[m].median(), odor_set_median=allv.reindex(g.index)[m].median()))
     pd.DataFrame(rows).to_csv(out / "session_drift_by_cohort.csv", index=False)
-    act.compare_groups(delta.reset_index(), "starved", True, False, measures, n_perm=n_perm,
-                       min_n=MIN_FLIES).to_csv(out / "session_drift_tests.csv", index=False)
+    d = delta.reset_index()
+    pd.concat([act.compare_groups(d, "starved", True, False, measures, n_perm=n_perm,
+                                  min_n=MIN_FLIES).assign(comparison="starved_vs_unstarved"),
+               act.compare_groups(d[d["starved"].astype(bool)], "group", TRAINED, CONTROL, measures, n_perm=n_perm,
+                                  min_n=MIN_FLIES).assign(comparison="trained_vs_control")],
+              ignore_index=True).to_csv(out / "session_drift_tests.csv", index=False)
 
 
 def _date(t: pd.DataFrame) -> pd.Series:
     return pd.to_datetime(t["session_start"], errors="coerce").dt.normalize()
 
 
+def era_labels(pf: pd.DataFrame, split: tuple[str, str, str]) -> np.ndarray:
+    cut, before, after = split
+    return np.where(~pf["starved"].astype(bool), "unstarved",
+                    np.where(pf["date"] < pd.Timestamp(cut), before, after))
+
+
+def date_axis(dates: pd.Series, gap_days: int = 30):
+    """None when the session dates have no gap > ``gap_days`` (plot real dates). Otherwise a
+    categorical axis: (x per value = rank of its date, tick positions, 'Mon DD' labels, x of
+    each break between dates more than ``gap_days`` apart)."""
+    u = sorted(pd.Series(dates).dropna().unique())
+    if len(u) < 2:
+        return None
+    gaps = np.diff(np.asarray(u, dtype="datetime64[ns]")) > np.timedelta64(gap_days, "D")
+    if not gaps.any():
+        return None
+    pos = {pd.Timestamp(d): i for i, d in enumerate(u)}
+    x = pd.Series(dates).map(lambda d: pos.get(pd.Timestamp(d), np.nan) if pd.notna(d) else np.nan)
+    return (x, list(range(len(u))), [pd.Timestamp(d).strftime("%b %d") for d in u],
+            [i + 0.5 for i in np.flatnonzero(gaps)])
+
+
+def confound_note(starved_dates, unstarved_dates) -> str:
+    """'' unless the starved and unstarved sessions straddle the glue change; else a one-line
+    date + glue confound warning with both date ranges."""
+    s, u = pd.Series(pd.to_datetime(starved_dates)).dropna(), pd.Series(pd.to_datetime(unstarved_dates)).dropna()
+    if not len(s) or not len(u) or ((s.max() < GLUE_CHANGE) == (u.max() < GLUE_CHANGE)
+                                    and (s.min() < GLUE_CHANGE) == (u.min() < GLUE_CHANGE)):
+        return ""
+    f = lambda v: f"{v.min():%b %d}–{v.max():%b %d}"  # noqa: E731
+    return (f"starved {f(s)} vs unstarved {f(u)}: date and mounting glue (changed ~Oct 6) differ, so starved vs "
+            f"unstarved is confounded; trained vs control is the clean comparison")
+
+
 def date_check(t: pd.DataFrame, measures: list[str], out: Path, n_perm: int) -> None:
-    """Session-date check: per-batch medians, and starved vs unstarved with the starved flies
-    split by recording date (before / from December), because the starved cohort spans a shift
-    in resting position between the Nov 24 and the Dec 4-8 sessions."""
+    """Session-date check: per-batch medians, a by-date figure, the starved arms by date, and
+    (for a cohort in ``ERA_SPLITS``) starved vs unstarved with the starved flies split by
+    recording date. Odor10sP spans a shift in resting position between the Nov 24 and the
+    Dec 4-8 sessions; 3Oct July (Jul 20-30) has no such split, so that table is skipped."""
     import matplotlib.pyplot as plt
     t = t.assign(date=_date(t))
     rows = []
@@ -248,32 +345,76 @@ def date_check(t: pd.DataFrame, measures: list[str], out: Path, n_perm: int) -> 
                          **{f"{m}_first": g.loc[g["first_trial"], m].median() for m in measures},
                          **{f"{m}_odor_trials": o[m].median() for m in measures}))
     pd.DataFrame(rows).sort_values(["date", "dataset", "batch"]).to_csv(out / "by_batch.csv", index=False)
+    split = ERA_SPLITS.get(COHORT.key)
+    if split is None:
+        print(f"[analyze] {COHORT.label}: no within-cohort date split; tests_starved_by_era.csv not written")
     res = []
     for view in ("all", "first"):
         pf = act.per_fly_values(t.assign(date=t["date"]), measures, view=view, carry=["date"])
-        pf["era"] = np.where(~pf["starved"], "unstarved",
-                             np.where(pf["date"] < pd.Timestamp("2026-12-01"), "starved_nov", "starved_dec"))
-        for era in ("starved_nov", "starved_dec"):
-            r = act.compare_groups(pf[pf["era"].isin([era, "unstarved"])], "era", era, "unstarved", measures,
-                                   n_perm=n_perm, min_n=MIN_FLIES)
-            res.append(r.assign(view=view))
+        if split is not None:
+            pf["era"] = era_labels(pf, split)
+            for era in split[1:]:
+                r = act.compare_groups(pf[pf["era"].isin([era, "unstarved"])], "era", era, "unstarved", measures,
+                                       n_perm=n_perm, min_n=MIN_FLIES)
+                res.append(r.assign(view=view))
         if view == "all":
+            st_d, un_d = pf.loc[pf["starved"], "date"], pf.loc[~pf["starved"], "date"]
+            ax_cat = date_axis(pf["date"])
             fig, axes = _grid(len(measures))
             for ax, m in zip(axes, measures):
                 _style(ax)
                 for st, c in ((False, UNSTARVED_C), (True, STARVED_C)):
                     g = pf[pf["starved"] == st]
-                    ax.scatter(g["date"], g[m], s=14, color=c, alpha=0.65, lw=0,
+                    x = g["date"] if ax_cat is None else ax_cat[0].loc[g.index]
+                    ax.scatter(x, g[m], s=14, color=c, alpha=0.65, lw=0,
                                label=f"{'starved' if st else 'unstarved'} ({int(g[m].notna().sum())} flies)")
+                if ax_cat is None:
+                    ax.tick_params(axis="x", rotation=45)
+                else:
+                    ax.set_xticks(ax_cat[1], ax_cat[2], rotation=90, fontsize=6.5)
+                    for b in ax_cat[3]:
+                        ax.axvline(b, color=INK2, lw=1, ls="--")
                 ax.set_ylabel(LABEL[m], fontsize=9, color=INK)
-                ax.tick_params(axis="x", rotation=45)
                 ax.legend(fontsize=7, frameon=False)
-            fig.suptitle("Per-fly value (median over odor trials) by session date: the starved cohort spans Nov 24 and Dec 4-8",
+            gap = "" if ax_cat is None else "; x = session dates in order (dashed = gap > 30 days, not to scale)"
+            fig.suptitle(f"Per-fly value (median over odor trials) by session date: starved {COHORT.label} "
+                         f"{st_d.min():%b %d}–{st_d.max():%b %d}, unstarved {un_d.min():%b %d}–{un_d.max():%b %d}{gap}",
                          fontsize=10, color=INK, x=0.01, ha="left")
             fig.tight_layout(rect=(0, 0, 1, 0.95))
             fig.savefig(out / "fig_by_date_all.png", dpi=150)
             plt.close(fig)
-    pd.concat(res, ignore_index=True).to_csv(out / "tests_starved_by_era.csv", index=False)
+            fig_by_date_arms(pf, measures, out)
+    if res:
+        pd.concat(res, ignore_index=True).to_csv(out / "tests_starved_by_era.csv", index=False)
+
+
+def fig_by_date_arms(pf: pd.DataFrame, measures: list[str], out: Path) -> None:
+    """Starved cohort only: per-fly values (median over odor trials) by session date, Trained
+    (filled) vs Control (hollow), with the per-date median of each arm."""
+    import matplotlib.pyplot as plt
+    s = pf[pf["starved"].astype(bool)]
+    fig, axes = _grid(len(measures))
+    for ax, m in zip(axes, measures):
+        _style(ax)
+        for grp, dx, hollow in ((TRAINED, -0.18, False), (CONTROL, 0.18, True)):
+            g = s[s["group"] == grp]
+            x = g["date"] + pd.to_timedelta(dx, unit="D")
+            ax.scatter(x, g[m], s=18, facecolor="none" if hollow else STARVED_C, edgecolor=STARVED_C, lw=1.0,
+                       alpha=0.8, zorder=3, label=f"{grp.split(' ')[0]} ({int(g[m].notna().sum())} flies)")
+            for d, v in g.groupby("date")[m]:
+                if v.notna().any():
+                    ax.plot([d + pd.to_timedelta(dx - 0.15, unit="D"), d + pd.to_timedelta(dx + 0.15, unit="D")],
+                            [v.median()] * 2, color=INK, lw=2, zorder=4, solid_capstyle="round")
+        days = sorted(s["date"].dropna().unique())
+        ax.set_xticks(days, [pd.Timestamp(d).strftime("%b %d") for d in days], rotation=45, fontsize=7)
+        ax.set_ylabel(LABEL[m], fontsize=9, color=INK)
+        ax.legend(fontsize=7, frameon=False)
+    fig.suptitle(f"{COHORT.label} starved cohort by session date: Trained (filled) vs Control (hollow); "
+                 f"bars = per-date median of the per-fly values\nper-fly value = median over the fly's testing trials; "
+                 f"each batch belongs to one arm (batch nested in arm); Trained left, Control right of each date", fontsize=10, color=INK, x=0.01, ha="left")
+    fig.tight_layout(rect=(0, 0, 1, 0.93))
+    fig.savefig(out / "fig_by_date_trained_vs_control.png", dpi=150)
+    plt.close(fig)
 
 
 def pooled_event_rates(t: pd.DataFrame, out: Path, n_perm: int) -> None:
@@ -289,7 +430,7 @@ def pooled_event_rates(t: pd.DataFrame, out: Path, n_perm: int) -> None:
     pf.to_csv(out / "event_rates_pooled_per_fly.csv", index=False)
     meas = ["ext_rate_pooled", "tuck_rate_pooled"]
     res = [act.compare_groups(pf, "starved", True, False, meas, n_perm=n_perm, min_n=MIN_FLIES).assign(comparison="starved_vs_unstarved"),
-           act.compare_groups(pf[pf["starved"]], "group", "Trained (24 h)", "Control (24 h)", meas, n_perm=n_perm,
+           act.compare_groups(pf[pf["starved"]], "group", TRAINED, CONTROL, meas, n_perm=n_perm,
                               min_n=MIN_FLIES).assign(comparison="trained_vs_control")]
     pd.concat(res, ignore_index=True).to_csv(out / "event_rates_pooled_tests.csv", index=False)
     coh = o.groupby(["dataset", "starved"]).agg(n_flies=("fly_id", "nunique"), n_trials=("fly_id", "size"),
@@ -338,16 +479,16 @@ def _p(v) -> str:
     return "n/a" if not np.isfinite(v) else ("<0.001" if v < 0.001 else f"{v:.3f}")
 
 
-def _dots(ax, x, v, color, rng, hollow=False) -> None:
+def _dots(ax, x, v, color, rng, hollow=False, half=0.26, jitter=0.16) -> None:
     v = np.asarray(v, float)
     v = v[np.isfinite(v)]
     if not len(v):
         return
-    xs = x + rng.uniform(-0.16, 0.16, len(v))
+    xs = x + rng.uniform(-jitter, jitter, len(v))
     ax.scatter(xs, v, s=16, facecolor="none" if hollow else color, edgecolor=color, lw=1.0, alpha=0.75, zorder=3)
     q1, med, q3 = np.percentile(v, [25, 50, 75])
     ax.plot([x, x], [q1, q3], color=INK, lw=2, zorder=4, solid_capstyle="round")
-    ax.plot([x - 0.26, x + 0.26], [med, med], color=INK, lw=2.4, zorder=4, solid_capstyle="round")
+    ax.plot([x - half, x + half], [med, med], color=INK, lw=2.4, zorder=4, solid_capstyle="round")
 
 
 def _grid(n: int):
@@ -388,10 +529,14 @@ def fig_groups(t, r, measures, out, part, view) -> None:
                      f"trained vs control: MW p(Holm) {_p(tc['p_mw_holm'])}, perm {_p(tc['p_perm_holm'])}",
                      fontsize=8, color=INK, loc="left")
     title = {"D": "Resting proboscis position before odor", "E": "Pre-odor activity"}[part]
+    d = _date(t.drop_duplicates("fly_id"))
+    note = confound_note(d[t.drop_duplicates("fly_id")["starved"].to_numpy()],
+                         d[~t.drop_duplicates("fly_id")["starved"].to_numpy()])
     fig.suptitle(f"{title}: 24 h starved (orange; hollow = control arm) vs unstarved day-window flies (blue)\n"
-                 f"{_caption(view)}; bars = per-fly median and IQR; tests on per-fly values, Holm across measures",
+                 f"{_caption(view)}; bars = per-fly median and IQR; tests on per-fly values, Holm across measures"
+                 + (f"\nCAUTION: {note}" if note else ""),
                  fontsize=10, color=INK, x=0.01, ha="left")
-    fig.tight_layout(rect=(0, 0, 1, 0.95))
+    fig.tight_layout(rect=(0, 0, 1, 0.93 if note else 0.95))
     fig.savefig(out / f"fig_groups_{view}.png", dpi=150)
     plt.close(fig)
 
@@ -406,19 +551,20 @@ def fig_by_rig(t, r, measures, out, part, view) -> None:
         _style(ax)
         ticks, labels = [], []
         for k, rig in enumerate((1, 2, 3)):
-            for dx, st in ((-0.22, True), (0.22, False)):
-                sel = (pf["rig"] == rig) & (pf["starved"] == st)
-                v = pf.loc[sel, m]
+            for dx, grp, tag in ((-0.3, TRAINED, "T"), (0.0, CONTROL, "C"), (0.3, "Unstarved", "U")):
+                ids = pf.loc[(pf["rig"] == rig) & (pf["group"] == grp), "fly_id"]
+                v = pf.loc[(pf["rig"] == rig) & (pf["group"] == grp), m]
                 x = k + dx
-                _dots(ax, x, v, STARVED_C if st else UNSTARVED_C, rng)
-                nt = int(tv.loc[(tv["rig"] == rig) & (tv["starved"] == st), m].notna().sum())
+                _dots(ax, x, v, UNSTARVED_C if tag == "U" else STARVED_C, rng, hollow=tag == "C", half=0.12, jitter=0.08)
+                nt = int(tv.loc[tv["fly_id"].isin(ids), m].notna().sum())
                 ticks.append(x)
-                labels.append(f"{'S' if st else 'U'}\n{int(v.notna().sum())}f\n{nt}t")
+                labels.append(f"{tag}\n{int(v.notna().sum())}f\n{nt}t")
         ax.set_xticks(ticks, labels, fontsize=7, color=INK2)
         for k in range(3):
             ax.text(k, 1.01, f"rig {k + 1}", transform=ax.get_xaxis_transform(), ha="center", fontsize=8, color=INK)
         ax.set_ylabel(LABEL[m], fontsize=9, color=INK)
-    fig.suptitle(f"By rig: S = 24 h starved (orange), U = unstarved (blue); f = flies, t = trials\n{_caption(view)}",
+    fig.suptitle(f"By rig: T / C = 24 h starved {COHORT.label} Trained (filled) / Control (hollow), U = unstarved (blue); "
+                 f"f = flies, t = trials\n{_caption(view)}; trained vs control within rig: tests_by_rig.csv",
                  fontsize=10, color=INK, x=0.01, ha="left")
     fig.tight_layout(rect=(0, 0, 1, 0.95))
     fig.savefig(out / f"fig_by_rig_{view}.png", dpi=150)
@@ -472,6 +618,7 @@ def cmd_analyze(a) -> None:
         out.mkdir(parents=True, exist_ok=True)
         r = comparisons(t, measures, out, a.n_perm)
         mm = mixed_models(t, measures, out)
+        trained_models(t, measures, out)
         by_phase(t, measures, out)
         session_drift(t, measures, out, a.n_perm)
         date_check(t, measures, out, a.n_perm)
