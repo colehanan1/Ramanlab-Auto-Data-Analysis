@@ -1176,9 +1176,9 @@ def cmd_simple(a) -> None:
     for dd in dirs.values():
         dd.mkdir(parents=True, exist_ok=True)
     n = 0
-    if not IS_O10:              # one figure, every odor (user 2026-12-11)
+    if not IS_O10 or a.grid:    # one figure, every odor (user 2026-12-11)
         tr = COHORT.trained_odor
-        rows = [("All odors pooled", real)]
+        rows = [("All real odors pooled" if (~real & starved).any() else "All odors pooled", real)]
         for o, ol in ODORS:
             om = t["odor"].eq(o)
             if (om & starved).any():
@@ -1188,8 +1188,10 @@ def cmd_simple(a) -> None:
         f = _grid_fig(t, sig, x, rows, cols, plt, f"{LBL}: {ABD['name']} and PER around each odor, "
                       "Training vs Control",
                       base + f" Shaded = {STARVED_S:.0f} s odor. Each row has its own scales, shared by its two "
-                      f"panels. Each fly has 1 trial per odor ({nrep} for the trained odor, trials 1 and 8).")
-        out = OUT11 / "trained_vs_control_all_odors.png"
+                      f"panels. Each fly has 1 trial per odor ({nrep} for the trained odor, trials "
+                      f"{COHORT.repeat_trials[0]} and {COHORT.repeat_trials[1]}).")
+        out = OUT11 / ("trained_vs_control_all_odors.png" if not IS_O10 else
+                       "3_starved_trained_vs_control_all_odors.png")
         f.savefig(out, dpi=110)
         plt.close(f)
         print(f"[simple] -> {out}")
@@ -1248,6 +1250,8 @@ def main(argv=None) -> None:
     sm = sub.add_parser("simple")
     sm.add_argument("--abdomen", choices=sorted(ABD_MODES), default="speed",
                     help="abdomen measure: speed (J11) or tip distance from the resting tip (J12)")
+    sm.add_argument("--grid", action="store_true",
+                    help="only the one-figure trained-vs-control grid, every odor (always on for non-default cohorts)")
     sm.set_defaults(fn=cmd_simple)
     a = ap_.parse_args(argv)
     a.fn(a)
