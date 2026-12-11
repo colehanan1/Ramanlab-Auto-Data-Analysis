@@ -221,3 +221,85 @@ def test_select_restricted_to_a_set_counts_the_phase_drops():                   
     assert o10(post) == o10(pooled) == o10(trials)          # the starved side is the same in every set
     n_pre = int((trials["cohort"].eq("sensitivity") & trials["phase"].eq("pretest")).sum())
     assert drops.set_index(["cohort", "reason"]).loc[("sensitivity", "phase not in set"), "n_trials"] == n_pre
+
+
+# ---- Task 2: feature matrices -------------------------------------------------------------------------
+
+def test_frames_maps_seconds_to_onset_aligned_frames():
+    assert od.frames((-2.0, 10.0)) == slice(320, 800) and od.frames((-10.0, 0.0)) == slice(0, 400)
+
+
+def test_binned_subtracts_the_trial_median_of_the_2s_before_onset_then_averages_half_seconds():
+    A = np.full((2, 1800), 5.0); A[:, 400:] = 7.0; A[1, 400:420] = np.nan
+    B = od.binned(A, od.EVOKED_WIN)
+    assert B.shape == (2, 24) and B[0].tolist() == [0.0] * 4 + [2.0] * 20
+    assert np.isnan(B[1, 4]) and B[1, 5] == 2.0
+    assert od.binned(A, od.EVOKED_WIN, baseline=None)[0, 0] == 5.0
+
+
+def test_feature_matrix_concatenates_signals_with_named_columns():
+    _, tr = fake_layer(n_o10=1, n_sens=0)
+    X, names = od.feature_matrix(tr, od.PER_SIGNALS)
+    assert X.shape == (9, 48) and names[0] == "per_eu@-2.0s" and names[-1] == "per_speed@+9.5s"
+
+
+def test_evoked_features_ignore_frames_outside_their_window():
+    _, tr = fake_layer(n_o10=1, n_sens=0)
+    X0, _ = od.feature_matrix(tr, od.FAMILIES["both"])
+    for k in od.LOAD_SIGNALS:
+        tr[k][:, :320] += 50.0; tr[k][:, 800:] -= 50.0
+    np.testing.assert_array_equal(X0, od.feature_matrix(tr, od.FAMILIES["both"])[0])
+
+
+def test_pre_odor_matrix_is_blind_to_everything_after_onset():
+    trials, tr = fake_layer(n_o10=1, n_sens=0)
+    tr["abd_bend"] = tr["abd_bend_rel"] + 12.5
+    X0, names = od.pre_odor_matrix(tr, trials, od.FAMILIES["both"])
+    for k in od.LOAD_SIGNALS:
+        tr[k][:, 400:] = 99.0
+    np.testing.assert_array_equal(X0, od.pre_odor_matrix(tr, trials, od.FAMILIES["both"])[0])
+    assert X0.shape == (9, 7 * 20 + 2) and names[-2:] == ["rest_per_eu", "rest_bend_deg"]
+    np.testing.assert_allclose(X0[:, -1], 12.5, atol=1e-4)
+    np.testing.assert_allclose(X0[:, -2], trials["rest_per_eu"], atol=1e-6)
+    assert od.pre_odor_matrix(tr, trials, od.PER_SIGNALS)[1][-1] == "rest_per_eu"
+
+
+def test_summary_matrix_peak_latency_area_known_answer():
+    _, tr = fake_layer(n_o10=1, n_sens=0)
+    for k in od.LOAD_SIGNALS:
+        tr[k][:] = 0.0
+    tr["per_eu"][0, 420:460] = 2.0                           # +0.5..+1.5 s
+    tr["per_eu"][0, 520:560] = -1.0                          # +3.0..+4.0 s
+    X, names = od.summary_matrix(tr, ("per_eu",))
+    v = dict(zip(names, X[0]))
+    assert len(names) == 12 and v["per_eu|0-2s|peak_pos"] == 2.0 and v["per_eu|0-2s|peak_neg"] == 0.0
+    assert v["per_eu|0-2s|latency_s"] == pytest.approx(0.55) and v["per_eu|0-2s|area"] == pytest.approx(2.0)
+    assert v["per_eu|2-5s|peak_neg"] == -1.0 and v["per_eu|2-5s|area"] == pytest.approx(-1.0)
+    assert v["per_eu|2-5s|latency_s"] == pytest.approx(3.05)
+
+
+def test_summary_matrix_all_nan_window_is_nan():
+    _, tr = fake_layer(n_o10=1, n_sens=0)
+    tr["per_eu"][0, 400:] = np.nan
+    X, names = od.summary_matrix(tr, ("per_eu",))
+    assert np.isnan(X[0]).all() and np.isfinite(X[1]).all()
+
+
+def test_position_values_and_onehot():
+    trials, _ = fake_layer(n_o10=2, n_sens=0, traces=False)
+    X, names = od.onehot_matrix(od.position_values(trials))
+    assert X.shape == (18, 18) and set(X.sum(axis=1)) == {1.0}         # 2 datasets x 9 trial numbers
+    assert "IAA-Odor10sP-Training-24-1|testing|1" in names
+    assert od.onehot_matrix(od.position_values(trials, by="session"))[0].shape == (18, 9)   # positions 7-15
+    bt = od.position_values(trials, by="batch_trial")
+    assert bt[0] == "IAA-Odor10sP-Training-24-1|december_01_batch_1|testing|1" and len(set(bt)) == 18
+    assert od.batch_values(trials)[0] == "IAA-Odor10sP-Training-24-1/december_01_batch_1"
+
+
+def test_time_windows_and_column_selection():
+    w = od.tr_windows()
+    assert len(w) == 29 and w[0] == (-5.0, -4.0) and w[-1] == (9.0, 10.0)
+    _, tr = fake_layer(n_o10=1, n_sens=0)
+    X, names = od.feature_matrix(tr, od.FAMILIES["both"], od.TR_RANGE, baseline=None)
+    assert X.shape == (9, 7 * 30)
+    assert [names[i] for i in od.select_columns(names, ("per_eu",), (0.0, 1.0))] == ["per_eu@+0.0s", "per_eu@+0.5s"]

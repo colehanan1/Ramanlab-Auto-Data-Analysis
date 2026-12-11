@@ -138,3 +138,128 @@ def fixed_positions(trials: pd.DataFrame, *, max_positions: int = 2, min_share: 
 def meets_floor(n_trials: int, n_flies: int) -> bool:
     """Sample-size floor: estimate and test a cell only with >= 8 flies and >= 20 trials."""
     return n_flies >= MIN_FLIES and n_trials >= MIN_TRIALS
+
+
+# ---- feature matrices ---------------------------------------------------------------------------------
+
+def _nanmedian_rows(A: np.ndarray) -> np.ndarray:
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        return np.nanmedian(A, axis=1)
+
+
+def binned(A: np.ndarray, win: tuple[float, float], *, bin_s: float = BIN_S,
+           baseline: tuple[float, float] | None = BASELINE_WIN) -> np.ndarray:
+    """(n, n_bins) NaN-means of ``bin_s`` bins over ``win``; each row first has its own NaN-median over
+    ``baseline`` subtracted (none when ``baseline`` is None)."""
+    from per_analysis import abdomen_odor
+    A = np.asarray(A, float)
+    if baseline is not None:
+        A = A - _nanmedian_rows(A[:, frames(baseline)])[:, None]
+    return abdomen_odor.bin_rows(A[:, frames(win)], int(round(bin_s * FPS)), "mean")
+
+
+def _bin_names(sig: str, win: tuple[float, float], bin_s: float, n: int) -> list[str]:
+    return [f"{sig}@{win[0] + i * bin_s:+.1f}s" for i in range(n)]
+
+
+def feature_matrix(traces: Mapping[str, np.ndarray], signals: Sequence[str],
+                   win: tuple[float, float] = EVOKED_WIN, *,
+                   baseline: tuple[float, float] | None = BASELINE_WIN,
+                   bin_s: float = BIN_S) -> tuple[np.ndarray, list[str]]:
+    """Binned evoked features, signals side by side: float32 matrix and column names."""
+    blocks, names = [], []
+    for sig in signals:
+        B = binned(traces[sig], win, bin_s=bin_s, baseline=baseline)
+        blocks.append(B)
+        names += _bin_names(sig, win, bin_s, B.shape[1])
+    return np.hstack(blocks).astype(np.float32), names
+
+
+def summary_matrix(traces: Mapping[str, np.ndarray], signals: Sequence[str], *,
+                   windows: Sequence[tuple[float, float]] = SUMMARY_WINS,
+                   baseline: tuple[float, float] | None = BASELINE_WIN) -> tuple[np.ndarray, list[str]]:
+    """Per signal and window: peak_pos, peak_neg, latency_s, area, on 0.1 s bins (baseline-subtracted)."""
+    import warnings
+    cols, names = [], []
+    for sig in signals:
+        for a, b in windows:
+            B = binned(traces[sig], (a, b), bin_s=SUMMARY_BIN_S, baseline=baseline)
+            finite = np.isfinite(B)
+            any_ok = finite.any(axis=1)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                pos = np.nanmax(B, axis=1)
+                neg = np.nanmin(B, axis=1)
+                area = np.nanmean(B, axis=1) * (b - a)
+            idx = np.argmax(np.where(finite, np.abs(B), -1.0), axis=1)
+            lat = np.where(any_ok, a + (idx + 0.5) * SUMMARY_BIN_S, np.nan)
+            for stat, v in (("peak_pos", pos), ("peak_neg", neg), ("latency_s", lat), ("area", area)):
+                cols.append(np.where(any_ok, v, np.nan))
+                names.append(f"{sig}|{a:g}-{b:g}s|{stat}")
+    return np.column_stack(cols).astype(np.float32), names
+
+
+def pre_odor_matrix(traces: Mapping[str, np.ndarray], trials: pd.DataFrame,
+                    signals: Sequence[str]) -> tuple[np.ndarray, list[str]]:
+    """Leakage control: -10..0 s bins (no baseline subtraction) plus resting levels. Nothing at or after onset."""
+    X, names = feature_matrix(traces, signals, PRE_WIN, baseline=None)
+    blocks, extra = [X], list(names)
+    if any(s in PER_SIGNALS for s in signals):
+        blocks.append(trials["rest_per_eu"].to_numpy(float)[:, None].astype(np.float32))
+        extra.append("rest_per_eu")
+    if "abd_bend_rel" in signals:
+        d = np.asarray(traces["abd_bend"], float)[:, :ONSET] - np.asarray(traces["abd_bend_rel"], float)[:, :ONSET]
+        blocks.append(_nanmedian_rows(d)[:, None].astype(np.float32))
+        extra.append("rest_bend_deg")
+    return np.hstack(blocks), extra
+
+
+def position_values(trials: pd.DataFrame, *, by: str = "protocol") -> np.ndarray:
+    """Position labels per trial: protocol (dataset|phase|trial_num), session (trial_pos) or batch_trial."""
+    if by == "protocol":
+        v = trials["dataset"].astype(str) + "|" + trials["phase"].astype(str) + "|" + trials["trial_num"].astype(str)
+    elif by == "session":
+        v = trials["trial_pos"].astype(str)
+    elif by == "batch_trial":
+        v = (trials["dataset"].astype(str) + "|" + trials["batch"].astype(str) + "|"
+             + trials["phase"].astype(str) + "|" + trials["trial_num"].astype(str))
+    else:
+        raise ValueError(f"unknown position kind {by!r}")
+    return v.to_numpy(dtype=object)
+
+
+def batch_values(trials: pd.DataFrame) -> np.ndarray:
+    """``dataset/batch`` per trial."""
+    return (trials["dataset"].astype(str) + "/" + trials["batch"].astype(str)).to_numpy(dtype=object)
+
+
+def onehot_matrix(values) -> tuple[np.ndarray, list[str]]:
+    """One-hot columns in sorted order of the distinct values."""
+    values = np.asarray(values, dtype=object)
+    names = sorted(set(values.tolist()))
+    pos = {n: i for i, n in enumerate(names)}
+    X = np.zeros((len(values), len(names)), np.float32)
+    X[np.arange(len(values)), [pos[v] for v in values]] = 1.0
+    return X, names
+
+
+def tr_windows(range_s: tuple[float, float] = TR_RANGE, win_s: float = TR_WIN_S,
+               step_s: float = TR_STEP_S) -> list[tuple[float, float]]:
+    """Sliding windows (start, end) in s from onset, each fully inside ``range_s``."""
+    out, a = [], range_s[0]
+    while a + win_s <= range_s[1] + 1e-9:
+        out.append((round(a, 6), round(a + win_s, 6)))
+        a += step_s
+    return out
+
+
+def select_columns(names: Sequence[str], signals: Sequence[str], win: tuple[float, float]) -> np.ndarray:
+    """Indices of ``signals``' binned columns whose bin start lies in [win[0], win[1])."""
+    out = []
+    for i, n in enumerate(names):
+        sig, _, start = n.partition("@")
+        if sig in signals and start.endswith("s") and win[0] - 1e-9 <= float(start[:-1]) < win[1] - 1e-9:
+            out.append(i)
+    return np.asarray(out, dtype=int)
