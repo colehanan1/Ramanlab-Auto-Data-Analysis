@@ -1,10 +1,13 @@
 """Tests for per_analysis.triggered (branch L: event-triggered averages at 40 fps)."""
+import json
+
 import numpy as np
 import pandas as pd
 import pytest
 
 from per_analysis import coupling_data as cd
 from per_analysis import triggered as tg
+from scripts.analysis import per_triggered as pt
 
 
 def _trials(rows):
@@ -217,3 +220,190 @@ def test_c1_style_uses_c1_baseline_and_event_sem():
     w = np.vstack([np.where(tg.TAU < -0.5, 0.0, 2.0), np.where(tg.TAU < -0.5, 0.0, 4.0)])
     m, sem = tg.c1_style(w)
     assert np.allclose(m[tg.TAU >= 0], 3.0) and np.allclose(sem[tg.TAU >= 0], 1.0)
+
+
+# ---------------------------------------------------------------- Task 3: cells, checkpoints, Holm, build/analyze
+FAST = pt.Params(n_boot=20, n_null=5, n_perm=50, seed=0)
+
+
+def _window_of(onset, odor_s):
+    return "before" if onset < 0 else "onset_0_3" if onset < 3 else "during" if onset < odor_s else "after"
+
+
+def _synthetic_dataset(n_sens=16, seed=0):
+    """16 Odor10sP flies (trained/control alternating) + ``n_sens`` Sensitivity flies, 4 shared odors, one
+    trial per fly x odor (x phase for Sensitivity), one event of each kind per trial, N(0, 1) traces."""
+    rng = np.random.default_rng(seed)
+    rows = []
+    for f in range(16):
+        for o in range(4):
+            rows.append(dict(cohort="odor10sp", group="trained" if f % 2 == 0 else "control", phase="testing",
+                             odor=f"odor{o}", fly_id=f"od{f}", odor_dur_s=10.0, has_abdomen=True))
+    for f in range(n_sens):
+        for ph in ("pretest", "testing"):
+            for o in range(4):
+                rows.append(dict(cohort="sensitivity", group="unstarved", phase=ph, odor=f"odor{o}",
+                                 fly_id=f"se{f}", odor_dur_s=30.0, has_abdomen=True))
+    trials = _trials(rows)
+    ev = []
+    for r in trials.itertuples():
+        odor_s = cd.COHORTS[r.cohort].odor_s
+        for kind, direction in (("extension", None), ("tuck", None), ("abd_move", "up"), ("abd_move", "down")):
+            on = float(rng.uniform(-5, 8))
+            ev.append(dict(trial_key=r.trial_key, kind=kind, direction=direction, onset_s=on,
+                           window=_window_of(on, odor_s)))
+    traces = {s: rng.normal(0, 1, (len(trials), cd.N_FRAMES)).astype(np.float32) for s in pt.SIGNALS}
+    return trials, pd.DataFrame(ev), traces
+
+
+def _c1_events(ev):
+    """C1's columns for the first 10 eligible tucks and extensions of each C1 group's L trials."""
+    ev = ev[ev["eligible"] & ev["trigger"].isin(["tuck", "extension"])]
+    label = np.where(ev["cohort"].eq("sensitivity"), "Unstarved",
+                     np.where(ev["group"].eq("trained"), "Odor10sP Trained", "Odor10sP Control"))
+    ev = ev.assign(c1_group=label)
+    out = []
+    for (trig, g), sub in ev.groupby(["trigger", "c1_group"], sort=False):
+        out.append(pd.DataFrame(dict(trial_key=sub["trial_key"], onset_s=sub["onset_s"], kind=trig, group=g,
+                                     fly_id=sub["fly_id"])).head(10))
+    return pd.concat(out, ignore_index=True)
+
+
+def _run(tmp_path, **kw):
+    trials, events, traces = _synthetic_dataset(**kw)
+    atr, ev = pt.build(trials, events, out_dir=tmp_path / "out", data_dir=tmp_path / "data")
+    return atr, ev, traces, dict(out_dir=tmp_path / "out", cache_dir=tmp_path / "cells", params=FAST, workers=1,
+                                 c1_events=None)
+
+
+def test_build_counts_every_selected_event_once(tmp_path):
+    atr, ev, _, _ = _run(tmp_path)
+    counts = pd.read_csv(tmp_path / "out" / "L_event_counts.csv")
+    assert counts["n_events"].sum() == len(ev) and set(ev["trigger"]) == set(tg.TRIGGERS)
+    assert {"phase", "n_trials", "n_flies"} <= set(counts.columns)
+    assert (tmp_path / "data" / "L_events.parquet").exists() and (tmp_path / "data" / "L_trials.parquet").exists()
+
+
+def test_plan_cells_mark_the_primary_cells_derived_from_primary(tmp_path, monkeypatch):
+    atr, ev, _, _ = _run(tmp_path)
+    cells = pt.plan_cells(atr, ev)
+    assert pt.PRIMARY_GROUPS == ("odor10sp", *tg.SENS_GROUPS)
+    assert {c["cell_id"] for c in cells if c["primary"]} == set(pt.primary_cell_ids()) == {
+        f"{pt.PRIMARY[0]}|groups|{g}|all|{pt.PRIMARY[1]}" for g in pt.PRIMARY_GROUPS}
+    assert all(c["signal"] == tg.MAIN[c["trigger"]] for c in cells if c["split"] in ("window", "odor"))
+    assert {c["group"] for c in cells if c["split"] == "trained_vs_control"} == {"trained", "control"}
+    assert all(c["signal"] == tg.CONTEXT[c["trigger"]] for c in cells if c["role"] == "context")
+    assert len({c["figure"] for c in cells}) == 16
+    monkeypatch.setattr(pt, "PRIMARY", ("extension", "abd_dist"))             # one switch moves the primary
+    assert {c["cell_id"] for c in pt.plan_cells(atr, ev) if c["primary"]} == {
+        f"extension|groups|{g}|all|abd_dist" for g in pt.PRIMARY_GROUPS}
+    assert pt.control_check_id() == "extension|trained_vs_control|control|all|abd_dist"
+
+
+def test_add_holm_corrects_within_each_family():
+    t = pd.DataFrame(dict(family=["primary"] * 4 + ["L1_x"] * 3, p=[0.01, 0.04, 0.03, 0.02, 0.01, 0.02, 0.5]))
+    assert np.allclose(pt.add_holm(t)["p_holm"], [0.04, 0.06, 0.06, 0.06, 0.03, 0.04, 0.5])
+
+
+def test_cache_is_reset_when_parameters_change(tmp_path):
+    pt.ensure_cache(tmp_path, pt.Params(n_boot=10), code="c")
+    (tmp_path / "x.npz").write_bytes(b"0")
+    pt.ensure_cache(tmp_path, pt.Params(n_boot=10), code="c")
+    assert (tmp_path / "x.npz").exists()
+    pt.ensure_cache(tmp_path, pt.Params(n_boot=20), code="c")
+    assert not (tmp_path / "x.npz").exists()
+
+
+def test_cache_is_reset_when_the_code_changes(tmp_path):
+    src, cells = tmp_path / "triggered.py", tmp_path / "cells"
+    src.write_text("A = 1\n")
+    pt.ensure_cache(cells, pt.Params(), code=pt.code_hash([src]))
+    (cells / "x.npz").write_bytes(b"0")
+    pt.ensure_cache(cells, pt.Params(), code=pt.code_hash([src]))
+    assert (cells / "x.npz").exists()
+    src.write_text("A = 2\n")                                                 # a fix-loop edit
+    pt.ensure_cache(cells, pt.Params(), code=pt.code_hash([src]))
+    assert not (cells / "x.npz").exists()
+    assert json.loads((cells / "_params.json").read_text())["code"] == pt.code_hash([src])
+    assert [p.name for p in pt.CODE_FILES] == ["triggered.py", "per_triggered.py", "fly_stats.py"]
+    assert all(p.exists() for p in pt.CODE_FILES)
+
+
+def test_analyze_resumes_from_cached_cells(tmp_path, monkeypatch):
+    atr, ev, traces, kw = _run(tmp_path)
+    first = pt.analyze(atr, ev, traces, **kw)
+
+    def boom(*a, **k):
+        raise AssertionError("recomputed a cached cell")
+    monkeypatch.setattr(pt.tg, "analyze_cell", boom)
+    second = pt.analyze(atr, ev, traces, **kw)
+    pd.testing.assert_frame_equal(first["L_tests"], second["L_tests"])
+
+
+def test_analyze_holm_families_n_trials_and_the_control_check(tmp_path):
+    atr, ev, traces, kw = _run(tmp_path)
+    r = pt.analyze(atr, ev, traces, **{**kw, "c1_events": _c1_events(ev)})
+    t, prim = r["L_tests"], r["L_primary"]
+    fam = t[t["family"].eq("primary")]
+    assert len(fam) == len(pt.PRIMARY_GROUPS) == 4 and fam["comparison"].eq("vs_shuffle_null").all()
+    assert set(fam["group_a"]) == set(pt.PRIMARY_GROUPS) and fam["primary"].all() and t["primary"].sum() == 4
+    jit = (t["trigger"].eq(pt.PRIMARY[0]) & t["split"].eq("groups") & t["signal"].eq(pt.PRIMARY[1])
+           & t["group_a"].isin(pt.PRIMARY_GROUPS) & t["comparison"].eq("vs_jitter_null"))
+    assert jit.sum() == 4 and t.loc[jit, "family"].eq(pt.FIGURE["groups"].format(trigger=pt.PRIMARY[0])).all()
+    assert list(prim["group_a"]) == list(pt.PRIMARY_GROUPS)
+    assert prim[["n_events_a", "n_trials_a", "n_flies_a", "jitter_p", "jitter_effect", "peak_s"]].notna().all().all()
+    ctl = prim.set_index("group_a")["control_p"]
+    assert pd.notna(ctl["odor10sp"]) and ctl.drop("odor10sp").isna().all()
+    assert {"n_trials_a", "n_trials_b"} <= set(t.columns) & set(prim.columns) and (t["n_trials_a"] <= t["n_events_a"]).all()
+    assert "n_trials" in r["L_underpowered_cells"].columns
+    c1 = r["L5_comparison_with_C1"]
+    want = _c1_events(ev).groupby(["kind", "group"])["trial_key"].nunique()
+    assert {"c1_n_trials", "l_n_trials", "l_group"} <= set(c1.columns) and c1["l_n_trials"].gt(0).all()
+    assert all(row.c1_n_trials == want[(row.trigger, row.c1_group)] for row in c1.itertuples())
+
+
+def test_underpowered_cell_is_listed_and_not_tested(tmp_path):
+    atr, ev, traces, kw = _run(tmp_path, n_sens=5)                       # every Sensitivity set: 5 flies < 8
+    r = pt.analyze(atr, ev, traces, **kw)
+    up = r["L_underpowered_cells"]                                       # also holds 0-event cells ("after" window)
+    assert set(tg.SENS_GROUPS) <= set(up["group"]) and (up["n_trials"] <= up["n_events"]).all()
+    assert up.loc[up["split"].eq("groups") & up["group"].isin(tg.SENS_GROUPS), "n_trials"].gt(0).all()
+    t = r["L_tests"]
+    assert not (t["group_a"].isin(tg.SENS_GROUPS) | t["group_b"].isin(tg.SENS_GROUPS)).any()
+    assert (tmp_path / "out" / "L_underpowered_cells.csv").exists()
+
+
+def test_between_tests_skip_after_window_underpowered_and_shared_flies():
+    rng = np.random.default_rng(0)
+    cells = [dict(cell_id=f"tuck|window|{g}|{w}|abd_bend_rel", figure="L3_tuck_by_window", trigger="tuck",
+                  split="window", group=g, stratum=w, signal="abd_bend_rel", role="response", primary=False)
+             for g in ("odor10sp", "sensitivity_pre", "sensitivity_post") for w in ("onset_0_3", "after", "before")]
+    results = {c["cell_id"]: dict(powered=not (c["group"] == "sensitivity_post" and c["stratum"] == "before"),
+                                  d_shuffle=rng.normal(size=(24, 201)), trial_rows=np.arange(24),
+                                  flies=np.repeat(np.arange(8) + (0 if c["group"] == "odor10sp" else 100), 3))
+               for c in cells}                                     # the two Sensitivity sets share flies 100-107
+    out = pt.between_tests(results, cells, FAST)
+    assert sorted((t["stratum"], t["group_a"], t["group_b"]) for t in out) == [
+        ("before", "odor10sp", "sensitivity_pre"), ("onset_0_3", "odor10sp", "sensitivity_post"),
+        ("onset_0_3", "odor10sp", "sensitivity_pre")]
+
+
+def test_between_tests_add_the_control_only_check_to_l1():
+    rng = np.random.default_rng(1)
+    trig, sig = pt.PRIMARY
+    flies = {"odor10sp": np.arange(16), "trained": np.arange(0, 16, 2), "control": np.arange(1, 16, 2),
+             **{g: np.arange(100, 108) for g in tg.SENS_GROUPS}}
+    cells = [dict(cell_id=f"{trig}|{sp}|{g}|all|{sig}", figure=pt.FIGURE[sp].format(trigger=trig), trigger=trig,
+                  split=sp, group=g, stratum="all", signal=sig, role="response", primary=False)
+             for sp, gs in (("groups", ("odor10sp", *tg.SENS_GROUPS)), ("trained_vs_control", ("trained", "control")))
+             for g in gs]
+    results = {c["cell_id"]: dict(powered=True, d_shuffle=rng.normal(size=(3 * len(flies[c["group"]]), 201)),
+                                  flies=np.repeat(flies[c["group"]], 3),
+                                  trial_rows=np.arange(3 * len(flies[c["group"]])))
+               for c in cells}
+    out = pd.DataFrame(pt.between_tests(results, cells, FAST))
+    l1 = pt.FIGURE["groups"].format(trigger=trig)
+    ctl = out[out["group_a"].eq("odor10sp_control")]
+    assert sorted(ctl["group_b"]) == sorted(tg.SENS_GROUPS) and ctl["family"].eq(l1).all()
+    assert out["figure"].eq(l1).sum() == 6                     # Odor10sP and its control, each vs the three sets
+    assert out["figure"].eq(pt.FIGURE["trained_vs_control"].format(trigger=trig)).sum() == 1
