@@ -270,6 +270,86 @@ def repeatability(y, X, fly, batch, *, strata, boot_stratum, n_boot=1000, n_perm
     return out
 
 
+def icc1(values: np.ndarray, flies: np.ndarray) -> float:
+    """ICC(1) of a 0/1 outcome: one-way ANOVA by fly on the observed scale,
+    ``(MSB - MSW) / (MSB + (n0 - 1) MSW)`` with the unbalanced ``n0``.
+    NaN when there are fewer than two flies or the denominator is 0 (a
+    constant outcome is never 1.0)."""
+    y = np.asarray(values, dtype=float)
+    f = np.asarray(flies)
+    codes = pd.factorize(f)[0]
+    k = int(codes.max()) + 1 if len(codes) else 0
+    N = len(y)
+    if k < 2 or N <= k:
+        return float("nan")
+    n = np.bincount(codes, minlength=k).astype(float)
+    m = np.bincount(codes, weights=y, minlength=k) / n
+    grand = y.mean()
+    msb = float(np.sum(n * (m - grand) ** 2) / (k - 1))
+    msw = float(np.sum((y - m[codes]) ** 2) / (N - k))
+    n0 = (N - np.sum(n ** 2) / N) / (k - 1)
+    den = msb + (n0 - 1) * msw
+    if not np.isfinite(den) or abs(den) < 1e-12:
+        return float("nan")
+    return float((msb - msw) / den)
+
+
+def dispersion_ratio(values: np.ndarray, flies: np.ndarray) -> float:
+    """Kain-style overdispersion: variance of per-fly rates over the binomial
+    expectation ``pbar (1 - pbar) mean(1/n_i)``.  NaN when ``pbar`` is 0 or 1
+    or there are fewer than two flies."""
+    y = np.asarray(values, dtype=float)
+    codes = pd.factorize(np.asarray(flies))[0]
+    k = int(codes.max()) + 1 if len(codes) else 0
+    if k < 2:
+        return float("nan")
+    n = np.bincount(codes, minlength=k).astype(float)
+    p = np.bincount(codes, weights=y, minlength=k) / n
+    pbar = y.mean()
+    if pbar <= 0 or pbar >= 1:
+        return float("nan")
+    return float(np.var(p, ddof=1) / (pbar * (1 - pbar) * np.mean(1.0 / n)))
+
+
+def binary_repeatability(values, fly, *, strata, boot_stratum, n_boot=1000, n_perm=999, seed=0) -> dict:
+    """ICC(1) with a whole-fly bootstrap CI, and the Kain-style overdispersion
+    test against a within-stimulus fly-label permutation null (response rates
+    differ by odor, so a common-p binomial null would be wrong)."""
+    y = np.asarray(values, dtype=float)
+    fly = np.asarray(fly, dtype=int)
+    out = dict(ICC1=icc1(y, fly), ci_lo=np.nan, ci_hi=np.nan, boot=[], null_median=np.nan,
+               null_q95=np.nan, disp_ratio=dispersion_ratio(y, fly), disp_null_median=np.nan,
+               p_perm=np.nan, n_boot=int(n_boot), n_perm=int(n_perm))
+    if not np.isfinite(out["ICC1"]):
+        return out
+    if n_boot > 0:
+        rng = np.random.default_rng([seed, 0])
+        boots = []
+        for _ in range(int(n_boot)):
+            rows, nf, _nb = boot_rows(fly, None, boot_stratum, rng)
+            boots.append(icc1(y[rows], nf))
+        out["boot"] = boots
+        if np.isfinite(boots).any():
+            out["ci_lo"], out["ci_hi"] = (float(v) for v in np.nanpercentile(boots, [2.5, 97.5]))
+    if n_perm > 0:
+        rng = np.random.default_rng([seed, 1])
+        icc_null, d_null = [], []
+        for _ in range(int(n_perm)):
+            pf = permuted_flies(fly, strata, rng)
+            icc_null.append(icc1(y, pf))
+            d_null.append(dispersion_ratio(y, pf))
+        icc_null, d_null = np.asarray(icc_null), np.asarray(d_null)
+        ok = np.isfinite(d_null)
+        if np.isfinite(out["disp_ratio"]) and ok.any():
+            out["p_perm"] = float((1 + np.sum(d_null[ok] >= out["disp_ratio"] - 1e-12)) / (1 + ok.sum()))
+            out["disp_null_median"] = float(np.median(d_null[ok]))
+        oki = np.isfinite(icc_null)
+        if oki.any():
+            out["null_median"] = float(np.percentile(icc_null[oki], 50))
+            out["null_q95"] = float(np.percentile(icc_null[oki], 95))
+    return out
+
+
 def make_design(n_batches: int, flies_per_batch: int, n_trials: int, *, n_odors: int = 8,
                 n_datasets: int = 1, seed: int = 0) -> pd.DataFrame:
     """Synthetic session layout: batches round-robin over datasets, one odor order

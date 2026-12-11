@@ -168,3 +168,61 @@ def test_calibration_run_reports_bias_coverage_and_rejection():
     assert set(out) == {"true_R", "n_sims", "mean_R", "sd_R", "bias", "coverage", "n_cov_sims", "reject_rate", "n_perm"}
     assert out["n_sims"] == 6 and out["n_cov_sims"] == 3 and 0.0 <= out["coverage"] <= 1.0
     assert out["bias"] == pytest.approx(out["mean_R"] - 0.3)
+
+
+ODOR_P = np.array([0.05, 0.1, 0.2, 0.3, 0.5, 0.6, 0.8, 0.9])
+
+
+def _binary(d, fly_sd, seed):
+    rng = np.random.default_rng(seed)
+    c = st.design_codes(d)
+    lin = np.log(ODOR_P / (1 - ODOR_P))[d["odor"].str[1:].astype(int)] + rng.normal(0, fly_sd, c["fly"].max() + 1)[c["fly"]]
+    return (rng.random(len(d)) < 1 / (1 + np.exp(-lin))).astype(float), c
+
+
+def _bp(d, fly_sd, s, n_perm=19):
+    v, c = _binary(d, fly_sd, s)
+    return st.binary_repeatability(v, c["fly"], strata=c["strata"], boot_stratum=c["boot"], n_boot=0, n_perm=n_perm, seed=s)
+
+
+def test_icc1_known_answers():
+    assert st.icc1(np.array([1, 1, 1, 1, 0, 0, 0, 0.]), np.repeat([0, 1], 4)) == pytest.approx(1.0)
+    assert st.icc1(np.array([1, 0, 1, 0, 1, 0, 1, 0.]), np.repeat([0, 1], 4)) == pytest.approx(-1 / 3)
+    v = np.array([1, 1, 0, 0, 0, 0, 0, 1, 1, 1, 1, 0.])
+    assert st.icc1(v, np.repeat([0, 1, 2], [3, 5, 4])) == pytest.approx(0.130961, abs=1e-5)
+
+
+def test_dispersion_ratio_is_about_one_for_binomial_flies():
+    rng = np.random.default_rng(0)
+    v = (rng.random(4000) < 0.3).astype(float)
+    assert 0.8 <= st.dispersion_ratio(v, np.repeat(np.arange(200), 20)) <= 1.25
+
+
+def test_constant_yes_no_gives_nan():
+    f = np.repeat([0, 1], 4)
+    assert np.isnan(st.icc1(np.zeros(8), f))
+    assert np.isnan(st.dispersion_ratio(np.ones(8), f))
+
+
+def test_overdispersion_false_positive_rate_with_odor_heterogeneity():
+    d = st.make_design(12, 3, 8, seed=6)
+    assert 0.015 <= np.mean([_bp(d, 0.0, s)["p_perm"] <= 0.05 for s in range(200)]) <= 0.09
+
+
+def test_overdispersion_detects_planted_fly_effect():
+    d = st.make_design(12, 3, 8, seed=6)
+    assert np.mean([_bp(d, 1.5, s)["p_perm"] <= 0.05 for s in range(50)]) >= 0.75
+
+
+def test_permutation_null_tracks_odor_heterogeneity():
+    d = st.make_design(12, 3, 8, seed=6)
+    res = [_bp(d, 0.0, s, n_perm=99) for s in range(40)]
+    obs = np.median([r["disp_ratio"] for r in res]); null = np.median([r["disp_null_median"] for r in res])
+    assert null < 0.8 and abs(obs - null) <= 0.1          # a common-p binomial null (1.0) would be wrong
+
+
+def test_binary_repeatability_bootstrap_ci():
+    d = st.make_design(12, 3, 8, seed=6)
+    v, c = _binary(d, 1.5, 0)
+    r = st.binary_repeatability(v, c["fly"], strata=c["strata"], boot_stratum=c["boot"], n_boot=100, n_perm=0, seed=0)
+    assert len(r["boot"]) == 100 and r["ci_lo"] < r["ci_hi"] and np.isnan(r["p_perm"])
