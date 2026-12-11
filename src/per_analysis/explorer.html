@@ -1,3 +1,593 @@
 <!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8"><title>Trial explorer</title></head>
-<body><p>Trial explorer (page placeholder).</p></body></html>
+<html lang="en"><head><meta charset="utf-8"><title>Trial explorer</title>
+<link rel="icon" href="data:,">
+<script src="static/explorer_core.js"></script>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.4 system-ui, sans-serif; color: #222; background: #fff; display: flex; height: 100vh; }
+  #side { width: 400px; flex: none; border-right: 1px solid #ccc; display: flex; flex-direction: column; min-height: 0; }
+  #filters { padding: 8px; overflow-y: auto; max-height: 38vh; border-bottom: 1px solid #ddd; font-size: 13px; }
+  #filters fieldset { margin: 0 0 6px; padding: 4px 8px; border: 1px solid #ddd; }
+  #filters legend { font-weight: 600; font-size: 13px; padding: 0 4px; }
+  #filters label { display: block; white-space: nowrap; }
+  #counts { padding: 6px 8px; font-size: 13px; border-bottom: 1px solid #ddd; color: #444; }
+  #list-wrap { overflow: auto; flex: 1; min-height: 0; }
+  #trial-list { border-collapse: collapse; width: 100%; font-size: 13px; }
+  #trial-list th { position: sticky; top: 0; background: #f3f3f3; text-align: left; padding: 3px 6px; }
+  #trial-list td { padding: 2px 6px; white-space: nowrap; border-bottom: 1px solid #eee; }
+  #trial-list tr[data-key] { cursor: pointer; }
+  #trial-list tr.sel { background: #fff0cc; }
+  #list-note { padding: 4px 8px; font-size: 13px; color: #8a4b00; }
+  #main { flex: 1; overflow: auto; padding: 8px 14px; min-width: 0; }
+  #tabs button { font: inherit; padding: 4px 12px; border: 1px solid #aaa; background: #f3f3f3; cursor: pointer; }
+  #tabs button.on { background: #fff; border-bottom-color: #fff; font-weight: 600; }
+  h2 { font-size: 18px; margin: 10px 0 2px; }
+  .ident, .sub { font-size: 13px; color: #444; margin: 2px 0; }
+  .warn { font-size: 13px; color: #8a4b00; margin: 2px 0; }
+  #top-row { display: flex; gap: 14px; align-items: flex-start; flex-wrap: wrap; margin-top: 6px; }
+  #video-wrap { width: 480px; height: 480px; overflow: hidden; background: #111; position: relative; flex: none; }
+  #video { transform-origin: 0 0; position: absolute; left: 0; top: 0; }
+  #video-msg { position: absolute; inset: 0; color: #eee; padding: 14px; font-size: 14px; }
+  #controls { margin-top: 4px; font-size: 13px; }
+  #controls button { font: inherit; margin-right: 4px; }
+  #side-note { max-width: 360px; font-size: 13px; }
+  #side-note textarea { width: 100%; height: 90px; font: inherit; }
+  svg text { font-family: system-ui, sans-serif; }
+  #tooltip { position: fixed; pointer-events: none; background: #fffffff0; border: 1px solid #888; padding: 3px 6px;
+             font-size: 12px; display: none; z-index: 5; white-space: pre; }
+  #status { position: fixed; right: 10px; bottom: 6px; font-size: 13px; color: #444; background: #fffc; }
+  .legend { font-size: 13px; margin: 6px 0 2px; }
+  .legend span.sw { display: inline-block; width: 14px; height: 3px; vertical-align: middle; margin: 0 4px 0 10px; }
+</style></head>
+<body data-state="loading" data-video="none">
+<div id="side">
+  <div id="filters"></div>
+  <div id="counts"></div>
+  <div id="list-wrap"><table id="trial-list"></table><div id="list-note"></div></div>
+</div>
+<div id="main">
+  <div id="tabs"><button id="tab-trial" class="on">Trial</button> <button id="tab-group">Group</button></div>
+  <div id="trial-view">
+    <h2 id="trial-title"></h2>
+    <div id="trial-head"></div>
+    <div id="top-row">
+      <div>
+        <div id="video-wrap"><video id="video" muted playsinline preload="auto"></video><div id="video-msg"></div></div>
+        <div id="controls">
+          <button id="play">play/pause</button>
+          <button class="speed" data-r="0.25">¼×</button><button class="speed" data-r="0.5">½×</button><button class="speed" data-r="1">1×</button><button class="speed" data-r="2">2×</button>
+          <button id="to-onset">to odor onset</button>
+          <label><input type="checkbox" id="zoom-toggle"> full frame</label>
+        </div>
+      </div>
+      <div id="side-note">
+        <div><label>flag <select id="note-flag"></select></label></div>
+        <textarea id="note" placeholder="note for this trial"></textarea>
+        <div><button id="note-save">save note</button></div>
+      </div>
+    </div>
+    <div id="legend" class="legend"></div>
+    <svg id="plot" width="1000" height="100"></svg>
+  </div>
+  <div id="group-view" hidden>
+    <div id="group-head"></div>
+    <svg id="group-plot" width="1000" height="100"></svg>
+  </div>
+</div>
+<div id="tooltip"></div>
+<div id="status"></div>
+<script>
+"use strict";
+var C = window.ExplorerCore;
+var NS = "http://www.w3.org/2000/svg";
+var $ = function (id) { return document.getElementById(id); };
+var cfg = null, facets = null, listData = null, current = null, curVideo = null;
+var filters = {}, view = "trial", playT = 0, pendingT = null, lastClickT = null, tRelWanted = 0;
+var AX = {left: 140, width: 830, tMin: -10, tMax: 35};
+var PANEL_H = 118, TITLE_H = 22, LANE_H = 12;
+var FIELD_TITLES = {cohort: "Cohort", group: "Group", dataset: "Dataset", odor: "Odor", phase: "Phase",
+  sens_set: "Sensitivity set", fly: "Fly", score: "Score", responded: "Responded", tuck: "Tuck", flag: "Note flag"};
+
+function el(tag, attrs, text) {
+  var e = document.createElement(tag);
+  if (attrs) for (var k in attrs) e.setAttribute(k, attrs[k]);
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+function sv(tag, attrs, text) {
+  var e = document.createElementNS(NS, tag);
+  if (attrs) for (var k in attrs) e.setAttribute(k, attrs[k]);
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+function setStatus(m) { $("status").textContent = m || ""; }
+function getJSON(url) {
+  return fetch(url).then(function (r) {
+    return r.json().then(function (j) {
+      if (!r.ok) throw new Error((j && j.error) || (url + ": HTTP " + r.status));
+      return j;
+    });
+  });
+}
+function fmt(v, d) { return (v === null || v === undefined || isNaN(v)) ? "–" : Number(v).toFixed(d === undefined ? 2 : d); }
+function plural(n, w) { return n + " " + w + (n === 1 ? "" : "s"); }
+
+// ---- hash <-> state ------------------------------------------------------------------------------
+function readHash() {
+  var p = new URLSearchParams(location.hash.replace(/^#/, ""));
+  var f = {};
+  p.forEach(function (v, k) {
+    if (k === "key" || k === "t" || k === "view") return;
+    (f[k] = f[k] || new Set()).add(v);
+  });
+  return {filters: f, key: p.get("key"), t: p.get("t"), view: p.get("view")};
+}
+function writeHash() {
+  var p = new URLSearchParams();
+  Object.keys(filters).forEach(function (k) { filters[k].forEach(function (v) { p.append(k, v); }); });
+  if (view === "group") p.set("view", "group");
+  else if (current) { p.set("key", current.key); p.set("t", String(Math.round(playheadTime() * 100) / 100)); }
+  history.replaceState(null, "", "#" + p.toString());
+}
+function filterQuery() {
+  var p = new URLSearchParams();
+  Object.keys(filters).forEach(function (k) { filters[k].forEach(function (v) { p.append(k, v); }); });
+  return p.toString();
+}
+
+// ---- filters and counts --------------------------------------------------------------------------
+function cohortLabel(v) {
+  var f = (facets.cohort || []).filter(function (x) { return x.value === v; })[0];
+  return f ? f.label : v;
+}
+function drawFilters() {
+  var box = $("filters"); box.textContent = "";
+  cfg.filters.forEach(function (name) {
+    var items = facets[name] || [];
+    if (!items.length) return;
+    var fs = el("fieldset"); fs.appendChild(el("legend", null, FIELD_TITLES[name] || name));
+    items.forEach(function (it) {
+      var lab = el("label"), cb = el("input", {type: "checkbox"});
+      cb.checked = !!(filters[name] && filters[name].has(String(it.value)));
+      cb.addEventListener("change", function () {
+        var s = filters[name] = filters[name] || new Set();
+        if (cb.checked) s.add(String(it.value)); else s.delete(String(it.value));
+        if (!s.size) delete filters[name];
+        onFilterChange();
+      });
+      lab.appendChild(cb);
+      lab.appendChild(document.createTextNode(" " + it.label + " (" + it.n_trials + ")"));
+      fs.appendChild(lab);
+    });
+    box.appendChild(fs);
+  });
+}
+function countsLines(d) {
+  var lines = [];
+  lines.push(plural(d.n_trials, "trial") + ", " + plural(d.n_flies, "fly").replace("flys", "flies"));
+  var coh = Object.keys(d.by_cohort || {}).map(function (c) {
+    return cohortLabel(c) + ": " + plural(d.by_cohort[c].n_trials, "trial") + ", " + fliesText(d.by_cohort[c].n_flies);
+  });
+  if (coh.length) lines.push(coh.join(" · "));
+  var ph = Object.keys(d.by_phase || {}).map(function (p) {
+    return p + ": " + plural(d.by_phase[p].n_trials, "trial") + ", " + fliesText(d.by_phase[p].n_flies);
+  });
+  if (ph.length) lines.push(ph.join(" · "));
+  if (d.sens_set) lines.push("Sensitivity set: " + d.sens_set.label);
+  return lines;
+}
+function fliesText(n) { return n + (n === 1 ? " fly" : " flies"); }
+function fillLines(box, lines, cls) {
+  lines.forEach(function (t) { box.appendChild(el("div", cls ? {"class": cls} : null, t)); });
+}
+function drawCounts() {
+  var box = $("counts"); box.textContent = "";
+  fillLines(box, countsLines(listData));
+}
+function onFilterChange() {
+  loadList().then(function () { if (view === "group") return openGroup(); writeHash(); });
+}
+
+// ---- trial list ----------------------------------------------------------------------------------
+var ROW_CAP = 1000;
+function loadList() {
+  return getJSON("api/trials?" + filterQuery()).then(function (d) {
+    listData = d; drawCounts(); drawList();
+  });
+}
+function drawList() {
+  var t = $("trial-list"); t.textContent = "";
+  var head = el("tr");
+  ["cohort", "dataset", "fly", "phase", "#", "odor", "score", "tuck", "flag"].forEach(function (h) { head.appendChild(el("th", null, h)); });
+  t.appendChild(head);
+  var rows = listData.rows.slice(0, ROW_CAP);
+  rows.forEach(function (r) {
+    var tr = el("tr", {"data-key": r.trial_key});
+    var flyShort = String(r.fly_id).split("/").slice(-2).join("/");
+    [cohortLabel(r.cohort), r.dataset, flyShort, r.phase, r.trial_num, r.odor_label,
+     r.score === null ? "–" : r.score, r.tuck, r.flag || ""].forEach(function (v) { tr.appendChild(el("td", null, String(v))); });
+    if (current && current.key === r.trial_key) tr.className = "sel";
+    tr.addEventListener("click", function () { openTrial(r.trial_key); });
+    t.appendChild(tr);
+  });
+  $("list-note").textContent = listData.rows.length > ROW_CAP ?
+    "showing " + ROW_CAP + " of " + listData.rows.length + ": narrow the filters" : "";
+}
+function markSelected() {
+  Array.prototype.forEach.call($("trial-list").querySelectorAll("tr[data-key]"), function (tr) {
+    tr.className = (current && tr.getAttribute("data-key") === current.key) ? "sel" : "";
+  });
+}
+function stepTrial(d) {
+  if (!listData || !listData.rows.length) return;
+  var keys = listData.rows.slice(0, ROW_CAP).map(function (r) { return r.trial_key; });
+  var i = current ? keys.indexOf(current.key) : -1;
+  i = Math.min(Math.max(i + d, 0), keys.length - 1);
+  openTrial(keys[i]);
+}
+
+// ---- plotting helpers ----------------------------------------------------------------------------
+function extent(arrs, includeZero) {
+  var lo = Infinity, hi = -Infinity;
+  arrs.forEach(function (a) { a.forEach(function (v) { if (v !== null && v !== undefined && isFinite(v)) { if (v < lo) lo = v; if (v > hi) hi = v; } }); });
+  if (includeZero) { lo = Math.min(lo, 0); hi = Math.max(hi, 0); }
+  if (!isFinite(lo)) { lo = -1; hi = 1; }
+  if (hi - lo < 1e-9) { lo -= 1; hi += 1; }
+  var pad = (hi - lo) * 0.08;
+  return [lo - pad, hi + pad];
+}
+function yMap(top, yr) { return function (v) { return top + PANEL_H - (v - yr[0]) / (yr[1] - yr[0]) * PANEL_H; }; }
+function pts(seg, y) { return seg.map(function (p) { return C.timeToX(p[0], AX).toFixed(1) + "," + y(p[1]).toFixed(1); }).join(" "); }
+function line(svg, values, t0, dt, y, color, width, opacity, key) {
+  C.segments(values, t0, dt).forEach(function (seg) {
+    var pl = sv("polyline", {points: pts(seg, y), fill: "none", stroke: color, "stroke-width": width,
+      "stroke-opacity": opacity, "stroke-linejoin": "round"});
+    if (key) { pl.setAttribute("data-key", key); pl.style.pointerEvents = "stroke"; pl.style.cursor = "pointer"; }
+    svg.appendChild(pl);
+  });
+}
+function panelFrame(svg, top, title, yr, zero) {
+  svg.appendChild(sv("text", {x: AX.left, y: top - 7, "font-size": 13, fill: cfg.colors.text}, title));
+  svg.appendChild(sv("rect", {x: AX.left, y: top, width: AX.width, height: PANEL_H, fill: "none", stroke: "#bbb"}));
+  var y = yMap(top, yr);
+  C.niceTicks(yr[0], yr[1], 4).forEach(function (v) {
+    svg.appendChild(sv("line", {x1: AX.left - 4, x2: AX.left, y1: y(v), y2: y(v), stroke: "#888"}));
+    svg.appendChild(sv("text", {x: AX.left - 7, y: y(v) + 4, "text-anchor": "end", "font-size": 12, fill: cfg.colors.text2}, String(v)));
+  });
+  if (zero) svg.appendChild(sv("line", {x1: AX.left, x2: AX.left + AX.width, y1: y(0), y2: y(0), stroke: "#999", "stroke-dasharray": "3 3"}));
+  return y;
+}
+function odorBands(svg, top, bands) {
+  bands.forEach(function (b) {
+    var x0 = C.timeToX(b.from, AX), x1 = C.timeToX(b.to, AX);
+    svg.appendChild(sv("rect", {x: x0, y: top, width: x1 - x0, height: PANEL_H, fill: cfg.colors.odor, "fill-opacity": b.opacity}));
+  });
+}
+function timeAxis(svg, yBottom, top0) {
+  C.niceTicks(AX.tMin, AX.tMax, 10).forEach(function (v) {
+    var x = C.timeToX(v, AX);
+    svg.appendChild(sv("line", {x1: x, x2: x, y1: top0, y2: yBottom, stroke: "#000", "stroke-opacity": 0.07}));
+    svg.appendChild(sv("line", {x1: x, x2: x, y1: yBottom, y2: yBottom + 4, stroke: "#888"}));
+    svg.appendChild(sv("text", {x: x, y: yBottom + 18, "text-anchor": "middle", "font-size": 12, fill: cfg.colors.text2}, String(v)));
+  });
+  svg.appendChild(sv("text", {x: AX.left + AX.width / 2, y: yBottom + 38, "text-anchor": "middle", "font-size": 13,
+    fill: cfg.colors.text}, "time from odor onset (s)"));
+}
+var YLABEL = {per_eu: "PER: proboscis above rest (eye widths)", abd_bend_rel: "abdomen bend from pre-odor rest (deg)",
+  abd_dist: "abdomen tip distance from resting tip (eye widths)", abd_speed: "abdomen speed (deg/s)"};
+function colorOf(sig) { return sig.entity === "per" ? cfg.colors.per : cfg.colors.abd; }
+function panelTop(i) { return 12 + TITLE_H + i * (PANEL_H + TITLE_H + 8); }
+
+// ---- trial view ----------------------------------------------------------------------------------
+var plotState = null;
+function drawTrial(p) {
+  var svg = $("plot"); svg.textContent = "";
+  var m = p.meta, tm = p.time, sigs = cfg.signals;
+  var lanes = p.motif_lanes || [];
+  var nominal = p.odor.nominal_s;
+  var bottom = panelTop(sigs.length - 1) + PANEL_H;
+  var laneTop = bottom + 10;
+  var axisY = lanes.length ? laneTop + lanes.length * (LANE_H + 4) + 2 : bottom;
+  svg.setAttribute("height", axisY + 48);
+  var ys = {};
+  sigs.forEach(function (s, i) {
+    var top = panelTop(i), vals = p.signals[s.key];
+    var zero = s.key === "per_eu" || s.key === "abd_bend_rel";
+    var yr = extent([vals], zero);
+    var y = panelFrame(svg, top, YLABEL[s.key] || (s.label + " (" + s.unit + ")"), yr, zero);
+    ys[s.key] = {y: y, top: top};
+    odorBands(svg, top, [{from: 0, to: nominal, opacity: 1}]);
+    if (i === 0) svg.appendChild(sv("text", {x: AX.left + 6, y: top + 15, "font-size": 12, fill: cfg.colors.text2},
+      "odor (" + nominal + " s nominal, " + fmt(p.odor.measured_s, 2) + " s measured)"));
+    var noAbd = s.entity === "abd" && (!m.has_abdomen || vals.every(function (v) { return v === null; }));
+    if (noAbd) {
+      svg.appendChild(sv("text", {x: AX.left + AX.width / 2, y: top + PANEL_H / 2 + 4, "text-anchor": "middle", "font-size": 13,
+        fill: cfg.colors.text2}, "no abdomen tracking for this trial" + (m.abdomen_unusable ? ": " + m.abdomen_unusable : "")));
+      return;
+    }
+    line(svg, vals, tm.t_start, tm.dt, y, colorOf(s), 1.3, 1);
+    p.events.forEach(function (e) {
+      var x0 = C.timeToX(Math.max(e.onset_s, AX.tMin), AX), x1 = C.timeToX(Math.min(e.end_s, AX.tMax), AX);
+      if (s.key === "per_eu" && (e.kind === "extension" || e.kind === "tuck")) {
+        svg.appendChild(sv("rect", {x: x0, y: top, width: Math.max(x1 - x0, 1), height: PANEL_H, fill: cfg.colors.per, "fill-opacity": 0.12}));
+        svg.appendChild(sv("text", {x: x0, y: top + PANEL_H - 4, "font-size": 12, fill: cfg.colors.per}, e.kind === "extension" ? "▲" : "▼"));
+      } else if (s.entity === "abd" && e.kind === "abd_move") {
+        svg.appendChild(sv("rect", {x: x0, y: top, width: Math.max(x1 - x0, 1), height: PANEL_H, fill: cfg.colors.abd, "fill-opacity": 0.12}));
+        svg.appendChild(sv("text", {x: x0, y: top + 13, "font-size": 12, fill: cfg.colors.abd}, e.direction === "down" ? "↓" : "↑"));
+      }
+    });
+  });
+  lanes.forEach(function (ln, i) {
+    var yy = laneTop + i * (LANE_H + 4);
+    svg.appendChild(sv("text", {"class": "motif-label", x: AX.left - 6, y: yy + LANE_H - 1, "text-anchor": "end", "font-size": 12,
+      fill: cfg.colors.text2}, ln.name));
+    p.motifs.filter(function (s) { return s.motif === ln.motif; }).forEach(function (s) {
+      var x0 = C.timeToX(Math.max(s.start_s, AX.tMin), AX), x1 = C.timeToX(Math.min(s.end_s, AX.tMax), AX);
+      var r = sv("rect", {x: x0, y: yy, width: Math.max(x1 - x0, 1.5), height: LANE_H, fill: cfg.colors.text2});
+      r.appendChild(sv("title", null, s.name));
+      svg.appendChild(r);
+    });
+  });
+  timeAxis(svg, axisY, panelTop(0));
+  var ph = sv("line", {id: "playhead", x1: 0, x2: 0, y1: panelTop(0), y2: bottom, stroke: cfg.colors.text, "stroke-width": 1.5, visibility: "hidden"});
+  var ch = sv("line", {id: "crosshair", x1: 0, x2: 0, y1: panelTop(0), y2: bottom, stroke: "#666", "stroke-dasharray": "2 2", visibility: "hidden"});
+  svg.appendChild(ch); svg.appendChild(ph);
+  plotState = {bottom: bottom, top: panelTop(0)};
+  updatePlayhead();
+}
+function updatePlayhead() {
+  var ph = $("playhead"); if (!ph) return;
+  var t = playheadTime();
+  if (t < AX.tMin || t > AX.tMax) { ph.setAttribute("visibility", "hidden"); return; }
+  var x = C.timeToX(t, AX);
+  ph.setAttribute("x1", x); ph.setAttribute("x2", x); ph.setAttribute("visibility", "visible");
+}
+function playheadTime() {
+  if (current && curVideo && curVideo.available && document.body.dataset.video === "ready") {
+    var t = C.trialTime($("video").currentTime, curVideo.sync);
+    if (isFinite(t)) return t;
+  }
+  return playT;
+}
+function seek(tRel) {
+  playT = tRel; tRelWanted = tRel;
+  var target = null;
+  if (curVideo && curVideo.available) {
+    target = C.videoTime(tRel, curVideo.sync);
+    var v = $("video");
+    if (v.readyState >= 1) v.currentTime = target; else pendingT = tRel;
+  }
+  updatePlayhead(); writeHash();
+  return target;
+}
+function plotMouse(ev) {
+  if (!current || !plotState) return null;
+  var r = $("plot").getBoundingClientRect();
+  var x = ev.clientX - r.left, y = ev.clientY - r.top;
+  if (x < AX.left || x > AX.left + AX.width || y < plotState.top || y > plotState.bottom) return null;
+  return C.xToTime(x, AX);
+}
+function onPlotMove(ev) {
+  var t = plotMouse(ev), ch = $("crosshair"), tip = $("tooltip");
+  if (t === null || !ch) { if (ch) ch.setAttribute("visibility", "hidden"); tip.style.display = "none"; return; }
+  var x = C.timeToX(t, AX);
+  ch.setAttribute("x1", x); ch.setAttribute("x2", x); ch.setAttribute("visibility", "visible");
+  var tm = current.time, i = C.nearestSample(t, tm.t_start, tm.dt, tm.n);
+  var lines = ["t = " + fmt(tm.t_start + i * tm.dt, 3) + " s"];
+  cfg.signals.forEach(function (s) { lines.push(s.label + ": " + fmt(current.signals[s.key][i], 3) + " " + s.unit); });
+  tip.textContent = lines.join("\n");
+  tip.style.display = "block"; tip.style.left = (ev.clientX + 14) + "px"; tip.style.top = (ev.clientY + 14) + "px";
+}
+function onPlotClick(ev) {
+  var t = plotMouse(ev);
+  if (t === null) return;
+  window.explorer.lastClickT = t;
+  seek(t);
+}
+
+function drawTrialHead(p) {
+  var m = p.meta, box = $("trial-head"); box.textContent = "";
+  var ident = [cohortLabel(m.cohort), m.dataset, m.batch, "fly " + m.fly_number, m.phase + " " + m.trial_num, m.odor_label].join(" · ");
+  box.appendChild(el("div", {"class": "ident"}, ident));
+  var tuckL = (cfg.tuck_classes.filter(function (c) { return c.value === m.tuck; })[0] || {}).label || m.tuck;
+  var bits = ["score " + (m.score === null ? "unscored" : m.score), "responded: " + (m.responded === null ? "–" : m.responded),
+    "human score: " + (m.human_score === null ? "–" : m.human_score), "tuck: " + tuckL, "flag: " + (p.note.flag || "none")];
+  box.appendChild(el("div", {"class": "ident"}, bits.join(" · ")));
+  box.appendChild(el("div", {"class": "sub"}, "1 trial · PER = proboscis above the fly's pre-odor rest (eye widths, production tracking) · " +
+    "abdomen from the geometry model · 40 fps, unsmoothed"));
+  if (!m.has_abdomen) box.appendChild(el("div", {"class": "warn"}, "no abdomen tracking for this trial" +
+    (m.abdomen_unusable ? ": " + m.abdomen_unusable : "")));
+  var lg = $("legend"); lg.textContent = "";
+  [["PER (proboscis)", cfg.colors.per], ["abdomen", cfg.colors.abd]].forEach(function (x) {
+    var s = el("span"); var sw = el("span", {"class": "sw"}); sw.style.background = x[1];
+    s.appendChild(sw); s.appendChild(document.createTextNode(x[0])); lg.appendChild(s);
+  });
+  lg.appendChild(document.createTextNode("   ▲ extension · ▼ tuck · ↑/↓ abdomen movement · shaded = odor"));
+}
+
+// ---- video ---------------------------------------------------------------------------------------
+function setupVideo(vb) {
+  var v = $("video"), msg = $("video-msg");
+  curVideo = vb; pendingT = null;
+  v.pause(); v.removeAttribute("src");
+  if (!vb.available) {
+    document.body.dataset.video = "none"; v.style.display = "none"; msg.style.display = "block";
+    msg.textContent = vb.reason; return;
+  }
+  msg.style.display = "none"; v.style.display = "block"; msg.textContent = "";
+  document.body.dataset.video = "loading";
+  v.style.width = vb.width + "px"; v.style.height = vb.height + "px";
+  applyZoom();
+  pendingT = tRelWanted;
+  v.src = vb.url;   // /video?key=<trial key>, served with byte ranges
+  v.load();
+}
+function applyZoom() {
+  var v = $("video"), vb = curVideo;
+  if (!vb || !vb.available) return;
+  var full = $("zoom-toggle").checked;
+  if (!full && vb.crop) { v.style.transform = C.cropTransform(vb.crop, 480).css; return; }
+  var s = 480 / Math.max(vb.width, vb.height);
+  v.style.transform = "scale(" + s + ")";
+  var m = $("video-msg");
+  if (!full && !vb.crop) { m.style.display = "block"; m.style.top = "auto"; m.textContent = "no fly crop for this trial: full frame shown"; }
+  else if (vb.available) { m.style.display = "none"; m.textContent = ""; }
+}
+function wireVideo() {
+  var v = $("video");
+  v.addEventListener("loadedmetadata", function () {
+    if (pendingT !== null && curVideo) { v.currentTime = C.videoTime(pendingT, curVideo.sync); pendingT = null; }
+  });
+  v.addEventListener("loadeddata", function () { document.body.dataset.video = "ready"; updatePlayhead(); });
+  v.addEventListener("seeked", function () { document.body.dataset.video = "ready"; updatePlayhead(); });
+  v.addEventListener("error", function () {
+    document.body.dataset.video = "error"; var m = $("video-msg");
+    m.style.display = "block"; m.textContent = "the browser could not play this file";
+  });
+  v.addEventListener("play", function () { requestAnimationFrame(tick); });
+  v.addEventListener("pause", function () { updatePlayhead(); writeHash(); });
+  $("play").addEventListener("click", togglePlay);
+  Array.prototype.forEach.call(document.querySelectorAll(".speed"), function (b) {
+    b.addEventListener("click", function () { v.playbackRate = parseFloat(b.getAttribute("data-r")); });
+  });
+  $("to-onset").addEventListener("click", function () { seek(0); });
+  $("zoom-toggle").addEventListener("change", applyZoom);
+}
+function tick() {
+  updatePlayhead();
+  if (!$("video").paused) requestAnimationFrame(tick);
+}
+function togglePlay() {
+  var v = $("video");
+  if (!curVideo || !curVideo.available) return;
+  if (v.paused) { var pr = v.play(); if (pr && pr.catch) pr.catch(function () {}); } else v.pause();
+}
+
+// ---- notes ---------------------------------------------------------------------------------------
+function wireNotes() {
+  var sel = $("note-flag");
+  cfg.flags.forEach(function (f) { sel.appendChild(el("option", {value: f}, f === "" ? "(none)" : f)); });
+  $("note-save").addEventListener("click", function () {
+    if (!current) return;
+    fetch("api/note", {method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({key: current.key, flag: sel.value, note: $("note").value})})
+      .then(function (r) { return r.json().then(function (j) { if (!r.ok) throw new Error(j.error || ("HTTP " + r.status)); return j; }); })
+      .then(function (row) {
+        setStatus("saved ✓");
+        current.note = row;
+        (listData.rows || []).forEach(function (r) { if (r.trial_key === current.key) r.flag = row.flag; });
+        drawList(); drawTrialHead(current);
+      })
+      .catch(function (e) { setStatus("save failed: " + e.message); });
+  });
+}
+
+// ---- opening a trial -----------------------------------------------------------------------------
+function showTab(which) {
+  view = which;
+  $("trial-view").hidden = which !== "trial"; $("group-view").hidden = which !== "group";
+  $("tab-trial").className = which === "trial" ? "on" : ""; $("tab-group").className = which === "group" ? "on" : "";
+}
+function openTrial(key, t) {
+  showTab("trial");
+  if (t !== undefined && t !== null) { playT = t; tRelWanted = t; }
+  return getJSON("api/trial?key=" + encodeURIComponent(key)).then(function (p) {
+    current = p;
+    $("trial-title").textContent = cfg.titles.trial;
+    drawTrialHead(p);
+    $("note-flag").value = p.note.flag || ""; $("note").value = p.note.note || "";
+    setupVideo(p.video);
+    drawTrial(p);
+    markSelected(); writeHash();
+  });
+}
+// ---- group view ----------------------------------------------------------------------------------
+function openGroup() {
+  showTab("group");
+  return getJSON("api/group?" + filterQuery() + (filterQuery() ? "&" : "") + "max_traces=40").then(function (g) {
+    drawGroup(g); writeHash();
+  });
+}
+function drawGroup(g) {
+  var head = $("group-head"); head.textContent = "";
+  head.appendChild(el("h2", null, cfg.titles.group + " (n = " + g.n_trials + " trials, " + g.n_flies + " flies)"));
+  fillLines(head, countsLines(g), "ident");
+  var du = g.odor_durations.map(function (d, i) { return (i ? "" : "odor ") + d.s + " s: " + plural(d.n_trials, "trial"); });
+  if (du.length) head.appendChild(el("div", {"class": "ident"}, du.join(" · ")));
+  head.appendChild(el("div", {"class": "sub"}, "PER = mean of all selected trials; abdomen = median across trials; each trial in 0.1 s bins; " +
+    "pooled over trials (not per-fly means); thin lines = up to 40 trials (fixed random sample); " + cfg.titles.data_rules));
+  g.caveats.forEach(function (c) { head.appendChild(el("div", {"class": "warn"}, "⚠ " + c)); });
+  if (g.underpowered) head.appendChild(el("div", {"class": "warn"}, "underpowered (n = " + g.n_trials + " trials, " + g.n_flies + " flies)"));
+
+  var svg = $("group-plot"); svg.textContent = "";
+  var sigs = cfg.signals, n = sigs.length;
+  var bottom = panelTop(n - 1) + PANEL_H;
+  svg.setAttribute("height", bottom + 48);
+  var durs = g.odor_durations.map(function (d) { return d.s; });
+  var dmin = durs.length ? Math.min.apply(null, durs) : 0, dmax = durs.length ? Math.max.apply(null, durs) : 0;
+  var t0 = g.t.length ? g.t[0] : AX.tMin, dt = g.t.length > 1 ? g.t[1] - g.t[0] : 0.1;
+  sigs.forEach(function (s, i) {
+    var top = panelTop(i), S = g.signals[s.key];
+    var zero = s.key === "per_eu" || s.key === "abd_bend_rel";
+    var yr = extent([S.summary].concat(S.traces), zero);
+    var y = panelFrame(svg, top, YLABEL[s.key] || s.label, yr, zero);
+    var bands = [{from: 0, to: dmin, opacity: 1}];
+    if (dmax > dmin) bands.push({from: dmin, to: dmax, opacity: 0.45});
+    odorBands(svg, top, bands);
+    if (i === 0) svg.appendChild(sv("text", {x: AX.left + 6, y: top + 15, "font-size": 12, fill: cfg.colors.text2},
+      dmax > dmin ? "odor (" + dmin + " s darker, up to " + dmax + " s lighter; nominal)" : "odor (" + dmin + " s nominal)"));
+    S.traces.forEach(function (tr, j) { line(svg, tr, t0, dt, y, colorOf(s), 1, 0.2, g.keys_shown[j]); });
+    var under = S.underpowered, col = under ? cfg.colors.null : colorOf(s);
+    line(svg, S.summary, t0, dt, y, col, 2, 1);
+    var lab = (s.stat === "median" ? "median" : "mean") + " of " + S.n_trials + " trials, " + S.n_flies + " flies";
+    svg.appendChild(sv("text", {x: AX.left + AX.width - 6, y: top + 15, "text-anchor": "end", "font-size": 12, fill: under ? cfg.colors.null : cfg.colors.text2},
+      under ? "underpowered (n = " + S.n_trials + " trials, " + S.n_flies + " flies)" : lab));
+  });
+  timeAxis(svg, bottom, panelTop(0));
+  Array.prototype.forEach.call(svg.querySelectorAll("polyline[data-key]"), function (pl) {
+    pl.addEventListener("click", function () { openTrial(pl.getAttribute("data-key")); });
+  });
+}
+
+// ---- boot ----------------------------------------------------------------------------------------
+function onKey(ev) {
+  var tag = (ev.target && ev.target.tagName) || "";
+  if (tag === "TEXTAREA" || tag === "INPUT" || tag === "SELECT") return;
+  if (ev.key === " ") { ev.preventDefault(); togglePlay(); }
+  else if (ev.key === "ArrowLeft") { seek(playheadTime() - 1); }
+  else if (ev.key === "ArrowRight") { seek(playheadTime() + 1); }
+  else if (ev.key === "j") stepTrial(1);
+  else if (ev.key === "k") stepTrial(-1);
+}
+function boot() {
+  var h = readHash();
+  window.explorer = {sync: null, seek: seek, playheadTime: playheadTime, lastClickT: null, openTrial: openTrial,
+    openGroup: openGroup};
+  Object.defineProperty(window.explorer, "sync", {get: function () { return curVideo && curVideo.available ? curVideo.sync : null; }});
+  wireVideo();
+  $("tab-trial").addEventListener("click", function () { showTab("trial"); writeHash(); });
+  $("tab-group").addEventListener("click", function () { openGroup(); });
+  var plot = $("plot");
+  plot.addEventListener("mousemove", onPlotMove);
+  plot.addEventListener("mouseleave", function () { $("tooltip").style.display = "none"; var c = $("crosshair"); if (c) c.setAttribute("visibility", "hidden"); });
+  plot.addEventListener("click", onPlotClick);
+  document.addEventListener("keydown", onKey);
+  filters = h.filters;
+  if (h.t !== null && h.t !== undefined && !isNaN(parseFloat(h.t))) { playT = parseFloat(h.t); tRelWanted = playT; }
+  Promise.all([getJSON("api/config"), getJSON("api/facets")]).then(function (r) {
+    cfg = r[0]; facets = r[1];
+    wireNotes(); drawFilters();
+    return loadList();
+  }).then(function () {
+    if (h.view === "group") return openGroup();
+    if (h.key) return openTrial(h.key, playT);
+    showTab("trial");
+  }).then(function () {
+    document.body.dataset.state = "ready";
+  }).catch(function (e) {
+    document.body.dataset.state = "error"; setStatus("error: " + e.message);
+  });
+}
+boot();
+</script>
+</body></html>
