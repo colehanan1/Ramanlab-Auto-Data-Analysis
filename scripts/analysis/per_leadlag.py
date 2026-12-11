@@ -4,7 +4,7 @@
     scripts/analysis/run_heavy.sh --detach --name m_build env PYTHONPATH=src <yolo-env python> \
         scripts/analysis/per_leadlag.py build [--workers 4] [--force]
     ... per_leadlag.py simulate [--reps 100] [--n-flies 20]     (checkpointed: a re-run continues)
-    ... per_leadlag.py analyze | plot | all                      (later tasks)
+    ... per_leadlag.py analyze | plot [--only M1,M2] | all
 
 ``build`` refines every in-trace event, pairs PER events with abdomen onsets and computes the
 prewhitened 40 fps correlograms with their matched-shuffle nulls.  ``simulate`` shifts real abdomen
@@ -740,14 +740,132 @@ def cmd_analyze(args) -> int:
     return 0
 
 
-# --------------------------------------------------------------------------------------------- main
-def _later(name: str):
-    def run(args) -> int:
-        print(f"[{name}] not implemented yet")
+# ----------------------------------------------------------------------------------------------- plot
+def lag_dots(pairs: pd.DataFrame, trials: pd.DataFrame) -> pd.DataFrame:
+    """Single-event lags (ms) behind each primary row: the rows ``primary_table`` summarises."""
+    sets = analysis_sets(trials)
+    shared = shared_odors(trials, sets)
+    parts = []
+    for s in _present(sets, PRIMARY_SETS):
+        for kind in KINDS:
+            rows = _pair_rows(pairs, trials, sets[s], kind=kind, odors=shared)
+            parts.append(pd.DataFrame(dict(set=s, kind=kind, lag_ms=1000.0 * rows["lag_s"].to_numpy(float),
+                                           fly_id=rows["fly_id"].to_numpy())))
+    return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=["set", "kind", "lag_ms", "fly_id"])
+
+
+def peak_rows(trial_peaks: pd.DataFrame, trials: pd.DataFrame, segment: str = "span") -> pd.DataFrame:
+    """Per-trial peak lags (ms) of the trials behind each ``M_xcorr_peaks.csv`` cell (shared odors)."""
+    sets = analysis_sets(trials)
+    shared = shared_odors(trials, sets)
+    tp = trial_peaks[trial_peaks["segment"] == segment].set_index("trial_key")
+    parts = []
+    for s in _present(sets, PRIMARY_SETS):
+        keys = trials.loc[sets[s] & trials["odor"].isin(shared), "trial_key"].astype(str)
+        keys = keys[keys.isin(tp.index)]
+        parts.append(pd.DataFrame(dict(set=s, trial_key=keys.to_numpy(), peak_lag_ms=MS_PER_FRAME * tp.loc[keys, "peak_lag"].to_numpy(float),
+                                       edge=tp.loc[keys, "edge"].to_numpy(bool))))
+    return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=["set", "trial_key", "peak_lag_ms", "edge"])
+
+
+def plot_inputs(p: SimpleNamespace, ids) -> dict:
+    """Only what the figures in ``ids`` read (keys documented per figure in the plan)."""
+    ids = set(ids)
+    out: dict = {}
+    csv = lambda name: pd.read_csv(p.out / name)       # noqa: E731
+    if "M0" in ids:
+        ex = csv("M0_examples.csv")
+        out["examples"] = ex
+        out["refined"] = pd.read_parquet(p.data / "M_events_refined.parquet")
+        out["traces"] = cd.load_traces(keys=ex["trial_key"].astype(str).tolist(), signals=["per_eu", "abd_bend"])
+    if "M1" in ids:
+        out["recovery"] = csv("M_sim_recovery.csv")
+        out["gate"] = json.loads((p.out / "M_sim_gate.json").read_text()) if (p.out / "M_sim_gate.json").exists() else {}
+    if "M2" in ids:
+        trials = m_trials(cd.load_trials())
+        out["pairs"] = lag_dots(pd.read_parquet(p.data / "M_pairs.parquet"), trials)
+        out["primary"] = csv("M_primary_lags.csv")
+        out["jitter"] = csv("M_jitter_null.csv")
+        out["group_tests"] = csv("M_group_tests.csv")
+    if "M3" in ids:
+        out["conditions"] = csv("M_lags_by_condition.csv")
+    if ids & {"M4", "M5"}:
+        out["peaks"] = csv("M_xcorr_peaks.csv")
+    if "M4" in ids:
+        out["pooled"] = csv("M_xcorr_pooled.csv")
+        out["clusters"] = csv("M_xcorr_clusters.csv")
+    if "M5" in ids:
+        trials = m_trials(cd.load_trials())
+        out["trial_peaks"] = peak_rows(pd.read_parquet(p.data / "M_trial_peaks.parquet"), trials)
+    if "M6" in ids:
+        out["vs"] = csv("M_vs_C3_G2.csv")
+        out["curves"] = csv("M_vs_G2_curves.csv")
+    return out
+
+
+def _gate_passed(p: SimpleNamespace) -> bool:
+    f = p.out / "M_sim_gate.json"
+    if not f.exists():
+        return False
+    try:
+        return json.loads(f.read_text()).get("pass") is True
+    except (ValueError, OSError):
+        return False
+
+
+def cmd_plot(args) -> int:
+    import matplotlib
+    matplotlib.use("Agg")
+    from per_analysis import fig_style as fst
+    import per_leadlag_figs as figs
+    p = paths(args.root)
+    ids = [i.strip() for i in str(getattr(args, "only", "") or "").split(",") if i.strip()] or list(figs.FIGURES)
+    bad = [i for i in ids if i not in figs.FIGURES]
+    if bad:
+        print(f"[plot] unknown figure id(s): {', '.join(bad)}", file=sys.stderr)
         return 1
-    return run
+    drawn = 0
+    if "M1" in ids:
+        if not (p.out / "M_sim_recovery.csv").exists():
+            print("[plot] M_sim_recovery.csv missing: run `simulate` first", file=sys.stderr)
+            return 1
+        fst.save(figs.make("M1", plot_inputs(p, ["M1"])), p.out / figs.FIGURES["M1"])
+        drawn += 1
+    real = [i for i in ids if i != "M1"]
+    if real and not _gate_passed(p):
+        print("[plot] simulation gate not passed: real-data figures not drawn")
+        return 2
+    if real:
+        need = [p.data / f for f in BUILD_FILES] + [p.out / n for n in TABLES]
+        if not all(f.exists() for f in need):
+            print("[plot] analysis outputs missing: run `build` and `analyze` first", file=sys.stderr)
+            return 1
+        for i in real:
+            fst.save(figs.make(i, plot_inputs(p, [i])), p.out / figs.FIGURES[i])
+            drawn += 1
+    print(f"[plot] wrote {drawn} figures -> {p.out}")
+    return 0
 
 
+def cmd_all(args) -> int:
+    rc = cmd_build(args)
+    if rc:
+        return rc
+    rc = cmd_simulate(args)
+    if rc == 3:
+        args.only = "M1"
+        cmd_plot(args)
+        return 3
+    if rc:
+        return rc
+    rc = cmd_analyze(args)
+    if rc:
+        return rc
+    args.only = ""
+    return cmd_plot(args)
+
+
+# --------------------------------------------------------------------------------------------- main
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("cmd", choices=["build", "simulate", "analyze", "plot", "all"])
@@ -761,8 +879,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--n-jitter", type=int, default=ll.N_JITTER)
     ap.add_argument("--only", default="")
     args = ap.parse_args(argv)
-    cmds = {"build": cmd_build, "simulate": cmd_simulate, "analyze": cmd_analyze, "plot": _later("plot"),
-            "all": _later("all")}
+    cmds = {"build": cmd_build, "simulate": cmd_simulate, "analyze": cmd_analyze, "plot": cmd_plot,
+            "all": cmd_all}
     return cmds[args.cmd](args)
 
 

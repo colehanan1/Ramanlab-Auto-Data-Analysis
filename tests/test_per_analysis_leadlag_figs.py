@@ -1,0 +1,132 @@
+"""M: figure rules (spec §18) and the simulation-gate guard on plot."""
+from __future__ import annotations
+
+import json
+import shutil
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+import numpy as np  # noqa: E402
+import pandas as pd  # noqa: E402
+import pytest  # noqa: E402
+from matplotlib.colors import to_hex  # noqa: E402
+from matplotlib.text import Text  # noqa: E402
+
+import _leadlag_fixtures as fx  # noqa: E402
+from per_analysis import coupling_data as cd  # noqa: E402
+from per_analysis import fig_style as fst  # noqa: E402
+from per_analysis import leadlag_sim as sim  # noqa: E402
+from scripts.analysis import per_leadlag as pl  # noqa: E402
+from scripts.analysis import per_leadlag_figs as figs  # noqa: E402
+
+
+def _fake_gate(root, passed=True):
+    rows = [dict(statistic=s, true_lag=L, estimate=L, ci_lo=L - 0.5, ci_hi=L + 0.5)
+            for s in sim.GATED for L in sim.SHIFTS for _ in range(5)]
+    tab, gate = sim.evaluate_gate(pd.DataFrame(rows))
+    out = root / "M_lead_lag"
+    tab.to_csv(out / "M_sim_recovery.csv", index=False)
+    gate.update(n_reps=5, shifts=list(sim.SHIFTS), noise={"phi": 0.5, "sigma": 0.01},
+                scale_eu_per_deg=0.03, n_pool_flies=40, n_pool_trials=160, commit="test")
+    gate["pass"] = bool(passed)
+    (out / "M_sim_gate.json").write_text(json.dumps(gate))
+
+
+@pytest.fixture(scope="module")
+def analyzed(tmp_path_factory):
+    root = tmp_path_factory.mktemp("m_figs")
+    mp = pytest.MonkeyPatch()
+    fx.build_and_analyze(root, mp, with_3oct=True, extra_odor=True, n_flies_3oct=3)   # every 3Oct cell underpowered
+    _fake_gate(root)
+    yield root
+    mp.undo()
+
+
+def _text(fig):
+    fig.draw_without_rendering()                                   # fills tick labels set by formatters
+    return " | ".join(" ".join(t.get_text().split()) for t in fig.findobj(Text) if t.get_visible())
+
+
+def _colors(fig):
+    cs = []
+    for ax in fig.axes:
+        for ln in ax.lines:
+            cs += [ln.get_color(), ln.get_markerfacecolor(), ln.get_markeredgecolor()]
+        for c in ax.collections:
+            cs += list(c.get_facecolors()) + list(c.get_edgecolors())
+        cs += [x for pa in ax.patches for x in (pa.get_facecolor(), pa.get_edgecolor())]
+    return {to_hex(c) for c in cs if not (isinstance(c, str) and c == "none")}
+
+
+def _check_rules(fig):
+    texts = [t for t in fig.findobj(Text) if t.get_visible() and t.get_text().strip()]
+    assert texts and min(t.get_fontsize() for t in texts) >= 9
+    head = " ".join(t.get_text() for t in fig.texts)
+    assert "flies" in head or "replicates" in head
+    boxes = [tuple(np.round(ax.get_position().bounds, 4)) for ax in fig.axes if ax.get_visible()]
+    assert len(boxes) == len(set(boxes)), "twin axes are not allowed in M"
+    for ax in fig.axes:
+        ss = ax.get_subplotspec()
+        if not (ax.get_visible() and ax.has_data()) or ss is None:
+            continue
+        if ss.is_last_row():
+            assert ax.get_xlabel().strip()
+        if ss.is_first_col():
+            assert ax.get_ylabel().strip()
+
+
+@pytest.mark.parametrize("fig_id", list(figs.FIGURES))
+def test_every_figure_follows_the_rules(analyzed, fig_id):
+    fig = figs.make(fig_id, pl.plot_inputs(pl.paths(analyzed), [fig_id]))
+    _check_rules(fig)
+    plt.close(fig)
+
+
+def test_group_colors_come_from_fig_style():
+    assert set(figs.GROUP_KEY.values()) <= set(fst.GROUP)
+    assert figs.set_color("odor10sp") == figs.set_color("odor10sp_control") == fst.GROUP[figs.GROUP_KEY["starved"]]
+    assert {figs.set_color(s) for s in pl.SENS_SETS} == {fst.GROUP[figs.GROUP_KEY["unstarved"]]}   # D1
+    assert figs.set_color("3oct_july") == fst.GROUP[figs.GROUP_KEY["3oct"]]
+
+
+@pytest.mark.parametrize("fig_id", ["M2", "M3", "M4", "M5"])
+def test_underpowered_cells_drawn_grey_and_labelled(analyzed, fig_id):          # Review Focus 3
+    inputs = pl.plot_inputs(pl.paths(analyzed), [fig_id])
+    if fig_id == "M4":                                                            # trial counts
+        r = inputs["pooled"].query("set == '3oct_july' and segment == 'span'").iloc[0]
+        want = {f"underpowered (n = {r.n_trials} trials, {r.n_flies} flies)"}
+    else:                                                                         # the table's own verdicts
+        key, q = {"M2": ("primary", "set == '3oct_july'"), "M3": ("conditions", "set == '3oct_july'"),
+                  "M5": ("peaks", "set == '3oct_july' and segment == 'span' and statistic == 'trial_peak_median'")}[fig_id]
+        want = set(inputs[key].query(q).verdict)
+    assert want and all(w.startswith("underpowered") for w in want)
+    fig = figs.make(fig_id, inputs)
+    text = _text(fig)
+    assert all(w in text for w in want), want
+    assert to_hex(fst.GROUP["3oct_july"]) not in _colors(fig)                     # grey, never the set colour
+    plt.close(fig)
+
+
+@pytest.mark.parametrize("fig_id", ["M2", "M3", "M4", "M5", "M6"])
+def test_three_sensitivity_sets_are_labelled(analyzed, fig_id):                  # D1
+    fig = figs.make(fig_id, pl.plot_inputs(pl.paths(analyzed), [fig_id]))
+    text = _text(fig)
+    assert all(lab in text for lab in cd.SENSITIVITY_SET_LABELS.values()), fig_id
+    if fig_id == "M2":
+        assert "starved, after training vs unstarved, naive" in text
+    plt.close(fig)
+
+
+def test_plot_refuses_real_figures_without_a_passing_gate(analyzed, tmp_path):
+    root = tmp_path / "r"
+    shutil.copytree(analyzed, root)
+    out = root / "M_lead_lag"
+    pngs = lambda: {p.name for p in out.glob("M[0-6]_*.png")}           # noqa: E731
+    (out / "M_sim_gate.json").unlink()
+    assert pl.main(["plot", "--root", str(root)]) == 2 and pngs() == {figs.FIGURES["M1"]}
+    _fake_gate(root, passed=False)
+    assert pl.main(["plot", "--root", str(root)]) == 2
+    assert pl.main(["plot", "--root", str(root), "--only", "M1"]) == 0
+    _fake_gate(root, passed=True)
+    assert pl.main(["plot", "--root", str(root)]) == 0 and pngs() == set(figs.FIGURES.values())
