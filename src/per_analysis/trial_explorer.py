@@ -1,0 +1,404 @@
+"""S: the explorer's data adapter (plan S Task 2).
+
+Turns branch 0's ``coupling_data`` tables into JSON payloads: filters and facets, the list, one trial, and
+a group of trials pooled. It runs no tests and makes no inferences. The Sensitivity pre / post / pooled
+sets (user decision D1) come from ``coupling_data.sensitivity_set_mask``, read at call time.
+"""
+from __future__ import annotations
+
+import math
+import warnings
+from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import NamedTuple
+
+import numpy as np
+import pandas as pd
+
+from . import coupling_data as cd
+from . import tuck_data
+from .abdomen_odor import bin_rows
+from .config import RAW_ROOTS
+
+DEFAULT_PORT = 8790
+OUT_DIR = tuck_data.RESULTS_ROOT / "S_trial_explorer"
+NOTES_CSV = OUT_DIR / "explorer_notes.csv"
+
+
+class Signal(NamedTuple):
+    key: str
+    label: str
+    unit: str
+    entity: str
+    stat: str
+
+
+SIGNALS = (
+    Signal("per_eu", "PER: proboscis above rest", "eye widths", "per", "mean"),
+    Signal("abd_bend_rel", "abdomen bend from pre-odor rest", "deg", "abd", "median"),
+    Signal("abd_dist", "abdomen tip distance from resting tip", "eye widths", "abd", "median"),
+    Signal("abd_speed", "abdomen speed", "deg/s", "abd", "median"),
+)
+SIGNAL_KEYS = tuple(s.key for s in SIGNALS)
+_SIGNAL = {s.key: s for s in SIGNALS}
+
+FILTER_FIELDS = ("cohort", "group", "dataset", "odor", "phase", "sens_set", "fly", "score", "responded",
+                 "tuck", "flag")
+TUCK_CLASSES = (("onset", "tuck at odor onset (0–3 s)"), ("odor", "tuck later in the odor"),
+                ("other", "tuck outside the odor"), ("none", "no tuck"))
+LIST_COLUMNS = ("trial_key", "cohort", "group", "dataset", "fly_id", "phase", "trial_num", "trial_pos", "odor",
+                "odor_label", "score", "responded", "human_score", "tuck", "has_abdomen", "flag")
+REQUIRED_COLUMNS = ("trial_key", "cohort", "dataset", "batch", "fly_number", "fly_id", "phase", "trial_num",
+                    "trial_pos", "odor", "odor_label", "odor_on_s", "odor_dur_s", "fps", "group", "score",
+                    "responded", "human_score", "has_abdomen", "abdomen_unusable", "tuck_onset", "tuck_odor")
+
+MIN_FLIES = 8
+MIN_TRIALS = 20
+GROUP_BIN = 4
+MAX_TRACES_DEFAULT = 40
+MAX_TRACES_CAP = 200
+
+CAVEAT_MIXED = "mixes cohorts: {labels}: descriptive only"
+CAVEAT_PRE_NAIVE = "starved, after training vs unstarved, naive"
+
+_PHASE_ORDER = ("pretest", "testing")
+
+
+# --- JSON helpers -----------------------------------------------------------------------------------
+def json_safe(obj):
+    """NaN, ±inf, NA and None -> None; numpy scalars and arrays -> Python; Timestamps -> ISO strings."""
+    if obj is None or obj is pd.NA or obj is pd.NaT:
+        return None
+    if isinstance(obj, dict):
+        return {str(k): json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [json_safe(v) for v in obj]
+    if isinstance(obj, np.ndarray):
+        return [json_safe(v) for v in obj.tolist()]
+    if isinstance(obj, pd.Timestamp):
+        return obj.isoformat()
+    if isinstance(obj, (bool, np.bool_)):
+        return bool(obj)
+    if isinstance(obj, (int, np.integer)):
+        return int(obj)
+    if isinstance(obj, (float, np.floating)):
+        f = float(obj)
+        return f if math.isfinite(f) else None
+    return obj
+
+
+def trace_list(a: np.ndarray, ndigits: int = 4) -> list:
+    """A 1-D array as a list rounded to ``ndigits``, NaN and ±inf as None."""
+    a = np.asarray(a, float)
+    out = np.round(a, ndigits).tolist()
+    bad = ~np.isfinite(a)
+    if bad.any():
+        for i in np.flatnonzero(bad):
+            out[i] = None
+    return out
+
+
+# --- tuck class -------------------------------------------------------------------------------------
+def tuck_class(trials: pd.DataFrame, events: pd.DataFrame) -> pd.Series:
+    """``onset`` > ``odor`` > ``other`` (any tuck event) > ``none``, per trial."""
+    has_tuck = set(events.loc[events["kind"] == "tuck", "trial_key"]) if len(events) else set()
+    on = trials["tuck_onset"].fillna(False).astype(bool).to_numpy()
+    od = trials["tuck_odor"].fillna(False).astype(bool).to_numpy()
+    other = trials["trial_key"].isin(has_tuck).to_numpy()
+    out = np.where(on, "onset", np.where(od, "odor", np.where(other, "other", "none")))
+    return pd.Series(out, index=trials.index, dtype=object)
+
+
+# --- motifs -----------------------------------------------------------------------------------------
+def _read_table(path: Path) -> pd.DataFrame:
+    return pd.read_parquet(path) if str(path).endswith(".parquet") else pd.read_csv(path)
+
+
+def load_motifs(path: Path | None, names_path: Path | None = None) -> pd.DataFrame | None:
+    """Motif segments ``trial_key, start_s, end_s, motif, name`` or ``None`` when the file is absent.
+
+    Reads the explorer's own schema (``start_s``, ``end_s``) or P's ``P_runs.parquet`` (ruling R1:
+    ``start_s = onset_s``, ``end_s = onset_s + dur_s``). Names come from the table's ``name`` column, else
+    from ``names_path`` (``P_motifs.csv``: ``motif, name``) joined by motif id, else the id itself.
+    """
+    if path is None or not Path(path).exists():
+        return None
+    df = _read_table(Path(path))
+    if "start_s" not in df.columns and {"onset_s", "dur_s"} <= set(df.columns):
+        df = df.assign(start_s=df["onset_s"].astype(float),
+                       end_s=df["onset_s"].astype(float) + df["dur_s"].astype(float))
+    for col in ("trial_key", "start_s", "end_s", "motif"):
+        if col not in df.columns:
+            raise ValueError(f"motif table {path} is missing column '{col}'")
+    out = pd.DataFrame({"trial_key": df["trial_key"].astype(str), "start_s": df["start_s"].astype(float),
+                        "end_s": df["end_s"].astype(float), "motif": df["motif"].astype(str)})
+    if "name" in df.columns:
+        out["name"] = df["name"].astype(str)
+    else:
+        names = {}
+        if names_path is not None and Path(names_path).exists():
+            nt = _read_table(Path(names_path))
+            if {"motif", "name"} <= set(nt.columns):
+                names = dict(zip(nt["motif"].astype(str), nt["name"].astype(str)))
+        out["name"] = out["motif"].map(lambda m: names.get(m, m))
+    return out.reset_index(drop=True)
+
+
+def _motif_sort_key(m: str):
+    return (0, int(m), "") if m.lstrip("-").isdigit() else (1, 0, m)
+
+
+# --- the data ---------------------------------------------------------------------------------------
+@dataclass
+class ExplorerData:
+    trials: pd.DataFrame
+    traces: dict
+    events: pd.DataFrame
+    motifs: pd.DataFrame | None = None
+    raw_roots: tuple | None = None
+    abdomen_root: Path | None = None
+    _static: pd.DataFrame = field(default=None, init=False, repr=False)
+    _pos: dict = field(default_factory=dict, init=False, repr=False)
+
+    @classmethod
+    def from_frames(cls, trials, traces: Mapping, events, *, motifs=None, raw_roots=None, abdomen_root=None):
+        missing = [c for c in REQUIRED_COLUMNS if c not in trials.columns]
+        if missing:
+            raise ValueError(f"trial table is missing columns {missing}")
+        t = trials.sort_values("trial_key").reset_index(drop=True)
+        pos = {str(k): i for i, k in enumerate(traces["keys"])}
+        absent = [k for k in t["trial_key"] if k not in pos]
+        if absent:
+            raise ValueError(f"{len(absent)} trial keys without traces, e.g. {absent[0]}")
+        sel = np.array([pos[k] for k in t["trial_key"]], dtype=int)
+        tr = {"keys": np.array(t["trial_key"].tolist(), dtype=str),
+              "t": np.asarray(traces["t"]) if "t" in traces else cd.T.copy()}
+        for s in SIGNAL_KEYS:
+            if s not in traces:
+                raise ValueError(f"traces are missing signal {s!r}")
+            tr[s] = np.asarray(traces[s])[sel]
+        ev = events[events["trial_key"].isin(set(t["trial_key"]))].reset_index(drop=True)
+        self = cls(t, tr, ev, motifs, tuple(raw_roots) if raw_roots is not None else None, abdomen_root)
+        self._pos = {k: i for i, k in enumerate(t["trial_key"])}
+        self._static = _static_facets(t, ev)
+        return self
+
+    @classmethod
+    def load(cls, cohorts: Sequence[str] | None = None, *, motifs_path: Path | None = None,
+             motif_names_path: Path | None = None):
+        d = Path(cd.DATA_DIR)
+        if not all((d / f).exists() for f in ("coupling_trials.parquet", "coupling_traces.npz",
+                                              "coupling_events.parquet")):
+            raise SystemExit(f"coupling data not built in {d}: run scripts/analysis/per_coupling_data.py build")
+        trials = cd.load_trials(cohorts)
+        traces = cd.load_traces(keys=trials["trial_key"].tolist(), signals=list(SIGNAL_KEYS))
+        events = cd.load_events()
+        events = events[events["trial_key"].isin(set(trials["trial_key"]))]
+        return cls.from_frames(trials, traces, events, motifs=load_motifs(motifs_path, motif_names_path))
+
+    def row(self, key: str) -> int:
+        try:
+            return self._pos[key]
+        except KeyError:
+            raise KeyError(key) from None
+
+
+def _score_text(s) -> str:
+    return "unscored" if pd.isna(s) else str(int(s))
+
+
+def _static_facets(trials: pd.DataFrame, events: pd.DataFrame) -> pd.DataFrame:
+    f = pd.DataFrame(index=trials.index)
+    for c in ("cohort", "group", "dataset", "odor", "phase"):
+        f[c] = trials[c].astype(str)
+    f["fly"] = trials["fly_id"].astype(str)
+    f["score"] = [_score_text(s) for s in trials["score"]]
+    f["responded"] = ["unscored" if pd.isna(r) else ("yes" if bool(r) else "no") for r in trials["responded"]]
+    f["tuck"] = tuck_class(trials, events)
+    return f
+
+
+def facet_frame(data: ExplorerData, notes: Mapping[str, dict] | None = None) -> pd.DataFrame:
+    f = data._static.copy()
+    notes = notes or {}
+    f["flag"] = [(notes.get(k) or {}).get("flag") or "none" for k in data.trials["trial_key"]]
+    return f
+
+
+# --- Sensitivity sets (D1) --------------------------------------------------------------------------
+def _pretest_cohorts(trials: pd.DataFrame) -> list:
+    return [c for c in trials["cohort"].unique() if c in cd.COHORTS and "pretest" in cd.COHORTS[c].phases]
+
+
+def sens_set_mask(trials: pd.DataFrame, which: str) -> np.ndarray:
+    """Rows of cohorts without a pre-test (all their testing trials) OR the shared selector's rows."""
+    if which not in cd.SENSITIVITY_SETS:
+        raise ValueError(f"unknown Sensitivity set {which!r}; expected one of {tuple(cd.SENSITIVITY_SETS)}")
+    pre = _pretest_cohorts(trials)
+    if not pre:
+        return np.ones(len(trials), bool)
+    no_pre = ~trials["cohort"].isin(pre).to_numpy()
+    sel = np.asarray(cd.sensitivity_set_mask(trials, which, cohorts=tuple(pre)), bool)
+    return no_pre | sel
+
+
+# --- filters ----------------------------------------------------------------------------------------
+def parse_filters(query: Mapping[str, list], extra: Collection[str] = ()) -> dict:
+    out = {}
+    for name, vals in query.items():
+        if name in extra:
+            continue
+        if name not in FILTER_FIELDS:
+            raise ValueError(f"unknown filter '{name}'")
+        out[name] = set(vals)
+    return out
+
+
+def filter_mask(data: ExplorerData, filters: Mapping[str, set], notes=None) -> np.ndarray:
+    mask = np.ones(len(data.trials), bool)
+    if not filters:
+        return mask
+    f = facet_frame(data, notes) if any(k != "sens_set" for k in filters) else None
+    for name, vals in filters.items():
+        if name == "sens_set":
+            m = np.zeros(len(mask), bool)
+            for w in vals:
+                m |= sens_set_mask(data.trials, w)
+            mask &= m
+        else:
+            mask &= f[name].isin(vals).to_numpy()
+    return mask
+
+
+def facets(data: ExplorerData, notes=None) -> dict:
+    f = facet_frame(data, notes)
+    out = {}
+    for name in FILTER_FIELDS:
+        if name == "sens_set":
+            if not _pretest_cohorts(data.trials):
+                out[name] = []
+                continue
+            out[name] = [{"value": w, "label": cd.SENSITIVITY_SET_LABELS[w],
+                          "n_trials": int(sens_set_mask(data.trials, w).sum())} for w in cd.SENSITIVITY_SETS]
+            continue
+        counts = f[name].value_counts()
+        labels = {}
+        if name == "cohort":
+            labels = {c: cd.COHORTS[c].label for c in counts.index if c in cd.COHORTS}
+        elif name == "odor":
+            labels = dict(zip(data.trials["odor"].astype(str), data.trials["odor_label"].astype(str)))
+        elif name == "tuck":
+            labels = dict(TUCK_CLASSES)
+        out[name] = [{"value": v, "label": labels.get(v, v), "n_trials": int(counts[v])}
+                     for v in sorted(counts.index)]
+    return out
+
+
+# --- payloads ---------------------------------------------------------------------------------------
+def _counts(tr: pd.DataFrame) -> dict:
+    return {"n_trials": int(len(tr)), "n_flies": int(tr["fly_id"].nunique())}
+
+
+def composition(trials: pd.DataFrame) -> dict:
+    by_cohort = {}
+    names = [c for c in cd.COHORTS if c in set(trials["cohort"])]
+    names += sorted(set(trials["cohort"]) - set(names))
+    for c in names:
+        by_cohort[c] = _counts(trials[trials["cohort"] == c])
+    present = set(trials["phase"])
+    phases = [p for p in _PHASE_ORDER if p in present] + sorted(present - set(_PHASE_ORDER))
+    by_phase = {p: _counts(trials[trials["phase"] == p]) for p in phases}
+    pre_c = [c for c in names if c in cd.COHORTS and "pretest" in cd.COHORTS[c].phases]
+    sel = trials[trials["cohort"].isin(pre_c)]["phase"]
+    has_pre, has_post = bool((sel == "pretest").any()), bool((sel == "testing").any())
+    which = "pooled" if has_pre and has_post else "pre" if has_pre else "post" if has_post else None
+    sens = None if which is None else {"value": which, "label": cd.SENSITIVITY_SET_LABELS[which]}
+    return {**_counts(trials), "by_cohort": by_cohort, "by_phase": by_phase, "sens_set": sens}
+
+
+def list_payload(data: ExplorerData, mask, notes=None) -> dict:
+    mask = np.asarray(mask, bool)
+    sel = data.trials[mask]
+    f = facet_frame(data, notes)[mask]
+    rows = []
+    for (_, r), (_, fr) in zip(sel.iterrows(), f.iterrows()):
+        d = {c: r[c] for c in LIST_COLUMNS if c in sel.columns}
+        d["tuck"], d["flag"] = fr["tuck"], fr["flag"]
+        rows.append(d)
+    return json_safe({**composition(sel), "rows": rows})
+
+
+def _events_of(data: ExplorerData, key: str) -> list:
+    ev = data.events[data.events["trial_key"] == key].sort_values("onset_s", kind="stable")
+    return [{c: r[c] for c in ev.columns if c != "trial_key"} for _, r in ev.iterrows()]
+
+
+def _motif_lanes(data: ExplorerData) -> list:
+    if data.motifs is None or not len(data.motifs):
+        return []
+    first = data.motifs.drop_duplicates("motif").set_index("motif")["name"].to_dict()
+    return [{"motif": m, "name": first[m]} for m in sorted(first, key=_motif_sort_key)]
+
+
+def trial_payload(data: ExplorerData, key: str) -> dict:
+    i = data.row(key)
+    r = data.trials.iloc[i]
+    meta = {c: r[c] for c in data.trials.columns}
+    meta["tuck"] = data._static["tuck"].iloc[i]
+    motifs = []
+    if data.motifs is not None:
+        m = data.motifs[data.motifs["trial_key"] == key].sort_values(["start_s", "end_s"])
+        motifs = [{"start_s": x.start_s, "end_s": x.end_s, "motif": x.motif, "name": x.name}
+                  for x in m.itertuples()]
+    return json_safe({
+        "key": key, "meta": meta,
+        "time": {"t_start": float(cd.T[0]), "dt": 1.0 / cd.FPS, "n": cd.N_FRAMES},
+        "odor": {"nominal_s": cd.COHORTS[r["cohort"]].odor_s, "measured_s": r["odor_dur_s"]},
+        "signals": {s: trace_list(data.traces[s][i]) for s in SIGNAL_KEYS},
+        "events": _events_of(data, key), "motifs": motifs, "motif_lanes": _motif_lanes(data)})
+
+
+def _pooled(B: np.ndarray, stat: str) -> np.ndarray:
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        if B.shape[0] == 0:
+            return np.full(B.shape[1], np.nan)
+        return np.nanmedian(B, axis=0) if stat == "median" else np.nanmean(B, axis=0)
+
+
+def group_payload(data: ExplorerData, mask, *, max_traces: int = MAX_TRACES_DEFAULT, seed: int = 0) -> dict:
+    mask = np.asarray(mask, bool)
+    idx = np.flatnonzero(mask)
+    sel = data.trials.iloc[idx]
+    comp = composition(sel)
+    nb = cd.N_FRAMES // GROUP_BIN
+    t = cd.T[: nb * GROUP_BIN].reshape(nb, GROUP_BIN).mean(1)
+
+    durs = sel["cohort"].map(lambda c: cd.COHORTS[c].odor_s).value_counts().sort_index()
+    odor_durations = [{"s": float(s), "n_trials": int(n)} for s, n in durs.items()]
+
+    caveats = []
+    cohorts = [c for c in cd.COHORTS if c in comp["by_cohort"]]
+    if len(comp["by_cohort"]) > 1:
+        caveats.append(CAVEAT_MIXED.format(labels=", ".join(cd.COHORTS[c].label for c in cohorts)))
+    no_pre = sel["cohort"].map(lambda c: c in cd.COHORTS and "pretest" not in cd.COHORTS[c].phases)
+    unstarved = sel["cohort"].map(lambda c: c in cd.COHORTS and not cd.COHORTS[c].starved)
+    if ((no_pre & (sel["phase"] == "testing")).any() and (unstarved & (sel["phase"] == "pretest")).any()):
+        caveats.append(CAVEAT_PRE_NAIVE)
+
+    k = min(int(max_traces), MAX_TRACES_CAP, len(idx))
+    shown = np.sort(np.random.default_rng(seed).choice(len(idx), size=k, replace=False)) if k > 0 else \
+        np.array([], dtype=int)
+    signals = {}
+    flies = sel["fly_id"].to_numpy()
+    for s in SIGNALS:
+        B = bin_rows(data.traces[s.key][idx], GROUP_BIN, "mean") if len(idx) else np.empty((0, nb))
+        ok = np.isfinite(B).any(axis=1) if len(idx) else np.array([], bool)
+        n_tr, n_fl = int(ok.sum()), int(len(set(flies[ok])))
+        signals[s.key] = {"stat": s.stat, "summary": trace_list(_pooled(B, s.stat)),
+                          "traces": [trace_list(B[j]) for j in shown], "n_trials": n_tr, "n_flies": n_fl,
+                          "underpowered": n_fl < MIN_FLIES or n_tr < MIN_TRIALS}
+    return json_safe({**comp, "t": trace_list(t, 5), "odor_durations": odor_durations, "caveats": caveats,
+                      "underpowered": comp["n_flies"] < MIN_FLIES or comp["n_trials"] < MIN_TRIALS,
+                      "keys_shown": [sel["trial_key"].iloc[j] for j in shown], "signals": signals})
