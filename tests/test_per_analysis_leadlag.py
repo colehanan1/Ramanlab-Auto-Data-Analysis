@@ -173,3 +173,118 @@ def test_event_counts_long_format():
     assert n(cohort="odor10sp", kind="tuck", status=ll.OUTSIDE_TRACE) == 1          # Review Focus 2
     assert n(cohort="sensitivity", kind="abd_move", status=ll.OUTSIDE_TRACE) == 1
     assert ll.event_counts(pairs, refined, tr).status.ne(ll.OUTSIDE_TRACE).all()
+
+
+@pytest.mark.parametrize("m,lo,hi,want", [
+    (-20, -60, 30, "simultaneous within resolution"), (49.9, 10, 90, "simultaneous within resolution"),
+    (-49.9, -90, -10, "simultaneous within resolution"), (50, 10, 90, "PER first"),       # both sides of ±50
+    (-50, -90, -10, "abdomen first"), (-50, -90, 5, "unresolved"), (120, 60, 180, "PER first"),
+    (np.nan, np.nan, np.nan, "not estimated")])
+def test_lag_verdict(m, lo, hi, want):
+    assert ll.lag_verdict(m, lo, hi) == want
+
+
+def _nested(n_flies, per_fly, mu_s, fly_sd, ev_sd, seed, prefix="f"):
+    rng = np.random.default_rng(seed)
+    flies = np.array([f"{prefix}{i}" for i in range(n_flies)]).repeat(per_fly)
+    lags = mu_s + rng.normal(0, fly_sd, n_flies).repeat(per_fly) + rng.normal(0, ev_sd, n_flies * per_fly)
+    return lags, flies
+
+
+def test_lag_summary_estimates_and_fractions():
+    lags, flies = _nested(20, 6, -0.12, 0.02, 0.04, 0)
+    s = ll.lag_summary(lags, flies, n_boot=500)
+    assert list(s) == ll.SUMMARY_KEYS and not s["underpowered"] and (s["n"], s["n_flies"]) == (120, 20)
+    assert s["median_ms"] == pytest.approx(np.median(lags) * 1000) and abs(s["median_ms"] + 120) < 30
+    assert s["ci_lo_ms"] < s["median_ms"] < s["ci_hi_ms"]
+    assert s["frac_abd_first"] == pytest.approx(np.mean(lags <= -0.05))
+    assert s["frac_abd_first"] + s["frac_simultaneous"] + s["frac_per_first"] == pytest.approx(1.0)
+    assert s["verdict"] == "abdomen first"
+
+
+def test_lag_summary_ci_is_fly_level():                 # trials of one fly are not independent
+    lags, flies = _nested(10, 10, 0.0, 0.10, 0.005, 1)
+    s = ll.lag_summary(lags, flies, n_boot=1000)
+    naive = np.percentile([np.median(np.random.default_rng(i).choice(lags, lags.size)) for i in range(1000)],
+                          [2.5, 97.5]) * 1000
+    assert (s["ci_hi_ms"] - s["ci_lo_ms"]) > 1.5 * (naive[1] - naive[0])
+
+
+def test_lag_summary_underpowered_has_no_estimate():    # Review Focus 3
+    for n_flies, per in ((7, 10), (10, 1)):
+        lags, flies = _nested(n_flies, per, 0.0, 0.01, 0.01, 2)
+        s = ll.lag_summary(lags, flies, n_boot=100)
+        assert s["underpowered"] and np.isnan(s["median_ms"]) and np.isnan(s["ci_lo_ms"])
+        assert s["verdict"] == f"underpowered (n = {n_flies * per} events, {n_flies} flies)"
+    e = ll.lag_summary(np.array([]), np.array([]), n_boot=100)
+    assert e["underpowered"] and e["n"] == 0
+
+
+def test_odor_adjusted_removes_odor_medians():
+    out = ll.odor_adjusted(np.array([0.1, 0.2, 0.3, -0.5, -0.4]), np.array(["a", "a", "a", "b", "b"]))
+    np.testing.assert_allclose(out, [-0.1, 0.0, 0.1, -0.05, 0.05])
+
+
+def test_hier_bootstrap_accepts_an_index_statistic():   # contract for median_diff_stat
+    from per_analysis import fly_stats as fs
+    flies = np.repeat([f"f{i}" for i in range(10)], 4)
+    lag = np.where(np.arange(40) % 2 == 0, 0.0, -0.1)
+    boot = fs.hier_bootstrap(np.arange(40, dtype=float), flies, stat=ll.median_diff_stat(lag, np.arange(40) % 2 == 1),
+                             n_boot=200, seed=0)
+    assert np.shape(boot) == (200,) and np.allclose(np.nanmedian(boot), -0.1)
+
+
+def _two(a, fa, b, fb):
+    return np.r_[a, b], np.r_[fa, fb], np.r_[["a"] * a.size, ["b"] * b.size]
+
+
+def test_group_test_detects_shift_and_is_calibrated():
+    a, fa = _nested(12, 6, -0.15, 0.02, 0.04, 3)
+    b, fb = _nested(12, 6, 0.0, 0.02, 0.04, 4, prefix="g")
+    r = ll.group_test(*_two(a, fa, b, fb), order=("a", "b"), n_boot=500, n_perm=2000)
+    assert list(r) == ll.GROUP_TEST_KEYS and r["tested"] and r["p_perm"] < 0.01 and r["diff_basis"] == "raw"
+    assert abs(r["diff_ms"] + 150) < 40 and r["diff_hi_ms"] < 0
+    ps = []
+    for s in range(30):
+        a, fa = _nested(12, 6, 0.0, 0.02, 0.04, 100 + s)
+        b, fb = _nested(12, 6, 0.0, 0.02, 0.04, 200 + s, prefix="g")
+        ps.append(ll.group_test(*_two(a, fa, b, fb), order=("a", "b"), n_boot=50, n_perm=500, seed=s)["p_perm"])
+    assert np.mean(np.array(ps) < 0.05) <= 0.2
+
+
+def test_group_test_skips_underpowered_group():         # Review Focus 3
+    a, fa = _nested(12, 6, 0.0, 0.02, 0.04, 6)
+    b, fb = _nested(5, 6, 0.0, 0.02, 0.04, 7, prefix="g")
+    r = ll.group_test(*_two(a, fa, b, fb), order=("a", "b"), n_boot=100, n_perm=100)
+    assert not r["tested"] and np.isnan(r["p_perm"]) and r["note"].startswith("underpowered")
+
+
+def test_group_test_odor_adjusted_diff_ignores_the_odor_mix():   # issue 5: report what is tested
+    shift = {"o1": -0.2, "o2": 0.2}                                 # odors differ, groups do not
+    oa = np.tile(["o1", "o1", "o1", "o2"], 24)                      # 12 flies x 8 events: a is 75 % o1,
+    ob = np.tile(["o1", "o2", "o2", "o2"], 24)                      # b is 25 % o1
+    cover, diffs = [], []
+    for s in range(20):
+        a, fa = _nested(12, 8, 0.0, 0.01, 0.03, 300 + s)
+        b, fb = _nested(12, 8, 0.0, 0.01, 0.03, 400 + s, prefix="g")
+        a, b = a + np.vectorize(shift.get)(oa), b + np.vectorize(shift.get)(ob)
+        r = ll.group_test(*_two(a, fa, b, fb), order=("a", "b"), odor=np.r_[oa, ob], n_boot=200, n_perm=200, seed=s)
+        cover.append(r["diff_lo_ms"] <= 0 <= r["diff_hi_ms"])
+        diffs.append(r["diff_ms"])
+    assert r["diff_basis"] == "odor-adjusted" and r["raw_median_a_ms"] < -150 and r["raw_median_b_ms"] > 150
+    assert abs(np.mean(diffs)) < 10 and np.mean(cover) >= 0.8
+    raw = ll.group_test(*_two(a, fa, b, fb), order=("a", "b"), n_boot=200, n_perm=200)
+    assert raw["diff_basis"] == "raw" and raw["diff_ms"] < -300   # without odor= the mix alone moves the medians
+
+
+def test_window_test_paired_within_fly():
+    rng = np.random.default_rng(8)
+    flies = np.repeat([f"f{i}" for i in range(12)], 6)
+    win = np.tile(["before", "before", "before", "onset_0_3", "during", "during"], 12)
+    lags = (rng.normal(0, 0.02, 72) + np.where(win == "before", 0.0, -0.10)
+            + np.repeat(rng.normal(0, 0.1, 12), 6))
+    r = ll.window_test(lags, flies, win, n_boot=500, n_perm=2000)
+    assert list(r) == ll.WINDOW_TEST_KEYS and r["tested"] and r["n_flies"] == 12 and r["p_signflip"] < 0.01
+    assert abs(r["diff_ms"] + 100) < 25 and r["diff_hi_ms"] < 0
+    keep = ~((flies == "f0") & (win != "before"))       # f0 has no "during" events left
+    assert ll.window_test(lags[keep], flies[keep], win[keep], n_boot=100, n_perm=100)["n_flies"] == 11

@@ -9,13 +9,16 @@ abdomen moves first and positive means it follows the proboscis.
 """
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass
-from typing import Mapping
+from typing import Callable, Mapping
 
 import numpy as np
 import pandas as pd
+from scipy.stats import rankdata
 
 from per_analysis import coupling_data as cd
+from per_analysis import fly_stats as fs
 
 FPS = cd.FPS
 T_FIRST_S = -cd.PRE_S
@@ -224,3 +227,159 @@ def event_counts(pairs: pd.DataFrame, refined: pd.DataFrame, trials: pd.DataFram
     g = allr.groupby(["cohort", "phase", "group", "kind", "status"], dropna=False)
     out = g.agg(n_events=("trial_key", "size"), n_flies=("fly_id", "nunique")).reset_index()
     return out[COUNT_COLUMNS]
+
+
+# --------------------------------------------------------------------------- summaries and tests
+RESOLUTION_MS = 50.0
+MIN_FLIES = 8
+MIN_EVENTS = 20
+N_BOOT = 2000
+N_PERM = 5000
+_FRACS = ("abd_first", "simultaneous", "per_first")
+SUMMARY_KEYS = ["n", "n_flies", "underpowered", "median_ms", "ci_lo_ms", "ci_hi_ms"] + [
+    f"frac_{k}{sfx}" for k in _FRACS for sfx in ("", "_lo", "_hi")] + [
+    "frac_lag_neg", "ci_within_resolution", "verdict"]
+GROUP_TEST_KEYS = ["label_a", "label_b", "n_a", "n_b", "n_flies_a", "n_flies_b", "raw_median_a_ms",
+                   "raw_median_b_ms", "diff_basis", "diff_ms", "diff_lo_ms", "diff_hi_ms", "p_perm", "tested", "note"]
+WINDOW_TEST_KEYS = ["n_flies", "n_before", "n_during", "median_before_ms", "median_during_ms", "diff_ms",
+                    "diff_lo_ms", "diff_hi_ms", "p_signflip", "tested"]
+
+
+def lag_verdict(median_ms: float, lo_ms: float, hi_ms: float, *, resolution_ms: float = RESOLUTION_MS) -> str:
+    """Words for a lag (abdomen minus PER): negative = abdomen first."""
+    if not np.isfinite(median_ms):
+        return "not estimated"
+    if abs(median_ms) < resolution_ms:
+        return "simultaneous within resolution"
+    if median_ms <= -resolution_ms and hi_ms < 0:
+        return "abdomen first"
+    if median_ms >= resolution_ms and lo_ms > 0:
+        return "PER first"
+    return "unresolved"
+
+
+def _clean(values, flies):
+    v = np.asarray(values, dtype=float).ravel()
+    f = np.asarray(flies).astype(str).ravel()
+    if v.size != f.size:
+        raise ValueError("values and flies must have one entry per event")
+    ok = np.isfinite(v)
+    return v[ok], f[ok]
+
+
+def _nanmedian(x, axis=None):
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        return np.nanmedian(x, axis=axis)
+
+
+def lag_summary(lags_s, flies, *, n_boot: int = N_BOOT, seed: int = 0, min_flies: int = MIN_FLIES,
+                min_n: int = MIN_EVENTS, unit: str = "events", resolution_ms: float = RESOLUTION_MS) -> dict:
+    """Pooled median lag, fly-level bootstrap CI and the three lead/simultaneous/lag fractions."""
+    v, f = _clean(lags_s, flies)
+    n, n_flies = int(v.size), int(np.unique(f).size)
+    out = {k: np.nan for k in SUMMARY_KEYS}
+    out.update(n=n, n_flies=n_flies, underpowered=False, ci_within_resolution=False)
+    if n_flies < min_flies or n < min_n:
+        out.update(underpowered=True, verdict=f"underpowered (n = {n} {unit}, {n_flies} flies)")
+        return out
+    ms = v * 1000.0
+    out["median_ms"] = float(np.median(ms))
+    out["ci_lo_ms"], out["ci_hi_ms"] = fs.hier_ci(ms, f, stat=np.nanmedian, n_boot=n_boot, seed=seed)
+    r = resolution_ms / 1000.0
+    ind = {"abd_first": v <= -r, "simultaneous": np.abs(v) < r, "per_first": v >= r}
+    for k, x in ind.items():
+        x = x.astype(float)
+        out[f"frac_{k}"] = float(x.mean())
+        out[f"frac_{k}_lo"], out[f"frac_{k}_hi"] = fs.hier_ci(x, f, stat=np.nanmean, n_boot=n_boot, seed=seed)
+    out["frac_lag_neg"] = float(np.mean(v < 0))
+    out["ci_within_resolution"] = bool(out["ci_lo_ms"] > -resolution_ms and out["ci_hi_ms"] < resolution_ms)
+    out["verdict"] = lag_verdict(out["median_ms"], out["ci_lo_ms"], out["ci_hi_ms"], resolution_ms=resolution_ms)
+    return out
+
+
+def odor_adjusted(lags_s: np.ndarray, odor: np.ndarray) -> np.ndarray:
+    """Each lag minus the pooled median of its odor (NaN-ignoring)."""
+    x = np.asarray(lags_s, dtype=float)
+    o = np.asarray(odor).astype(str)
+    out = np.full(x.shape, np.nan)
+    for u in np.unique(o):
+        m = o == u
+        med = _nanmedian(x[m])
+        out[m] = x[m] - med
+    return out
+
+
+def median_diff_stat(lags_s, in_b) -> Callable:
+    """Statistic over resampled event indices for ``fs.hier_bootstrap``: median(b) - median(not b)."""
+    lags_s, in_b = np.asarray(lags_s, float), np.asarray(in_b, bool)
+
+    def stat(idx, axis=None):
+        idx = np.asarray(idx)
+        if idx.ndim == 2:                        # tolerate a vectorised hier_bootstrap
+            return np.array([stat(row) for row in idx])
+        i = idx.astype(int)
+        with np.errstate(all="ignore"), warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            return float(np.nanmedian(lags_s[i][in_b[i]]) - np.nanmedian(lags_s[i][~in_b[i]]))
+    return stat
+
+
+def group_test(values_s, flies, labels, *, order, odor=None, n_boot: int = N_BOOT, n_perm: int = N_PERM,
+               seed: int = 0, min_flies: int = MIN_FLIES, min_n: int = MIN_EVENTS) -> dict:
+    """Fly-level two-group test of the lag: permutation p on ranks, bootstrap CI of the median difference."""
+    la, lb = order
+    v = np.asarray(values_s, dtype=float).ravel()
+    fl = np.asarray(flies).astype(str).ravel()
+    lab = np.asarray(labels).astype(str).ravel()
+    od = None if odor is None else np.asarray(odor).astype(str).ravel()
+    ok = np.isfinite(v) & np.isin(lab, [la, lb])
+    v, fl, lab = v[ok], fl[ok], lab[ok]
+    od = None if od is None else od[ok]
+    a, b = lab == la, lab == lb
+    out = {k: np.nan for k in GROUP_TEST_KEYS}
+    out.update(label_a=la, label_b=lb, n_a=int(a.sum()), n_b=int(b.sum()),
+               n_flies_a=int(np.unique(fl[a]).size), n_flies_b=int(np.unique(fl[b]).size),
+               diff_basis="odor-adjusted" if od is not None else "raw", tested=False, note="")
+    if min(out["n_flies_a"], out["n_flies_b"]) < min_flies or min(out["n_a"], out["n_b"]) < min_n:
+        out["note"] = (f"underpowered: {la} n = {out['n_a']} events, {out['n_flies_a']} flies; "
+                       f"{lb} n = {out['n_b']} events, {out['n_flies_b']} flies")
+        return out
+    out["raw_median_a_ms"] = float(np.median(v[a]) * 1000)
+    out["raw_median_b_ms"] = float(np.median(v[b]) * 1000)
+    x = odor_adjusted(v, od) if od is not None else v
+    out["diff_ms"] = float((np.median(x[a]) - np.median(x[b])) * 1000)
+    ba = fs.hier_bootstrap(x[a], fl[a], stat=np.nanmedian, n_boot=n_boot, seed=seed)
+    bb = fs.hier_bootstrap(x[b], fl[b], stat=np.nanmedian, n_boot=n_boot, seed=seed + 1)
+    out["diff_lo_ms"], out["diff_hi_ms"] = (float(q) * 1000 for q in np.nanpercentile(ba - bb, [2.5, 97.5]))
+    out["p_perm"] = fs.fly_perm_test(rankdata(x), fl, lab, n_perm=n_perm, seed=seed)
+    out["tested"] = True
+    return out
+
+
+def window_test(lags_s, flies, windows, *, before=("before",), during=("onset_0_3", "during"),
+                n_boot: int = N_BOOT, n_perm: int = N_PERM, seed: int = 0, min_flies: int = MIN_FLIES,
+                min_n: int = MIN_EVENTS) -> dict:
+    """Within-fly during-minus-before lag: sign-flip p of per-fly median differences, bootstrap CI."""
+    v = np.asarray(lags_s, dtype=float).ravel()
+    fl = np.asarray(flies).astype(str).ravel()
+    w = np.asarray(windows).astype(str).ravel()
+    fin = np.isfinite(v)
+    is_b, is_d = fin & np.isin(w, list(before)), fin & np.isin(w, list(during))
+    both = np.intersect1d(np.unique(fl[is_b]), np.unique(fl[is_d]))
+    keep = np.isin(fl, both) & (is_b | is_d)
+    v, fl, is_d = v[keep], fl[keep], is_d[keep]
+    out = {k: np.nan for k in WINDOW_TEST_KEYS}
+    out.update(n_flies=int(both.size), n_before=int((~is_d).sum()), n_during=int(is_d.sum()), tested=False)
+    if both.size < min_flies or min(out["n_before"], out["n_during"]) < min_n:
+        return out
+    out["median_before_ms"] = float(np.median(v[~is_d]) * 1000)
+    out["median_during_ms"] = float(np.median(v[is_d]) * 1000)
+    out["diff_ms"] = out["median_during_ms"] - out["median_before_ms"]
+    d = np.array([np.median(v[(fl == u) & is_d]) - np.median(v[(fl == u) & ~is_d]) for u in both])
+    boot = fs.hier_bootstrap(np.arange(v.size, dtype=float), fl, stat=median_diff_stat(v, is_d),
+                             n_boot=n_boot, seed=seed)
+    out["diff_lo_ms"], out["diff_hi_ms"] = (float(q) * 1000 for q in np.nanpercentile(boot, [2.5, 97.5]))
+    out["p_signflip"] = fs.fly_sign_flip(d, both, n_perm=n_perm, seed=seed)
+    out["tested"] = True
+    return out
