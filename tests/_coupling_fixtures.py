@@ -112,3 +112,66 @@ def patch_sources(monkeypatch, tmp_path, rows, *, pretest_starts=None, session_s
     monkeypatch.setattr(td, "eye_scale", lambda table, dataset, batch, fly_number: 40.0)
     monkeypatch.setattr(td, "ABDOMEN_ROOT", abd)
     config_with_remap(tmp_path, monkeypatch, remap)
+
+
+def make_trial(root, *, trial_num=1, n=2800, on_s=30.0, eye_px=40.0, slot=2, per_bumps=(), per_dips=(),
+               tip_moves=(), mirrored=False, foreign=(), stats=True, geometry=True, proboscis=True,
+               bend_flipped=False, abdomen_unusable=None) -> dict:
+    """One synthetic trial on disk (production distances, geometry table, stats JSON); returns its index row.
+
+    ``per_bumps`` = (start_s, dur_s, +px); ``per_dips`` = (start_s, dur_s, depth_eu); ``tip_moves`` =
+    (start_s, end_s, d_px) moves the tip ``d`` px toward +y (-y when ``mirrored``) and adds ``d`` degrees to
+    the bend; ``foreign`` = (start_s, end_s) neighbour-abdomen spans (bend finite, angle and tip NaN).
+    """
+    import json
+
+    import numpy as np
+    import pandas as pd
+
+    root = Path(root)
+    name = f"b1_testing_{trial_num}"
+    t = np.arange(n) / 40.0
+    dist = np.full(n, 60.0)
+    for s, dur, px in per_bumps:
+        dist[(t >= s) & (t < s + dur)] += px
+    for s, dur, eu in per_dips:
+        dist[(t >= s) & (t < s + dur)] -= eu * eye_px
+    d_path = root / "raw" / "D" / "b1" / name / f"{name}_fly1_distances.parquet"
+    d_path.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame({"x_class0": 300.0, "y_class0": 200.0, "x_class1": 300.0, "y_class1": 200.0 + dist,
+                  "distance_0_1": dist, "angle_centered_pct": 0.0, "x_anchor": 0.0}).to_parquet(d_path)
+    g_dir = root / "abd" / "D" / "b1" / "geometry"
+    sgn = -1.0 if mirrored else 1.0
+    rest_y = 200.0 + 10.0 * sgn
+    if geometry:
+        move = np.zeros(n)
+        tip_y = np.full(n, rest_y)
+        for s, e, d in tip_moves:
+            m = (t >= s) & (t < e)
+            move[m] += d
+            tip_y[m] += sgn * d
+        bend = 20.0 + move
+        ang = np.full(n, 10.0)
+        tip_x = np.full(n, 430.0)
+        disp = np.hypot(tip_x - 430.0, tip_y - rest_y)
+        fg = np.zeros(n, bool)
+        for s, e in foreign:
+            fg |= (t >= s) & (t < e)
+        ang[fg] = np.nan
+        disp[fg] = np.nan
+        g = pd.DataFrame({"frame": np.arange(n), "timestamp": t, "eye_x": 300.0, "eye_y": 200.0,
+                          "abdomen_x": 400.0, "abdomen_y": 200.0, "tip_x": tip_x, "tip_y": tip_y,
+                          "abdomen_bend_deg": -bend if bend_flipped else bend, "abdomen_angle_pct": ang,
+                          "geometry_status": "ok", "abdomen_tip_disp_px": disp})
+        if proboscis:
+            g["proboscis_x"] = 300.0
+            g["proboscis_y"] = 200.0 + 60.0 * sgn
+        gp = g_dir / name / f"{name}_fly{slot}_geometry.parquet"
+        gp.parent.mkdir(parents=True, exist_ok=True)
+        g.to_parquet(gp)
+        if stats:
+            (g_dir / f"fly{slot}_geometry_stats.json").write_text(json.dumps(
+                {"abdomen_tip_movement": {"rest_x_px": 430.0, "rest_y_px": rest_y}}))
+    return {"trial_key": f"D/b1/1/testing_{trial_num}", "dataset": "D", "batch": "b1", "fly_number": "1",
+            "fps": 40.0, "odor_on_s": on_s, "odor_s": 30.0, "eye_px": eye_px, "distances_path": str(d_path),
+            "geometry_dir": str(g_dir / name), "abdomen_unusable": abdomen_unusable}

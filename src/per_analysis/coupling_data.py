@@ -7,6 +7,7 @@ Module globals (``MAIN_CONFIG``, ``operative_config``) are looked up at call tim
 from __future__ import annotations
 
 import functools
+import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -15,7 +16,8 @@ import numpy as np
 import pandas as pd
 
 from fbpipe.config import canon_fly_number
-from per_analysis import config, tuck_data as td
+from per_analysis import abdomen_coupling as ac, abdomen_odor as ao, abdomen_phase as ap, config, tuck_data as td
+from per_analysis.tucks import ClearParams, _mode, detect_clear_tucks
 
 FPS = 40.0
 PRE_S = 10.0
@@ -39,6 +41,17 @@ TRIAL_COLUMNS = (
     "first_tuck_s",                                                  # spec §8, in §8's order
     "starve_h", "in_window", "trial_label", "odor_raw", "distances_path", "geometry_path", "score_source",
     "abdomen_unusable", "ventral_side", "bend_sign")                 # additions
+
+# Build parameters: ``trial_record`` reads them at call time and ``build`` fingerprints them (Task 9).
+PARAMS = {
+    "fps": FPS, "pre_s": PRE_S, "post_s": POST_S, "per_speed_smooth_s": 0.1, "has_abdomen_min_frac": 0.5,
+    "onset_window_s": 3.0, "chunk_size": 100,
+    "extension": {"ext_eu": ac.EXT_EU, "min_s": ac.EXT_MIN_S, "start_eu": ac.EXT_START_EU,
+                  "merge_s": ac.EXT_MERGE_S, "smooth_s": ac.SMOOTH_S},
+    "movement": {"trigger_deg": ac.MOVE_TRIGGER_DEG, "min_s": ac.MOVE_MIN_S, "return_deg": ac.MOVE_RETURN_DEG,
+                 "merge_s": ac.MOVE_MERGE_S, "max_nan_s": ac.MOVE_MAX_NAN_S},
+}
+DETECTOR_PARAMS = td.RESULTS_ROOT / "_validation" / "detector_params.json"
 
 
 def operative_config() -> Path:
@@ -462,3 +475,170 @@ def attach_scores(idx: pd.DataFrame, *, predictions_csv=PREDICTIONS, july_predic
     if check is not None:
         out.attrs["score_check"] = check
     return out
+
+
+# --- Per-trial worker -----------------------------------------------------------------------------------
+def load_detector_params(path=None) -> ClearParams:
+    """The frozen clear-tuck detector parameters (``per_retractions.py`` reads the same file)."""
+    return ClearParams(**json.loads(Path(DETECTOR_PARAMS if path is None else path).read_text()))
+
+
+def _put_frames(x, tf, ok, n):
+    out = np.full(n, np.nan)
+    out[tf[ok]] = np.asarray(x, float)[ok]
+    return out
+
+
+def _sign(x: float) -> int:
+    return int(np.sign(x)) if np.isfinite(x) else 0
+
+
+def _body_frame_tip(ab: dict, g: Path, row: dict, on: float, eye: float) -> tuple:
+    """(tip_ap, tip_dv, ventral_side, bend_sign) on geometry frames: the tip's displacement from the resting
+    tip along the body axis (eye -> abdomen) and across it, signed so + = the side the bend grows toward."""
+    n = len(ab["t"])
+    nan = np.full(n, np.nan)
+    fin = np.isfinite
+    cross = (ab["abd_x"] - ab["eye_x"]) * (ab["tip_y"] - ab["abd_y"]) - (ab["abd_y"] - ab["eye_y"]) * (ab["tip_x"] - ab["abd_x"])
+    sb = fin(ab["bend"]) & fin(cross)
+    side = _sign(np.sum(np.sign(ab["bend"][sb]) * np.sign(cross[sb]))) if sb.sum() > FPS else 0
+    pc = (ab["abd_x"] - ab["eye_x"]) * (ab["pro_y"] - ab["eye_y"]) - (ab["abd_y"] - ab["eye_y"]) * (ab["pro_x"] - ab["eye_x"])
+    pv = fin(pc)
+    ventral = _sign(np.median(pc[pv])) if pv.sum() > FPS else 0
+    ventral_side = ventral or None
+    bend_sign = (side * ventral) or None
+    m = re.search(r"_fly(\d+)_geometry\.parquet$", g.name)
+    try:
+        st = json.loads((Path(row["geometry_dir"]).parent / f"fly{int(m[1])}_geometry_stats.json").read_text())
+        rx = float(st["abdomen_tip_movement"]["rest_x_px"])
+        ry = float(st["abdomen_tip_movement"]["rest_y_px"])
+    except Exception:  # noqa: BLE001 - no stats JSON -> no resting tip
+        return nan, nan, ventral_side, bend_sign
+    use = fin(ab["tip_disp"]) & fin(ab["tip_x"]) & fin(ab["tip_y"]) & fin(ab["abd_x"]) & fin(ab["abd_y"]) \
+        & fin(ab["eye_x"]) & fin(ab["eye_y"])
+    pre = use & (ab["t"] < on)
+    sel = pre if pre.sum() > FPS else use
+    if not sel.any():
+        return nan, nan, ventral_side, bend_sign
+    a = np.array([np.median(ab["abd_x"][sel]) - np.median(ab["eye_x"][sel]),
+                  np.median(ab["abd_y"][sel]) - np.median(ab["eye_y"][sel])])
+    norm = float(np.hypot(*a))
+    if not norm > 0:
+        return nan, nan, ventral_side, bend_sign
+    a = a / norm
+    nrm = np.array([-a[1], a[0]])
+    dx, dy = ab["tip_x"] - rx, ab["tip_y"] - ry
+    ap_ = np.where(use, (dx * a[0] + dy * a[1]) / eye, np.nan)
+    dv = np.where(use, side * (dx * nrm[0] + dy * nrm[1]) / eye, np.nan) if side else nan
+    return ap_, dv, ventral_side, bend_sign
+
+
+def _event(key, kind, onset, end, peak, amp, direction, odor_s):
+    return dict(trial_key=key, kind=kind, onset_s=float(onset), end_s=float(end), peak_s=float(peak),
+                amp=float(amp), direction=direction, window=window_of(float(onset), odor_s))
+
+
+def trial_record(row: dict, params: ClearParams) -> dict:
+    """One trial: ten aligned float32 traces (``SIGNALS``), its events (``EVENT_COLUMNS``) and its
+    per-trial columns. PER, abdomen speed and tip distance are J's ``one_trial``, step for step."""
+    key = row["trial_key"]
+    try:
+        d = td.read_signals(row["distances_path"])
+    except Exception:  # noqa: BLE001
+        return dict(key=key, drop="unreadable", traces=None, events=[], cols={})
+    fps, on, eye = float(row["fps"]), float(row["odor_on_s"]), float(row["eye_px"])
+    odor_s = float(row["odor_s"])
+    if abs(fps - PARAMS["fps"]) > 0.5:
+        return dict(key=key, drop="fps", traces=None, events=[], cols={})
+    if not (eye > 0):
+        return dict(key=key, drop="eye", traces=None, events=[], cols={})
+    per = td.per_signal(d)
+    dist = d["distance_0_1"].to_numpy(float)
+    n = len(per)
+    sm = ac._smooth(per, fps)
+    pre = sm[: int(on * fps)]
+    rest = _mode(pre[np.isfinite(pre)]) if np.isfinite(pre).sum() > fps else np.nan
+    per_eu = (per - rest) / eye
+    g = ac.match_geometry_fly((float(np.nanmedian(d["x_class0"])), float(np.nanmedian(d["y_class0"]))),
+                              Path(row["geometry_dir"]), row["fly_number"])
+    ab = ac.load_abdomen(g, fps=fps) if g is not None else None
+    frac = float(np.isfinite(ab["bend"]).mean()) if ab is not None else np.nan
+    ua = row.get("abdomen_unusable")
+    listed = isinstance(ua, str) and bool(ua)
+    has_abd = bool(frac >= PARAMS["has_abdomen_min_frac"]) and not listed
+
+    def w(x):
+        return ao.align_to_onset(x, on, PRE_S, POST_S, fps).astype(np.float32)
+
+    nan_w = np.full(N_FRAMES, np.nan, np.float32)
+    tr = {s: nan_w.copy() for s in SIGNALS}
+    tr["per_px"], tr["per_eu"] = w(per), w(per_eu)
+    tr["per_speed"] = np.abs(np.gradient(ac._smooth(tr["per_eu"].astype(float), FPS, PARAMS["per_speed_smooth_s"]),
+                                         1 / FPS)).astype(np.float32)
+    moves = pd.DataFrame()
+    brest = None
+    ventral_side = bend_sign = None
+    if has_abd:
+        moves, brest, sp = ap.movement_table(ab["t"], ab["bend"])
+        tf = np.rint(ab["t"] * fps).astype(int)
+        ok = (tf >= 0) & (tf < n)
+        speed = np.interp(np.arange(n) / fps, ab["t"], sp, left=np.nan, right=np.nan)
+        tr["abd_speed"] = w(speed)
+        tr["abd_bend"] = w(_put_frames(ab["bend"], tf, ok, n))
+        tr["abd_dist"] = w(_put_frames(ab["tip_disp"] / eye, tf, ok, n))
+        rel = tr["abd_bend"][:ONSET_FRAME].astype(float)
+        if np.isfinite(rel).sum() > FPS:
+            tr["abd_bend_rel"] = (tr["abd_bend"] - np.float32(ac.resting_bend(rel))).astype(np.float32)
+        moving = np.zeros(len(ab["t"]))
+        for s0, e0 in zip(moves["start_s"], moves["end_s"]):
+            moving[(ab["t"] >= s0) & (ab["t"] <= e0)] = 1.0
+        tr["abd_moving"] = w(_put_frames(moving, tf, ok, n))
+        tr["abd_moving"][np.isnan(tr["abd_speed"])] = np.nan
+        tip_ap, tip_dv, ventral_side, bend_sign = _body_frame_tip(ab, g, row, on, eye)
+        tr["tip_ap"], tr["tip_dv"] = w(_put_frames(tip_ap, tf, ok, n)), w(_put_frames(tip_dv, tf, ok, n))
+
+    events = []
+    e = PARAMS["extension"]
+    sm_d = ac._smooth(dist, fps)
+    pre_d = sm_d[: int(on * fps)]
+    if np.isfinite(pre_d).sum() > fps:
+        rest_e = _mode(pre_d[np.isfinite(pre_d)])
+        for a, b in ac.extension_runs(dist, fps, rest_e, eye, ext_eu=e["ext_eu"], min_s=e["min_s"],
+                                      start_eu=e["start_eu"], merge_s=e["merge_s"]):
+            k = a + int(np.nanargmax(sm_d[a:b]))
+            events.append(_event(key, "extension", a / fps - on, b / fps - on, k / fps - on,
+                                 (sm_d[k] - rest_e) / eye, None, odor_s))
+    kk = max(1, int(round(params.smooth_s * fps))) | 1
+    sm_p = pd.Series(per).rolling(kk, center=True, min_periods=1).median().to_numpy()
+    ct = detect_clear_tucks(per, dist, fps, on, eye, params)
+    tucks = ct[ct["tuck"].to_numpy(bool)]
+    for r in tucks.itertuples():
+        o, en = int(round(r.onset_s * fps)), int(round(r.end_s * fps))
+        seg = sm_p[o:max(en, o + 1)]
+        pk = o + int(np.nanargmin(seg)) if np.isfinite(seg).any() else o
+        events.append(_event(key, "tuck", r.onset_s - on, r.end_s - on, pk / fps - on, r.depth_eu, None, odor_s))
+    if has_abd:
+        for m in moves.itertuples():
+            a, b = int(np.searchsorted(ab["t"], m.start_s)), int(np.searchsorted(ab["t"], m.end_s, side="right"))
+            dev = (ab["bend"] - brest)[a:b]
+            if not np.isfinite(dev).any():
+                continue
+            j = a + int(np.nanargmax(dev) if m.direction == "up" else np.nanargmin(dev))
+            events.append(_event(key, "abd_move", m.start_s - on, m.end_s - on, ab["t"][j] - on,
+                                 m.max_up if m.direction == "up" else m.max_down, m.direction, odor_s))
+    events.sort(key=lambda ev: (ev["onset_s"], ev["kind"]))
+
+    t_on = tucks["onset_s"].to_numpy(float) - on
+    ext_on = np.array([ev["onset_s"] for ev in events if ev["kind"] == "extension"], float)
+    w3 = PARAMS["onset_window_s"]
+    after = t_on[t_on >= 0]
+    cols = dict(rest_per_px=float(rest), rest_per_eu=float(rest / eye), has_abdomen=has_abd,
+                abd_frac_finite=frac,
+                n_ext_pre=int(((ext_on >= -PRE_S) & (ext_on < 0)).sum()),
+                n_tucks_pre=int(((t_on >= -PRE_S) & (t_on < 0)).sum()),
+                tuck_onset=bool(((t_on >= 0) & (t_on < w3)).any()),
+                tuck_odor=bool(((t_on >= 0) & (t_on < odor_s)).any()),
+                first_tuck_s=float(after.min()) if after.size else float("nan"),
+                geometry_path=str(g) if g is not None else None,
+                ventral_side=ventral_side if has_abd else None, bend_sign=bend_sign if has_abd else None)
+    return dict(key=key, drop=None, traces=tr, events=events, cols=cols)
