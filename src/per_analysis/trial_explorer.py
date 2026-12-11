@@ -746,3 +746,81 @@ def make_explorer_server(data: ExplorerData, *, port: int = DEFAULT_PORT, host: 
     srv.explorer = data
     srv.notes = NotesStore(notes_path, set(data.trials["trial_key"]))
     return srv
+
+
+# --- coverage and the checks CSV (the `check` subcommand and Task 8) ------------------------------
+CHECKS_CSV = OUT_DIR / "explorer_checks.csv"
+CHECK_COLUMNS = ("check", "expected", "observed", "passed")
+COVERAGE_COLUMNS = ("cohort", "phase", "n_trials", "n_flies", "n_with_abdomen", "n_with_video",
+                    "n_video_unreadable", "n_no_video", "pct_video")
+RATE_COLUMNS = ("dataset", "batch", "rig", "n_videos", "video_fps_min", "video_fps_max", "max_naive_drift_s")
+
+
+def coverage_tables(trials: pd.DataFrame, *, raw_roots: Sequence[Path] | None = None,
+                    workers: int = 4) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Per (cohort, phase) video coverage and per batch container frame rates (I/O bound, so threaded)."""
+    from concurrent.futures import ThreadPoolExecutor
+    t = trials.reset_index(drop=True)
+
+    def probe(i):
+        r = t.iloc[i]
+        path, _ = find_video(r["dataset"], r["batch"], r["phase"], int(r["trial_num"]), raw_roots)
+        if path is None:
+            return "none", None
+        info = video_info(path)
+        return ("ok", info) if info else ("bad", None)
+
+    with ThreadPoolExecutor(max(1, int(workers))) as ex:
+        res = list(ex.map(probe, range(len(t))))
+    t["_state"] = [r[0] for r in res]
+    t["_vfps"] = [r[1]["video_fps"] if r[1] else np.nan for r in res]
+    fps = float(cd.FPS)
+    t["_drift"] = [naive_drift_s(sync_params(o, fps, v)["onset_frame"], fps, v) if v == v else np.nan
+                   for o, v in zip(t["odor_on_s"], t["_vfps"])]
+    has_abd = t["has_abdomen"].astype(bool) if "has_abdomen" in t.columns else pd.Series(False, index=t.index)
+    cov_rows = []
+    for (cohort, phase), g in t.groupby(["cohort", "phase"], sort=True):
+        n = len(g)
+        n_ok = int((g["_state"] == "ok").sum())
+        cov_rows.append(dict(cohort=cohort, phase=phase, n_trials=n, n_flies=int(g["fly_id"].nunique()),
+                             n_with_abdomen=int(has_abd.loc[g.index].sum()), n_with_video=n_ok,
+                             n_video_unreadable=int((g["_state"] == "bad").sum()),
+                             n_no_video=int((g["_state"] == "none").sum()),
+                             pct_video=round(100 * n_ok / n, 1)))
+    cov = pd.DataFrame(cov_rows, columns=list(COVERAGE_COLUMNS))
+    ok = t[t["_state"] == "ok"]
+    rate_rows = []
+    rig_col = "rig" if "rig" in ok.columns else None
+    for (ds, batch), g in ok.groupby(["dataset", "batch"], sort=True):
+        rate_rows.append(dict(dataset=ds, batch=batch, rig=g[rig_col].iloc[0] if rig_col else "",
+                              n_videos=len(g), video_fps_min=float(g["_vfps"].min()),
+                              video_fps_max=float(g["_vfps"].max()),
+                              max_naive_drift_s=float(g["_drift"].max())))
+    return cov, pd.DataFrame(rate_rows, columns=list(RATE_COLUMNS))
+
+
+def record_checks(path: Path, rows: Sequence[Mapping]) -> pd.DataFrame:
+    """Replace the rows named in ``rows`` in the checks CSV (atomically) and return the whole table."""
+    path = Path(path)
+    for r in rows:
+        if set(r) != set(CHECK_COLUMNS):
+            raise ValueError(f"check row must have exactly {list(CHECK_COLUMNS)}, got {sorted(r)}")
+        if not isinstance(r["passed"], (bool, np.bool_)):
+            raise ValueError(f"column 'passed' must be a bool, got {r['passed']!r}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    old = (pd.read_csv(path, dtype=str, keep_default_na=False) if path.exists()
+           else pd.DataFrame(columns=list(CHECK_COLUMNS)))
+    names = {str(r["check"]) for r in rows}
+    new = pd.DataFrame([{c: (bool(r[c]) if c == "passed" else str(r[c])) for c in CHECK_COLUMNS} for r in rows],
+                       columns=list(CHECK_COLUMNS))
+    out = pd.concat([old[~old["check"].isin(names)].astype({"passed": object}), new], ignore_index=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", newline="") as f:
+            out.to_csv(f, index=False)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+    return out
