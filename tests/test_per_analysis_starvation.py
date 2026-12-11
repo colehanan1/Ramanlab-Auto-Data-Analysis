@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -8,7 +10,8 @@ import _coupling_fixtures as fx
 from per_analysis import coupling_data as cd
 from per_analysis import fly_stats as fs
 from per_analysis import starvation as sv
-from _starvation_fixtures import SERIES_ODORS, make_layer, make_roster
+from scripts.analysis import per_starvation as ps
+from _starvation_fixtures import SERIES_ODORS, empty_flags, july_scores_for, make_layer, make_roster, write_roster
 
 
 def _series(**kw):
@@ -449,3 +452,159 @@ def test_placement_table_has_an_odor_stratum_and_all_pools_trials():
     assert set(lv24["composition"]) == {"7 odors, 7 trials per fly (none repeated)"}
     both = s[s["cohort"] == "sensitivity"]                               # pre-test + post-test: every odor twice
     assert sv.odor_composition(both, odors) == "7 odors, 14 trials per fly (every odor twice)"
+
+
+# --- Task 7: CLI score-july and build ---
+LABELS8 = ["testing_1_3-octonol", "testing_2_acv", "testing_3_benzaldehyde", "testing_4_citral",
+           "testing_5_ethylbutyrate", "testing_6_hexanol", "testing_7_linalool", "testing_8_3-octonol"]
+PUB = ["3-Octanol (0.1%) 1", "Isoamyl Acetate (1%)", "Benzaldehyde (0.1%)", "Citral (1%)", "Ethyl Butyrate (1%)",
+       "Hexanol (0.1%)", "Linalool (1%)", "3-Octanol (0.1%) 2"]
+
+
+def _build(tmp_path, *, with_out_of_window=True, with_3oct=False, oct3_per_only=False, scores="auto", **kw):
+    lay = make_layer(with_out_of_window=with_out_of_window, with_3oct=with_3oct, oct3_per_only=oct3_per_only)
+    if isinstance(scores, str):
+        scores = july_scores_for(lay["trials"]) if with_3oct else None
+    return ps.build(lay["trials"], lay["events"], make_roster(), lay["traces"], out_dir=tmp_path / "out",
+                    data_dir=tmp_path / "data", july_scores=scores, flagged_csv=empty_flags(tmp_path),
+                    roster_csv=write_roster(lay["trials"], tmp_path / "roster.csv"), **kw)
+
+
+def test_build_writes_measures_counts_and_units(tmp_path):
+    r = _build(tmp_path)
+    assert r["status"] == 0 and r["views"] == {"day_window": True, "all_hours": True}
+    m = pd.read_parquet(tmp_path / "data" / "T_trial_measures.parquet")
+    assert m["trial_key"].is_unique and set(sv.MEASURES) <= set(m.columns)
+    assert set(m["cohort"]) == {"iaa_starve_series", "sensitivity", "odor10sp"}
+    c = m[m["in_contrast"]]
+    assert set(c.loc[c["cohort"] == "sensitivity", "phase"]) == {"pretest", "testing"}   # all three sets (D1)
+    assert set(c.loc[c["cohort"] == "odor10sp", "phase"]) == {"testing"}
+    assert m.loc[m["in_series"], "level"].notna().all() and m.loc[~m["in_series"], "level"].isna().all()
+    for f in ("T1_day_window_removal.csv", "T1_level_counts.csv", "T1_units.csv"):
+        assert (tmp_path / "out" / f).exists(), f
+    rem = pd.read_csv(tmp_path / "out" / "T1_day_window_removal.csv").set_index("level")
+    assert rem.loc[1, ["n_flies_all", "n_flies_layer_all", "n_flies_day"]].tolist() == [24, 24, 16]
+
+
+def test_build_stops_without_out_of_window_rows(tmp_path):
+    r = _build(tmp_path, with_out_of_window=False)
+    assert r["status"] == ps.EXIT_DAY_ONLY
+    assert (tmp_path / "out" / "T1_day_window_removal.csv").exists()
+    assert not (tmp_path / "data" / "T_trial_measures.parquet").exists()
+    r2 = _build(tmp_path, with_out_of_window=False, allow_day_window_only=True)
+    assert r2["status"] == 0 and r2["views"] == {"day_window": True, "all_hours": False}
+    assert set(pd.read_csv(tmp_path / "out" / "T1_level_counts.csv")["view"]) == {"day_window"}
+
+
+def test_build_with_3oct_crosschecks_scores_and_keeps_the_layer_source(tmp_path):
+    lay = make_layer(with_3oct=True)
+    assert _build(tmp_path, with_3oct=True)["status"] == 0
+    m = pd.read_parquet(tmp_path / "data" / "T_trial_measures.parquet")
+    o = m[m["cohort"] == "3oct_july"].set_index("trial_key")
+    t = lay["trials"].set_index("trial_key").loc[o.index]
+    assert len(o) == 344 and o["responded"].notna().all()
+    assert o["score_source"].tolist() == t["score_source"].tolist() and (o["score"] == t["score"]).all()
+    x = pd.read_csv(tmp_path / "data" / "T_july_crosscheck.csv")
+    assert len(x) == 344 and x["match"].all()
+    ro = pd.read_csv(tmp_path / "out" / "T2_roster.csv").set_index("group")
+    assert ro["n_flies"].to_dict() == {"control": 20, "trained": 23}
+    r2 = _build(tmp_path / "b", with_3oct=True, scores=None)                     # score-july never ran
+    assert r2["status"] == ps.EXIT_3OCT
+    m2 = pd.read_parquet(tmp_path / "b" / "data" / "T_trial_measures.parquet")
+    assert "3oct_july" not in set(m2["cohort"]) and (tmp_path / "b" / "out" / "T1_level_counts.csv").exists()
+    bad = july_scores_for(lay["trials"])
+    bad.loc[bad.index[0], "score"] += 1
+    assert _build(tmp_path / "c", with_3oct=True, scores=bad)["status"] == ps.EXIT_3OCT
+    x3 = pd.read_csv(tmp_path / "c" / "data" / "T_july_crosscheck.csv")   # written for the coordinator
+    assert len(x3) == 344 and int((~x3["match"].astype(bool)).sum()) == 1
+
+
+def _layer_loaders(monkeypatch, tmp_path, built=("odor10sp", "sensitivity", "iaa_starve_series")):
+    lay = make_layer()
+
+    def all_hours(cohorts=None):                                         # plan 0's loader, every clock time
+        for c in cohorts:
+            if c not in built:
+                raise ValueError(f"cohort {c} not built: run scripts/analysis/per_coupling_data.py build --cohorts {c}")
+        return lay["trials"][lay["trials"]["cohort"].isin(cohorts)].reset_index(drop=True)
+
+    def day_only(cohorts=None):
+        raise AssertionError("cmd_build must read every clock time (cd.load_trials_all_hours)")
+    monkeypatch.setattr(ps.cd, "load_trials_all_hours", all_hours)
+    monkeypatch.setattr(ps.cd, "load_trials", day_only)
+    monkeypatch.setattr(ps.cd, "load_events", lambda kinds=None: lay["events"][lay["events"]["kind"].isin(kinds)])
+    monkeypatch.setattr(ps.cd, "load_traces", lambda keys=None, signals=None: lay["traces"](list(keys), list(signals)))
+    monkeypatch.setattr(ps.td, "load_roster", lambda *a, **k: make_roster())
+    monkeypatch.setattr(ps, "OUT", tmp_path / "out")
+    monkeypatch.setattr(ps, "DATA", tmp_path / "data")
+
+
+def test_cmd_build_reads_every_clock_time_and_stops_without_the_series(tmp_path, monkeypatch):
+    _layer_loaders(monkeypatch, tmp_path)
+    assert ps.main(["build"]) == 0
+    m = pd.read_parquet(tmp_path / "data" / "T_trial_measures.parquet")
+    assert m.loc[m["in_series"], "level"].nunique() == 6                    # 6, 24 and 30 h only exist at all hours
+    _layer_loaders(monkeypatch, tmp_path / "b", built=("odor10sp", "sensitivity"))
+    assert ps.main(["build"]) == ps.EXIT_NO_SERIES
+    assert not (tmp_path / "b" / "data" / "T_trial_measures.parquet").exists()
+
+
+def _score_july_inputs(tmp_path):
+    flies = [("3Oct-Training-24-0.1", "july_20_batch_2", 1, False),
+             ("3Oct-Training-24-0.1", "july_24_batch_2_rig_3", 1, True),
+             ("3Oct-Control-24-0.1", "july_26_batch_1", 1, False)]
+    wide = pd.DataFrame([dict(dataset=d, fly=b, fly_number=n, trial_label=lab, trial_type="testing", frozen=fr,
+                              env_0=0.0) for d, b, n, fr in flies for lab in LABELS8 + ["testing_9_lightonly"]])
+    wide.to_parquet(tmp_path / "wide.parquet")
+    live = wide[~wide["frozen"] & ~wide["trial_label"].str.contains("light")]
+    live[["dataset", "fly", "fly_number", "trial_label"]].assign(score=3).to_csv(tmp_path / "live.csv", index=False)
+    every = wide[~wide["trial_label"].str.contains("light")]                # frozen rows included, like the real file
+    every[["dataset", "fly", "fly_number", "trial_label"]].assign(score=3).to_csv(tmp_path / "x.csv", index=False)
+    cols = "odor,is_trained,mean_train,sem_train,n_train,mean_ctrl,sem_ctrl,n_ctrl,p_value,p_holm\n"
+    (tmp_path / "m.csv").write_text(cols + "".join(f"{o},False,3.0,0,2,3.0,0,1,1,1\n" for o in PUB))
+    (tmp_path / "p.csv").write_text(cols + "".join(f"{o},False,100.0,0,2,100.0,0,1,1,1\n" for o in PUB))
+    pd.DataFrame([dict(dataset=d, batch=b, fly_number=n) for d, b, n, _ in flies]).to_csv(
+        tmp_path / "roster.csv", index=False)
+
+
+def _const3(cmd):
+    a = dict(zip(cmd[2::2], cmd[3::2]))
+    out = pd.read_csv(a["--data-csv"])[["dataset", "fly", "fly_number", "trial_label"]]
+    out.assign(score=3, prediction=1).to_csv(a["--output-csv"], index=False)
+
+
+def test_score_july_cmd_writes_scores_and_every_check(tmp_path):
+    _score_july_inputs(tmp_path)
+    kw = dict(wide_path=tmp_path / "wide.parquet", pubfig_csvs=(tmp_path / "m.csv", tmp_path / "p.csv"),
+              out_dir=tmp_path / "out", data_dir=tmp_path / "data", settings=(Path("/m.json"), 2), runner=_const3,
+              cli=Path("/x"), flagged_csv=empty_flags(tmp_path), roster_csv=tmp_path / "roster.csv")
+    assert ps.score_july_cmd(live_csv=tmp_path / "live.csv", crosscheck_csv=tmp_path / "x.csv", **kw) == 0
+    s = pd.read_csv(tmp_path / "data" / "T_3oct_july_scores.csv")
+    assert len(s) == 24 and s["score"].eq(3).all() and int(s["frozen"].sum()) == 8
+    chk = pd.read_csv(tmp_path / "out" / "T2_scoring_check.csv")
+    assert len(chk) == 16 and chk["match"].all()
+    assert pd.read_csv(tmp_path / "out" / "T2_pubfig_check.csv")["match"].all()
+    x = pd.read_csv(tmp_path / "out" / "T2_crosscheck.csv")
+    assert len(x) == 24 and x["match"].all()                             # every row, frozen ones included
+    assert ps.score_july_cmd(live_csv=tmp_path / "live.csv", crosscheck_csv=tmp_path / "live.csv", **kw) == \
+        ps.EXIT_SCORING                                                     # 8 frozen rows missing from it
+    pd.read_csv(tmp_path / "live.csv").assign(score=2).to_csv(tmp_path / "live2.csv", index=False)
+    assert ps.score_july_cmd(live_csv=tmp_path / "live2.csv", crosscheck_csv=None, **kw) == ps.EXIT_SCORING
+
+
+def test_score_july_cmd_refuses_a_roster_mismatch_before_scoring(tmp_path, capsys):
+    _score_july_inputs(tmp_path)
+    r = pd.read_csv(tmp_path / "roster.csv")
+    r.loc[0, "fly_number"] = 2                                           # same count, another fly
+    r.to_csv(tmp_path / "roster.csv", index=False)
+    calls = []
+    status = ps.score_july_cmd(wide_path=tmp_path / "wide.parquet", live_csv=tmp_path / "live.csv",
+                               pubfig_csvs=(tmp_path / "m.csv", tmp_path / "p.csv"), out_dir=tmp_path / "out",
+                               data_dir=tmp_path / "data", settings=(Path("/m.json"), 2), runner=calls.append,
+                               cli=Path("/x"), flagged_csv=empty_flags(tmp_path), crosscheck_csv=None,
+                               roster_csv=tmp_path / "roster.csv")
+    assert status == ps.EXIT_SCORING and calls == []                      # the scorer never ran
+    assert not (tmp_path / "data" / "T_3oct_july_scores.csv").exists()
+    out = capsys.readouterr().out
+    assert "missing 3Oct-Training-24-0.1/july_20_batch_2/fly2" in out
+    assert "extra 3Oct-Training-24-0.1/july_20_batch_2/fly1" in out
