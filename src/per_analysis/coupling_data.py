@@ -6,9 +6,18 @@ Module globals (``MAIN_CONFIG``, ``operative_config``) are looked up at call tim
 """
 from __future__ import annotations
 
+import dataclasses
+import datetime as dt
 import functools
+import hashlib
 import json
+import multiprocessing
+import os
 import re
+import shutil
+import subprocess
+import uuid
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -642,3 +651,352 @@ def trial_record(row: dict, params: ClearParams) -> dict:
                 geometry_path=str(g) if g is not None else None,
                 ventral_side=ventral_side if has_abd else None, bend_sign=bend_sign if has_abd else None)
     return dict(key=key, drop=None, traces=tr, events=events, cols=cols)
+
+
+# --- Build (Task 9) ---------------------------------------------------------------------------------------
+_TEXT_COLS = ("trial_key", "cohort", "dataset", "batch", "fly_number", "fly_id", "date", "phase", "odor",
+              "odor_label", "group", "glue", "exposed_odor", "trial_label", "odor_raw", "distances_path",
+              "geometry_path", "score_source", "abdomen_unusable")
+_INT_COLS = ("rig", "trial_num", "trial_pos", "score", "human_score", "n_ext_pre", "n_tucks_pre",
+             "ventral_side", "bend_sign")
+_BOOL_COLS = ("starved", "responded", "has_abdomen", "tuck_onset", "tuck_odor", "in_window")
+_EVENT_TEXT = ("trial_key", "kind", "direction", "window")
+_FINGERPRINT_SOURCES = ("coupling_data.py", "tuck_data.py", "abdomen_coupling.py", "abdomen_phase.py",
+                        "abdomen_odor.py", "tucks.py")
+_FINGERPRINT_ROW_COLS = ("trial_key", "distances_path", "geometry_dir", "odor_on_s", "fps", "eye_px", "odor_s",
+                         "abdomen_unusable")
+_FILES = ("coupling_trials.parquet", "coupling_events.parquet", "coupling_traces.npz")
+_META = "coupling_build_meta.json"
+
+
+def _jdefault(o):
+    if o is pd.NA:
+        return None
+    if hasattr(o, "item"):
+        return o.item()
+    return str(o)
+
+
+def _cast(df: pd.DataFrame, text, ints, bools) -> pd.DataFrame:
+    """One fixed dtype per column, so rows kept from an earlier build round-trip unchanged."""
+    out = {}
+    for c in df.columns:
+        col = df[c]
+        if c in text:
+            out[c] = col.astype("str")
+        elif c in ints:
+            out[c] = pd.to_numeric(col).astype("Int64")
+        elif c in bools:
+            out[c] = col.astype("boolean")
+        else:
+            out[c] = pd.to_numeric(col).astype("float64")
+    return pd.DataFrame(out, index=df.index)
+
+
+def _cast_trials(df):
+    return _cast(df, _TEXT_COLS, _INT_COLS, _BOOL_COLS)
+
+
+def _cast_events(df):
+    return _cast(df, _EVENT_TEXT, (), ())
+
+
+def _cohort_has_geometry(cohort, idx) -> bool:
+    """True when at least one ``geometry_dir`` of ``idx`` exists on disk."""
+    return any(Path(g).is_dir() for g in idx["geometry_dir"].unique())
+
+
+def _run_chunk(rows: list, params) -> list:
+    """Worker body (one chunk); ``trial_record`` is looked up at call time so tests can patch it."""
+    return [trial_record(r, params) for r in rows]
+
+
+def _fingerprint(chunk: pd.DataFrame, params: ClearParams) -> str:
+    h = hashlib.sha256()
+    h.update(json.dumps(PARAMS, sort_keys=True, default=_jdefault).encode())
+    h.update(json.dumps(dataclasses.asdict(params), sort_keys=True).encode())
+    here = Path(__file__).resolve().parent
+    for name in _FINGERPRINT_SOURCES:
+        h.update((here / name).read_bytes())
+    h.update(chunk[list(_FINGERPRINT_ROW_COLS)].astype(str).to_csv(index=False).encode())
+    return h.hexdigest()
+
+
+def _write_chunk(path: Path, records: list) -> None:
+    n = len(records)
+    traces = np.full((n, len(SIGNALS), N_FRAMES), np.nan, np.float32)
+    for i, r in enumerate(records):
+        if r["traces"] is not None:
+            for j, s in enumerate(SIGNALS):
+                traces[i, j] = r["traces"][s]
+    tmp = path.with_name("." + path.name[:-4] + ".tmp.npz")
+    np.savez(tmp, traces=traces, keys=np.array([r["key"] for r in records], dtype=str),
+             drops=np.array(json.dumps([r["drop"] for r in records])),
+             events=np.array(json.dumps([r["events"] for r in records], default=_jdefault)),
+             cols=np.array(json.dumps([r["cols"] for r in records], default=_jdefault)))
+    os.replace(tmp, path)
+
+
+def _read_chunk(path: Path) -> dict:
+    z = np.load(path)
+    return dict(traces=z["traces"], keys=z["keys"].tolist(), drops=json.loads(str(z["drops"])),
+                events=json.loads(str(z["events"])), cols=json.loads(str(z["cols"])))
+
+
+def _git(*args) -> str:
+    return subprocess.run(["git", "-C", str(config.REPO_ROOT), *args], capture_output=True, text=True,
+                          check=False).stdout
+
+
+def _mtimes(cfg_path) -> dict:
+    paths = {**{f"wide_{k}": v for k, v in dict(getattr(td, "WIDE", {})).items()},
+             "flagged_csv": getattr(td, "FLAGGED_CSV", None), "predictions": PREDICTIONS,
+             "july_predictions": JULY_PREDICTIONS, "roster_3oct": ROSTER_3OCT, "human": HUMAN,
+             "detector_params": DETECTOR_PARAMS, "config": cfg_path}
+    return {k: dt.datetime.fromtimestamp(Path(v).stat().st_mtime).isoformat(timespec="seconds")
+            for k, v in paths.items() if v is not None and Path(v).exists()}
+
+
+def _model_path(cfg_path):
+    value = (config._read_yaml(cfg_path).get("reaction_prediction") or {}).get("model_path")
+    if value is None:
+        print("[build] warning: reaction_prediction.model_path is not set in the operative config")
+    return value
+
+
+def _tuple_window(w) -> tuple:
+    return (w.start.strftime("%H:%M"), w.end.strftime("%H:%M"))
+
+
+def build(cohorts=("odor10sp", "sensitivity"), *, workers=4, out_dir=DATA_DIR) -> dict:
+    """Build the four coupling files for ``cohorts`` (checkpointed in chunks; resumable).
+
+    Cohorts not named keep their rows, events and traces from the files already in ``out_dir``.
+    Returns the meta dict that is also written to ``coupling_build_meta.json`` (last).
+    """
+    cohorts = tuple(cohorts)
+    bad = [c for c in cohorts if c not in COHORTS]
+    if bad:
+        raise ValueError(f"unknown cohort {bad[0]!r}; known: {sorted(COHORTS)}")
+    out_dir = Path(out_dir)
+    cfg = operative_config()
+    window = _tuple_window(config.load_windows(cfg)[0])
+    threshold = config.load_threshold(cfg)
+    model_path = _model_path(cfg)
+    params = load_detector_params()
+    cache_root = out_dir / "coupling_cache"
+
+    new_trials, new_events, new_traces, cohort_meta = [], [], [], {}
+    for name in cohorts:
+        idx, report = cohort_index(COHORTS[name], window=window)
+        if not _cohort_has_geometry(COHORTS[name], idx):
+            raise RuntimeError(f"no geometry for {name} under {td.ABDOMEN_ROOT}: run Phase C first")
+        idx = attach_scores(idx, predictions_csv=PREDICTIONS, july_predictions_csv=JULY_PREDICTIONS,
+                            human_csv=HUMAN, threshold=threshold)
+        dropped = dict(idx.attrs.get("dropped", {}))
+        score_check = idx.attrs.get("score_check")
+        idx = idx.sort_values("trial_key").reset_index(drop=True)
+        size = int(PARAMS["chunk_size"])
+        starts = list(range(0, len(idx), size))
+        (cache_root / name).mkdir(parents=True, exist_ok=True)
+        todo, paths = [], []
+        for i, a in enumerate(starts):
+            chunk = idx.iloc[a:a + size]
+            path = cache_root / name / f"chunk-{i:04d}-{_fingerprint(chunk, params)[:16]}.npz"
+            paths.append(path)
+            if not path.exists():
+                todo.append((i, path, chunk.to_dict("records")))
+        if todo:
+            if workers <= 1:
+                for i, path, rows in todo:
+                    _write_chunk(path, _run_chunk(rows, params))
+                    print(f"[build] {name}: chunk {i + 1}/{len(starts)}", flush=True)
+            else:
+                ctx = multiprocessing.get_context("fork")        # children inherit the patched module state
+                with ProcessPoolExecutor(workers, mp_context=ctx) as pool:
+                    futs = {pool.submit(_run_chunk, rows, params): (i, path) for i, path, rows in todo}
+                    try:
+                        for f in as_completed(futs):
+                            i, path = futs[f]
+                            _write_chunk(path, f.result())
+                            print(f"[build] {name}: chunk {i + 1}/{len(starts)}", flush=True)
+                    except BaseException:
+                        for f in futs:
+                            f.cancel()
+                        raise
+        keys, traces, events, cols, drops = [], [], [], [], []
+        for p in paths:
+            c = _read_chunk(p)
+            keys += c["keys"]
+            traces.append(c["traces"])
+            events += c["events"]
+            cols += c["cols"]
+            drops += c["drops"]
+        traces = np.concatenate(traces) if traces else np.zeros((0, len(SIGNALS), N_FRAMES), np.float32)
+        if keys != idx["trial_key"].tolist():
+            raise RuntimeError(f"chunk cache for {name} does not match its index")
+        keep = np.array([d is None for d in drops], bool)
+        for reason in sorted({d for d in drops if d is not None}):
+            dropped[f"worker_{reason}"] = int(sum(d == reason for d in drops))
+        idx = idx[keep].reset_index(drop=True)
+        cdf = pd.DataFrame([c for c, k in zip(cols, keep) if k], index=idx.index)
+        for col in cdf.columns:
+            idx[col] = cdf[col]
+        for col in TRIAL_COLUMNS:
+            if col not in idx.columns:
+                idx[col] = pd.NA
+        idx = _cast_trials(idx[list(TRIAL_COLUMNS)])
+        ev = pd.DataFrame([e for evs, k in zip(events, keep) if k for e in evs], columns=list(EVENT_COLUMNS))
+        new_trials.append(idx)
+        new_events.append(_cast_events(ev))
+        new_traces.append(traces[keep])
+        src = idx["score_source"].fillna("unscored").astype(str).value_counts()
+        cohort_meta[name] = dict(
+            built_at=dt.datetime.now().isoformat(timespec="seconds"), git_commit=_git("rev-parse", "HEAD").strip(),
+            n_trials=int(len(idx)), n_flies=int(idx["fly_id"].nunique()),
+            n_trials_in_window=int(idx["in_window"].sum()),
+            n_flies_in_window=int(idx.loc[idx["in_window"].astype(bool), "fly_id"].nunique()),
+            n_has_abdomen=int(idx["has_abdomen"].fillna(False).astype(bool).sum()), dropped=dropped,
+            day_window=json.loads(report.to_json(orient="records")),
+            scores={"sources": {str(k): int(v) for k, v in src.items()}, "score_check": score_check})
+
+    # keep every other cohort from the files already on disk
+    old_meta = {}
+    kept_trials, kept_events, kept_traces = None, None, {}
+    if all((out_dir / f).exists() for f in (*_FILES, _META)):
+        old_meta = json.loads((out_dir / _META).read_text())
+        ot = pd.read_parquet(out_dir / "coupling_trials.parquet")
+        keep = ~ot["cohort"].isin(cohorts)
+        kept_trials = ot[keep].reset_index(drop=True)
+        oe = pd.read_parquet(out_dir / "coupling_events.parquet")
+        kept_events = oe[oe["trial_key"].isin(set(kept_trials["trial_key"]))].reset_index(drop=True)
+        z = np.load(out_dir / "coupling_traces.npz")
+        if z["keys"].tolist() != ot["trial_key"].tolist():
+            raise RuntimeError("existing coupling files are inconsistent; rebuild every cohort")
+        kept_traces = {s: z[s][keep.to_numpy()] for s in SIGNALS}
+        for name in old_meta.get("cohorts", {}):
+            if name not in cohorts and name in set(kept_trials["cohort"]):
+                cohort_meta[name] = old_meta["cohorts"][name]
+    trials = pd.concat(([kept_trials] if kept_trials is not None else []) + new_trials, ignore_index=True)
+    events = pd.concat(([kept_events] if kept_events is not None else []) + new_events, ignore_index=True)
+    sig = {}
+    for j, s in enumerate(SIGNALS):
+        parts = ([kept_traces[s]] if kept_traces else []) + [t[:, j] for t in new_traces]
+        sig[s] = np.concatenate(parts).astype(np.float32)
+    order = np.argsort(trials["trial_key"].to_numpy(str), kind="stable")
+    trials = _cast_trials(trials.iloc[order].reset_index(drop=True))
+    events = _cast_events(events.sort_values(["trial_key", "onset_s"], kind="stable").reset_index(drop=True))
+    sig = {s: a[order] for s, a in sig.items()}
+    if not trials["trial_key"].is_unique:
+        raise RuntimeError("duplicate trial_key across cohorts")
+
+    build_id = uuid.uuid4().hex
+    unusable = []
+    for (d, b, f), reason in ABDOMEN_UNUSABLE.items():
+        n = int(((trials["dataset"] == d) & (trials["batch"] == b) & (trials["fly_number"] == f)).sum())
+        if n:
+            unusable.append(dict(dataset=d, batch=b, fly_number=f, reason=reason, n_trials=n))
+    meta = dict(
+        build_id=build_id, built_at=dt.datetime.now().isoformat(timespec="seconds"), day_window=list(window),
+        git_commit=_git("rev-parse", "HEAD").strip(), git_dirty=bool(_git("status", "--porcelain", "--", "src",
+                                                                          "scripts").strip()),
+        params={**PARAMS, "detector": dataclasses.asdict(params)}, config_path=str(cfg),
+        binary_threshold=int(threshold), scorer_model_path=model_path, source_mtimes=_mtimes(cfg),
+        n_rows={"trials": int(len(trials)), "events": int(len(events))}, cohorts=cohort_meta,
+        abdomen_unusable=unusable)
+
+    tmp = out_dir / ".coupling_tmp"
+    tmp.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(tmp / "coupling_traces.npz", keys=np.array(trials["trial_key"].tolist(), dtype=str),
+                        t=T.copy(), build_id=np.array(build_id), **sig)
+    events.to_parquet(tmp / "coupling_events.parquet")
+    trials.to_parquet(tmp / "coupling_trials.parquet")
+    for f in ("coupling_trials.parquet", "coupling_events.parquet", "coupling_traces.npz"):
+        os.replace(tmp / f, out_dir / f)
+    meta_tmp = out_dir / (_META + ".tmp")
+    meta_tmp.write_text(json.dumps(meta, indent=1, default=_jdefault))
+    os.replace(meta_tmp, out_dir / _META)
+    shutil.rmtree(tmp, ignore_errors=True)
+    shutil.rmtree(cache_root, ignore_errors=True)
+    return meta
+
+
+# --- Loaders (Task 9) -------------------------------------------------------------------------------------
+def _need_built() -> dict:
+    d = Path(DATA_DIR)
+    if not all((d / f).exists() for f in (*_FILES, _META)):
+        raise FileNotFoundError(f"coupling data not built in {d}: run scripts/analysis/per_coupling_data.py build")
+    return json.loads((d / _META).read_text())
+
+
+def _trials(cohorts, window_only: bool) -> pd.DataFrame:
+    meta = _need_built()
+    built = set(meta["cohorts"])
+    if cohorts is None:
+        cohorts = [c for c in (*DEFAULT_COHORTS, "3oct_july") if c in built]
+    cohorts = list(cohorts)
+    for c in cohorts:
+        if c not in COHORTS:
+            raise ValueError(f"unknown cohort {c!r}; known: {sorted(COHORTS)}")
+        if c not in built:
+            raise ValueError(f"cohort {c} not built: run scripts/analysis/per_coupling_data.py build --cohorts {c}")
+    tr = pd.read_parquet(Path(DATA_DIR) / "coupling_trials.parquet")
+    if len(tr) != meta["n_rows"]["trials"]:
+        raise RuntimeError("coupling files are from different builds: rebuild")
+    keep = tr["cohort"].isin(cohorts)
+    if window_only:
+        keep &= tr["in_window"].astype(bool)
+    return tr[keep].sort_values("trial_key").reset_index(drop=True)
+
+
+def load_trials(cohorts=None) -> pd.DataFrame:
+    """Trial table of the cohorts (default: whichever of odor10sp, sensitivity, 3oct_july are built), day window only."""
+    return _trials(cohorts, True)
+
+
+def load_trials_all_hours(cohorts=None) -> pd.DataFrame:
+    """Like ``load_trials`` but every clock time (``in_window`` still marks the day window)."""
+    return _trials(cohorts, False)
+
+
+def load_traces(keys=None, signals=None) -> dict:
+    """``{"keys", "t", <signal>: float32 (len(keys), 1800)}`` in the order of ``keys`` (default: ``load_trials``)."""
+    meta = _need_built()
+    if keys is None:
+        keys = load_trials()["trial_key"].tolist()
+    keys = [str(k) for k in keys]
+    signals = list(SIGNALS if signals is None else signals)
+    for s in signals:
+        if s not in SIGNALS:
+            raise KeyError(f"unknown signal {s!r}; known: {SIGNALS}")
+    z = np.load(Path(DATA_DIR) / "coupling_traces.npz")
+    all_keys = z["keys"].tolist()
+    if str(z["build_id"]) != meta["build_id"] or len(all_keys) != meta["n_rows"]["trials"]:
+        raise RuntimeError("coupling files are from different builds: rebuild")
+    pos = {k: i for i, k in enumerate(all_keys)}
+    for k in keys:
+        if k not in pos:
+            raise KeyError(f"trial key not in the coupling traces: {k}")
+    sel = np.array([pos[k] for k in keys], dtype=int)
+    out = {"keys": np.array(keys, dtype=str), "t": T.copy()}
+    for s in signals:
+        out[s] = z[s][sel]
+    return out
+
+
+def load_events(kinds=None) -> pd.DataFrame:
+    """Every event of every built trial, whatever the cohort or clock time.
+
+    Inner-join on ``trial_key`` with your ``load_trials`` rows to restrict to a cohort or the day window.
+    """
+    meta = _need_built()
+    if kinds is not None:
+        kinds = list(kinds)
+        if not set(kinds) <= set(EVENT_KINDS):
+            raise ValueError(f"unknown event kind in {kinds}; known: {EVENT_KINDS}")
+    ev = pd.read_parquet(Path(DATA_DIR) / "coupling_events.parquet")
+    if len(ev) != meta["n_rows"]["events"]:
+        raise RuntimeError("coupling files are from different builds: rebuild")
+    if kinds is not None:
+        ev = ev[ev["kind"].isin(kinds)]
+    return ev.reset_index(drop=True)

@@ -175,3 +175,122 @@ def make_trial(root, *, trial_num=1, n=2800, on_s=30.0, eye_px=40.0, slot=2, per
     return {"trial_key": f"D/b1/1/testing_{trial_num}", "dataset": "D", "batch": "b1", "fly_number": "1",
             "fps": 40.0, "odor_on_s": on_s, "odor_s": 30.0, "eye_px": eye_px, "distances_path": str(d_path),
             "geometry_dir": str(g_dir / name), "abdomen_unusable": abdomen_unusable}
+
+
+# --- Task 9: build fixtures ------------------------------------------------------------------------------
+_WORKER_COLS = ("rest_per_px", "rest_per_eu", "has_abdomen", "abd_frac_finite", "n_ext_pre", "n_tucks_pre",
+                "tuck_onset", "tuck_odor", "first_tuck_s", "geometry_path", "ventral_side", "bend_sign")
+
+
+def _fake_index(cohort_name, n, out_of_window=0):
+    import numpy as np
+    import pandas as pd
+
+    from per_analysis import coupling_data as cd
+
+    keys = [f"{cohort_name}-D/b1/fly{i:03d}/testing_1" for i in range(n)]
+    idx = pd.DataFrame({
+        "trial_key": keys, "cohort": cohort_name, "dataset": f"{cohort_name}-D", "batch": "b1",
+        "fly_number": [str(i) for i in range(n)], "fly_id": [k.rsplit("/", 1)[0] for k in keys],
+        "rig": 1, "date": "2026-10-12", "phase": "testing", "trial_num": 1, "trial_pos": 7,
+        "odor": "isoamylacetate-1", "odor_label": "IAA", "odor_on_s": 30.0, "odor_off_s": 60.0,
+        "odor_dur_s": 30.0, "fps": 40.0, "eye_px": 40.0, "start_hour": 12.0, "group": "trained",
+        "starved": True, "glue": "new", "exposed_odor": "isoamylacetate-1", "starve_h": 24.0,
+        "in_window": [i >= out_of_window for i in range(n)], "trial_label": "testing_1_isoamylacetate-1",
+        "odor_raw": "isoamylacetate-1", "distances_path": [f"/fake/{k}.parquet" for k in keys],
+        "abdomen_unusable": pd.Series([pd.NA] * n, dtype="str"), "odor_s": 30.0,
+        "geometry_dir": [f"/fake/geo/{k}" for k in keys]})
+    idx.attrs["dropped"] = {"light_trials": 0}
+    assert set(cd.TRIAL_COLUMNS) <= set(idx.columns) | set(_WORKER_COLS) | {
+        "score", "responded", "human_score", "score_source"}
+    report = pd.DataFrame({"cohort": [cohort_name], "dataset": [f"{cohort_name}-D"], "n_flies_all": [n],
+                           "n_flies_in_window": [n - out_of_window]})
+    return idx, report
+
+
+def fake_build_env(monkeypatch, tmp_path, sizes, *, crash_on_key=None, geometry=True, out_of_window=None):
+    """Patch every outside input of ``cd.build``; returns the output folder ``tmp_path / "_data"``."""
+    import numpy as np
+    import pandas as pd
+    import yaml
+
+    from per_analysis import coupling_data as cd
+    from per_analysis.tucks import ClearParams
+
+    tmp_path = Path(tmp_path)
+    out_of_window = out_of_window or {}
+
+    def cohort_index(cohort, *, window, **kw):
+        return _fake_index(cohort.name, sizes[cohort.name], out_of_window.get(cohort.name, 0))
+
+    def attach_scores(idx, **kw):
+        out = idx.assign(score=pd.array([2] * len(idx), dtype="Int64"),
+                         responded=pd.array([True] * len(idx), dtype="boolean"),
+                         human_score=pd.array([pd.NA] * len(idx), dtype="Int64"),
+                         score_source=pd.Series(["production"] * len(idx), dtype="str"))
+        out.attrs = dict(idx.attrs)
+        return out
+
+    def trial_record(row, params):
+        key = row["trial_key"]
+        if crash_on_key is not None and key == crash_on_key:
+            raise RuntimeError("planted crash")
+        pos = float(int(key.split("/fly")[1].split("/")[0]))
+        tr = {s: np.full(cd.N_FRAMES, pos, np.float32) for s in cd.SIGNALS}
+        ev = [dict(trial_key=key, kind="tuck", onset_s=1.0, end_s=2.0, peak_s=1.5, amp=0.2, direction=None,
+                   window="onset_0_3"),
+              dict(trial_key=key, kind="extension", onset_s=3.0, end_s=4.0, peak_s=3.5, amp=0.5, direction=None,
+                   window="during")]
+        cols = dict(rest_per_px=60.0, rest_per_eu=1.5, has_abdomen=True, abd_frac_finite=1.0, n_ext_pre=0,
+                    n_tucks_pre=0, tuck_onset=False, tuck_odor=False, first_tuck_s=float("nan"),
+                    geometry_path="/fake/g.parquet", ventral_side=1, bend_sign=1)
+        return dict(key=key, drop=None, traces=tr, events=ev, cols=cols)
+
+    cfg = tmp_path / "config_build.yaml"
+    cfg.write_text(yaml.safe_dump({
+        "reaction_prediction": {"binary_threshold": 3, "model_path": "/x/model.json"},
+        "analysis": {"b2b_pair_figures": {"windows": [{"start": "10:00", "end": "15:00"}]}}}))
+    monkeypatch.setattr(cd, "cohort_index", cohort_index)
+    monkeypatch.setattr(cd, "attach_scores", attach_scores)
+    monkeypatch.setattr(cd, "trial_record", trial_record)
+    monkeypatch.setattr(cd, "_cohort_has_geometry", lambda cohort, idx: geometry)
+    monkeypatch.setattr(cd, "operative_config", lambda: cfg)
+    monkeypatch.setattr(cd, "load_detector_params", lambda path=None: ClearParams())
+    return tmp_path / "_data"
+
+
+def count_worker_calls(monkeypatch):
+    """Wrap the current ``cd.trial_record``; returns a callable giving the number of calls so far."""
+    from per_analysis import coupling_data as cd
+
+    inner, n = cd.trial_record, [0]
+
+    def counted(row, params):
+        n[0] += 1
+        return inner(row, params)
+
+    monkeypatch.setattr(cd, "trial_record", counted)
+    return lambda: n[0]
+
+
+def real_worker_env(monkeypatch, tmp_path, rows):
+    """Patch only the outside inputs; the real ``trial_record`` runs on ``rows`` (made by ``make_trial``)."""
+    import pandas as pd
+
+    from per_analysis import coupling_data as cd
+
+    real = cd.trial_record
+    fake = fake_build_env(monkeypatch, tmp_path, {"odor10sp": 0})
+
+    def cohort_index(cohort, *, window, **kw):
+        idx, report = _fake_index(cohort.name, len(rows))
+        for col in ("trial_key", "dataset", "batch", "fly_number", "fps", "odor_on_s", "odor_s", "eye_px",
+                    "distances_path", "geometry_dir", "abdomen_unusable"):
+            idx[col] = pd.Series([r.get(col) for r in rows], dtype=idx[col].dtype if col != "fps" else float)
+        idx["fly_id"] = idx["dataset"] + "/" + idx["batch"] + "/" + idx["fly_number"]
+        idx["trial_num"] = range(1, len(rows) + 1)
+        return idx, report
+
+    monkeypatch.setattr(cd, "cohort_index", cohort_index)
+    monkeypatch.setattr(cd, "trial_record", real)
+    return fake

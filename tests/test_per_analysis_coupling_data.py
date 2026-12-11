@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import dataclasses
+import json
 
 import numpy as np
 import pandas as pd
@@ -323,3 +324,116 @@ def test_3oct_scores_need_the_july_file_and_must_cover_every_trial(tmp_path):
     july = _pred(tmp_path / "j.csv", [("3Oct-Control-24-0.1", "testing_1_3-octonol", 2)])
     with pytest.raises(ValueError, match="testing_2_acv"):
         cd.attach_scores(idx, july_predictions_csv=july, **kw)
+
+
+# --- Task 9: build and loaders -----------------------------------------------------------------------------
+def test_build_writes_four_aligned_files_sorted_by_key(tmp_path, monkeypatch):
+    out = fx.fake_build_env(monkeypatch, tmp_path, {"odor10sp": 6, "sensitivity": 4})
+    meta = cd.build(("odor10sp", "sensitivity"), workers=1, out_dir=out)
+    tr = pd.read_parquet(out / "coupling_trials.parquet")
+    z = np.load(out / "coupling_traces.npz")
+    ev = pd.read_parquet(out / "coupling_events.parquet")
+    assert tuple(tr.columns) == cd.TRIAL_COLUMNS and tr["trial_key"].is_monotonic_increasing and tr["trial_key"].is_unique
+    assert z["keys"].tolist() == tr["trial_key"].tolist() and np.array_equal(z["t"], cd.T)
+    assert all(z[s].shape == (10, 1800) and z[s].dtype == np.float32 for s in cd.SIGNALS)
+    assert tuple(ev.columns) == cd.EVENT_COLUMNS and set(ev["trial_key"]) <= set(tr["trial_key"])
+    assert meta["cohorts"]["odor10sp"]["n_trials"] == 6 and meta["binary_threshold"] == 3
+    assert meta["day_window"] == ["10:00", "15:00"]                      # read from the operative config
+    assert meta["scorer_model_path"] == "/x/model.json" and len(meta["git_commit"]) == 40
+    assert meta["cohorts"]["odor10sp"]["scores"] == {"sources": {"production": 6}, "score_check": None}
+    assert meta["abdomen_unusable"] == []
+    assert json.loads((out / "coupling_build_meta.json").read_text())["build_id"] == str(z["build_id"])
+    assert not (out / "coupling_cache").exists()
+
+
+def test_build_resumes_from_chunk_cache_after_a_crash(tmp_path, monkeypatch):
+    out = fx.fake_build_env(monkeypatch, tmp_path, {"odor10sp": 250}, crash_on_key="odor10sp-D/b1/fly230/testing_1")
+    with pytest.raises(RuntimeError, match="planted crash"):
+        cd.build(("odor10sp",), workers=1, out_dir=out)
+    assert len(list((out / "coupling_cache").rglob("chunk-*.npz"))) == 2          # rows 0-99 and 100-199
+    fx.fake_build_env(monkeypatch, tmp_path, {"odor10sp": 250})                   # same rows, no crash
+    calls = fx.count_worker_calls(monkeypatch)
+    cd.build(("odor10sp",), workers=1, out_dir=out)
+    assert calls() == 50
+
+
+def test_cache_invalidated_when_params_change(tmp_path, monkeypatch):
+    out = fx.fake_build_env(monkeypatch, tmp_path, {"odor10sp": 150}, crash_on_key="odor10sp-D/b1/fly120/testing_1")
+    with pytest.raises(RuntimeError):
+        cd.build(("odor10sp",), workers=1, out_dir=out)
+    fx.fake_build_env(monkeypatch, tmp_path, {"odor10sp": 150})
+    monkeypatch.setitem(cd.PARAMS, "has_abdomen_min_frac", 0.6)
+    calls = fx.count_worker_calls(monkeypatch)
+    cd.build(("odor10sp",), workers=1, out_dir=out)
+    assert calls() == 150
+
+
+def test_rebuild_of_one_cohort_keeps_the_others(tmp_path, monkeypatch):
+    out = fx.fake_build_env(monkeypatch, tmp_path, {"odor10sp": 6, "sensitivity": 4, "3oct_july": 5})
+    cd.build(("odor10sp", "sensitivity"), workers=1, out_dir=out)
+    before = pd.read_parquet(out / "coupling_trials.parquet")
+    per_before = np.load(out / "coupling_traces.npz")["per_eu"]
+    meta = cd.build(("3oct_july",), workers=1, out_dir=out)
+    after = pd.read_parquet(out / "coupling_trials.parquet")
+    z = np.load(out / "coupling_traces.npz")
+    keep = (after["cohort"] != "3oct_july").to_numpy()
+    assert after["cohort"].value_counts().to_dict() == {"odor10sp": 6, "3oct_july": 5, "sensitivity": 4}
+    pd.testing.assert_frame_equal(after[keep].reset_index(drop=True), before)
+    assert np.array_equal(z["per_eu"][keep], per_before) and z["keys"].tolist() == after["trial_key"].tolist()
+    assert set(meta["cohorts"]) == {"odor10sp", "sensitivity", "3oct_july"}
+
+
+def test_build_refuses_a_cohort_without_any_geometry(tmp_path, monkeypatch):
+    out = fx.fake_build_env(monkeypatch, tmp_path, {"3oct_july": 5}, geometry=False)
+    with pytest.raises(RuntimeError, match="no geometry for 3oct_july"):
+        cd.build(("3oct_july",), workers=1, out_dir=out)
+
+
+def test_loaders_default_cohorts_window_and_errors(tmp_path, monkeypatch):
+    out = fx.fake_build_env(monkeypatch, tmp_path, {"odor10sp": 6, "sensitivity": 4, "iaa_starve_series": 4},
+                            out_of_window={"sensitivity": 1, "iaa_starve_series": 2})
+    cd.build(("odor10sp", "sensitivity", "iaa_starve_series"), workers=1, out_dir=out)
+    monkeypatch.setattr(cd, "DATA_DIR", out)
+    assert cd.load_trials()["cohort"].value_counts().to_dict() == {"odor10sp": 6, "sensitivity": 3}
+    assert len(cd.load_trials(["iaa_starve_series"])) == 2
+    assert len(cd.load_trials_all_hours(["iaa_starve_series"])) == 4
+    with pytest.raises(ValueError, match="unknown cohort"):
+        cd.load_trials(["nope"])
+    with pytest.raises(ValueError, match="per_coupling_data.py build --cohorts 3oct_july"):
+        cd.load_trials(["3oct_july"])
+    keys = cd.load_trials()["trial_key"].tolist()[::-1]
+    tc = cd.load_traces(keys, ["per_eu", "abd_dist"])
+    assert tc["keys"].tolist() == keys and set(tc) == {"keys", "t", "per_eu", "abd_dist"}
+    assert tc["per_eu"].shape == (9, 1800)
+    assert cd.load_traces()["keys"].tolist() == cd.load_trials()["trial_key"].tolist()
+    with pytest.raises(KeyError, match="no/such/key"):
+        cd.load_traces(["no/such/key"])
+    with pytest.raises(KeyError, match="bogus"):
+        cd.load_traces(keys[:1], ["bogus"])
+    assert set(cd.load_events(["tuck"])["kind"]) == {"tuck"} and len(cd.load_events()) == 2 * 14
+    with pytest.raises(ValueError):
+        cd.load_events(["nope"])
+    monkeypatch.setattr(cd, "DATA_DIR", tmp_path / "empty")
+    with pytest.raises(FileNotFoundError, match="per_coupling_data.py build"):
+        cd.load_trials()
+
+
+def test_loaders_refuse_files_from_different_builds(tmp_path, monkeypatch):
+    out = fx.fake_build_env(monkeypatch, tmp_path, {"odor10sp": 4})
+    cd.build(("odor10sp",), workers=1, out_dir=out)
+    z = dict(np.load(out / "coupling_traces.npz"))
+    z["build_id"] = np.array("other")
+    np.savez_compressed(out / "coupling_traces.npz", **z)
+    monkeypatch.setattr(cd, "DATA_DIR", out)
+    with pytest.raises(RuntimeError, match="different builds"):
+        cd.load_traces()
+
+
+def test_build_with_a_process_pool_matches_in_process(tmp_path, monkeypatch):
+    rows = [fx.make_trial(tmp_path / f"t{i}", trial_num=i + 1, per_bumps=[(31.0 + i, 1.0, 20.0)],
+                          tip_moves=[(33.0, 35.0, 12.0)]) for i in range(3)]
+    out = fx.real_worker_env(monkeypatch, tmp_path, rows)
+    cd.build(("odor10sp",), workers=1, out_dir=out / "a")
+    cd.build(("odor10sp",), workers=2, out_dir=out / "b")
+    za, zb = np.load(out / "a" / "coupling_traces.npz"), np.load(out / "b" / "coupling_traces.npz")
+    assert all(np.array_equal(za[s], zb[s], equal_nan=True) for s in cd.SIGNALS)
