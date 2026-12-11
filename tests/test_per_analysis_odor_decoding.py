@@ -651,3 +651,161 @@ def test_heldout_eval_transfers_a_shared_signal_on_the_seven_shared_odors():
     r0 = od.heldout_eval(X[a["row"]], *args, Xn, b["y"].to_numpy(), b["fly_id"].to_numpy(),
                          n_classes=7, n_perm=200, n_boot=200)
     assert abs(r0["ba"] - 1 / 7) < 0.08 and abs(r0["null_median"] - 1 / 7) < 0.05
+
+
+# ---- Task 8: CLI build and analyze ----------------------------------------------------------------
+from scripts.analysis import per_odor_decoding as pod
+
+BUILD_FAST = ["--n-repeats", "1"]
+ANALYZE_FAST = ["--workers", "1", "--n-perm-primary", "20", "--n-perm", "10", "--perm-repeats", "1",
+                "--n-perm-xgb", "5", "--n-perm-tr", "2", "--n-boot", "50"]
+FAST_OPTS = pod.Opts(workers=1, n_perm_primary=20, n_perm=10, perm_repeats=1, n_perm_xgb=5, n_perm_tr=2, n_boot=50)
+PER_SET = [f for f in pod.TABLES                         # a set may have no drops: Q_dropped_trials is checked below
+           if f not in ("Q_odor_order.csv", "Q_fixed_positions.csv", "Q_dropped_trials.csv")]
+
+def _patch_layer(mp, trials, traces):
+    pos = {k: i for i, k in enumerate(traces["keys"])}
+    def load_traces(keys=None, signals=None):
+        i = np.array([pos[k] for k in keys])
+        return {"keys": traces["keys"][i], "t": traces["t"], **{s: traces[s][i] for s in signals}}
+    mp.setattr(cd, "load_trials", lambda cohorts=None: trials.copy())
+    mp.setattr(cd, "load_traces", load_traces)
+
+@pytest.fixture(scope="module")
+def analyzed(tmp_path_factory):
+    trials, traces = fake_layer(n_o10=6, n_sens=12, planted=1.0)       # 6 Odor10sP flies: under the floor
+    d, o = tmp_path_factory.mktemp("data"), tmp_path_factory.mktemp("out")
+    with pytest.MonkeyPatch.context() as mp:
+        _patch_layer(mp, trials, traces)
+        pod.main(["build", *BUILD_FAST, "--data-dir", str(d), "--out-dir", str(o)])
+        pod.main(["analyze", *ANALYZE_FAST, "--data-dir", str(d), "--out-dir", str(o)])
+    return d, o
+
+def test_cli_build_and_analyze_write_every_table_and_reuse_checkpoints(analyzed, capsys):   # Review Focus 5
+    d, o = analyzed
+    for f in pod.TABLES:
+        assert {"n_trials", "n_flies"} <= set(pd.read_csv(o / f).columns), f
+    for f in PER_SET:                                                  # D1: every analysis table, all three sets
+        assert pd.read_csv(o / f)["sensitivity_set"].unique().tolist() == list(cd.SENSITIVITY_SETS), f
+    assert not (o / "Q_3oct_heldout.csv").exists()
+    dec = pd.read_csv(o / "Q_decoders.csv")
+    assert len(dec) == 3 * (len(pod.VARIANTS) + 1)
+    assert set(dec["variant"]) == {v.name for v in pod.VARIANTS} | {"both_binned_logistic_vs_position_null"}
+    fly = dec[dec["folds"].str.startswith("fly-grouped")]
+    assert fly.groupby("sensitivity_set")["folds_hash"].nunique().eq(1).all()                 # spec §14, per set
+    od.assert_leakage_controls(dec)
+    prim = pd.read_csv(o / "Q_primary.csv")
+    assert prim["key"].tolist() == [q[0] for q in pod.PRIMARY_QUESTIONS] * 3      # both §14 clauses first, per set
+    assert (prim.loc[prim["key"].eq("decodable"), "n_perm"] == 20).all()
+    assert np.isfinite(prim[["estimate", "ci_lo", "ci_hi", "p"]]).all().all()
+    np.testing.assert_allclose(prim["p_holm"], fs.holm(prim["p"]))               # one Holm family: the table (D1)
+    boot = prim["n_perm"].isna()
+    assert prim["passes"].tolist() == ((prim["p_holm"] < 0.05) & (~boot | (prim["ci_lo"] > 0))).tolist()
+    in_prim = dec["variant"].isin(["both_binned_logistic", "both_binned_logistic_batchcv",
+                                   "both_binned_logistic_vs_position_null"])        # Q_primary rows 1, 4, 6
+    assert dec.loc[in_prim, "p_holm"].isna().all()
+    for role, r in dec[~in_prim].groupby("role"):                                    # families span the three sets
+        np.testing.assert_allclose(r["p_holm"], fs.holm(r["p_perm"]), err_msg=role)
+    pairs = pd.read_csv(o / "Q_paired_differences.csv")
+    assert len(pairs) == 3 * len(pod.COMPARISONS)
+    np.testing.assert_allclose(pairs["p_holm"], fs.holm(pairs["p_boot"]))           # one family: the 24 rows
+    for fam, r in pd.read_csv(o / "Q_per_odor_recall.csv").groupby("family"):
+        np.testing.assert_allclose(r["p_holm"], fs.holm(r["p_perm"]), err_msg=fam)
+    for s, r in pd.read_csv(o / "Q_pairwise_auc.csv").groupby("sensitivity_set"):   # the exception: per set
+        assert len(r) == 28
+        np.testing.assert_allclose(r["p_holm"], fs.holm(r["p_perm"]), err_msg=s)
+    sub = pd.read_csv(o / "Q_ba_by_subset.csv").set_index(["sensitivity_set", "subset"])
+    assert list(sub.index) == [("pre", "odor10sp"), ("pre", "sensitivity_pre"), ("post", "odor10sp"),
+                               ("post", "sensitivity_post"), ("pooled", "odor10sp"), ("pooled", "sensitivity_pre"),
+                               ("pooled", "sensitivity_post")]
+    assert sub.loc[("pre", "odor10sp"), "underpowered"] and np.isnan(sub.loc[("pre", "odor10sp"), "p_perm"])
+    assert not sub.loc[("pooled", "sensitivity_post"), "underpowered"]
+    rec = pd.read_csv(o / "Q_per_odor_recall.csv").set_index(["sensitivity_set", "family", "odor"])
+    par = rec.loc[("pre", "both", "paraffinoil-100")]                  # 9 pre-test + 6 Odor10sP trials < 20
+    assert par["underpowered"] and np.isnan(par["p_perm"])
+    assert not rec.loc[("pooled", "both", "paraffinoil-100"), "underpowered"]   # 24 trials, 15 flies
+    assert all(p.name.startswith("Q_") for p in d.iterdir())
+    capsys.readouterr()
+    pod.main(["analyze", *ANALYZE_FAST, "--data-dir", str(d), "--out-dir", str(o)])
+    out = capsys.readouterr().out
+    assert out.count("[reuse]") >= 3 * len(pod.VARIANTS) and "[warn] n_perm 10 < 480" in out
+    pd.testing.assert_frame_equal(pd.read_csv(o / "Q_decoders.csv"), dec)
+
+def test_build_writes_the_three_sensitivity_sets(tmp_path, monkeypatch):                   # D1
+    trials, traces = fake_layer(n_o10=6, n_sens=8)
+    _patch_layer(monkeypatch, trials, traces)
+    pod.build(data_dir=tmp_path / "d", out_dir=tmp_path / "o", n_repeats=1)
+    q = pd.read_parquet(tmp_path / "d" / "Q_trials.parquet")
+    sens, o10 = q["cohort"].eq("sensitivity"), q["cohort"].eq("odor10sp")
+    assert q["in_pooled"].all() and not (q["in_post"] & sens & q["phase"].eq("pretest")).any()
+    assert not (q["in_pre"] & sens & q["phase"].eq("testing")).any()
+    assert q.loc[o10, ["in_pre", "in_post", "in_pooled"]].all().all() and o10.sum() == 6 * 9   # Odor10sP in every set
+    drops = pd.read_csv(tmp_path / "o" / "Q_dropped_trials.csv")
+    gone = drops[drops["reason"].eq("phase not in set")].set_index("sensitivity_set")["n_trials"]
+    assert gone["post"] == (sens & q["phase"].eq("pretest")).sum() and gone["pre"] == (sens & q["phase"].eq("testing")).sum()
+    meta = json.loads((tmp_path / "d" / "Q_build_meta.json").read_text())
+    assert meta["sensitivity_sets"] == {k: list(v) for k, v in cd.SENSITIVITY_SETS.items()}
+    assert meta["batch_trial_cells"]["max_odors_per_cell"] == 1
+    F = np.load(tmp_path / "d" / "Q_folds.npz")
+    assert all(F[f"fold_ids_{s}"].shape[1] == q[f"in_{s}"].sum() for s in cd.SENSITIVITY_SETS)
+    bad = trials.copy(); bad.loc[0, "odor"] = bad.loc[1, "odor"]      # fly 1's trial 1 differs from its batch-mates'
+    _patch_layer(monkeypatch, bad, traces)
+    with pytest.raises(ValueError, match="one odor per batch"):
+        pod.build(data_dir=tmp_path / "d2", out_dir=tmp_path / "o2", n_repeats=1)
+
+def test_build_aligns_traces_to_trials_by_key(tmp_path, monkeypatch):                     # Review Focus 4
+    trials, traces = fake_layer(n_o10=6, n_sens=6)
+    _patch_layer(monkeypatch, trials, traces)
+    pod.build(data_dir=tmp_path / "a", out_dir=tmp_path / "oa", n_repeats=1)
+    rev = np.arange(len(trials))[::-1]
+    monkeypatch.setattr(cd, "load_traces", lambda keys=None, signals=None:
+                        {"keys": traces["keys"][rev], "t": traces["t"], **{s: traces[s][rev] for s in signals}})
+    pod.build(data_dir=tmp_path / "b", out_dir=tmp_path / "ob", n_repeats=1)
+    a, b = (np.load(tmp_path / x / "Q_features.npz") for x in ("a", "b"))
+    np.testing.assert_array_equal(a["X_binned_both"], b["X_binned_both"])
+    monkeypatch.setattr(cd, "load_traces", lambda keys=None, signals=None:
+                        {"keys": traces["keys"][1:], "t": traces["t"], **{s: traces[s][1:] for s in signals}})
+    with pytest.raises(ValueError, match="trace missing"):
+        pod.build(data_dir=tmp_path / "c", out_dir=tmp_path / "oc", n_repeats=1)
+
+def test_build_refuses_a_3oct_odor_that_is_not_a_panel_key(tmp_path, monkeypatch):        # Review Focus 1
+    trials, traces = fake_layer(n_o10=6, n_sens=6, n_3oct=4)
+    july_iaa = trials["cohort"].eq("3oct_july") & trials["odor"].eq("isoamylacetate-1")
+    trials.loc[july_iaa, "odor"] = "acv"                               # a layer built without the config odor_remap
+    _patch_layer(monkeypatch, trials, traces)
+    with pytest.raises(ValueError, match="acv.*odor_remap"):
+        pod.build(data_dir=tmp_path / "d", out_dir=tmp_path / "o", n_repeats=1)
+
+def test_cached_oof_recomputes_when_features_or_folds_change(tmp_path, capsys):          # Review Focus 3
+    X, y, g = flies_xy(n_flies=12, p=6, iaa_twice=6); F = od.make_folds(y, g, n_repeats=1)
+    a = pod.cached_oof("v", X, y, F, "logistic", data_dir=tmp_path, n_classes=8)
+    b = pod.cached_oof("v", X, y, F, "logistic", data_dir=tmp_path, n_classes=8)
+    assert "[reuse] oof_v" in capsys.readouterr().out and np.array_equal(a, b)
+    X2 = np.random.default_rng(5).normal(size=X.shape)
+    pod.cached_oof("v", X2, y, F, "logistic", data_dir=tmp_path, n_classes=8)
+    assert "[reuse]" not in capsys.readouterr().out
+    pod.cached_oof("v", X2, y, od.make_folds(y, g, n_repeats=1, seed=3), "logistic", data_dir=tmp_path, n_classes=8)
+    assert "[reuse]" not in capsys.readouterr().out
+
+def test_heldout_stage_scores_3oct_on_the_seven_shared_odors_in_every_set(tmp_path, monkeypatch):   # Review Focus 4
+    trials, traces = fake_layer(n_o10=8, n_sens=16, n_3oct=16, planted=1.0)
+    first = trials.loc[trials["cohort"].eq("3oct_july"), "fly_id"].iloc[0]
+    gone = trials.index[trials["fly_id"].eq(first)].to_numpy()
+    for s in od.ABD_SIGNALS + ("abd_bend",):
+        traces[s][gone] = np.nan                                       # F4: a July fly without usable abdomen
+    trials.loc[gone, "abdomen_unusable"] = "abdomen clipped by the frame edge"
+    _patch_layer(monkeypatch, trials, traces)
+    d, o = tmp_path / "d", tmp_path / "o"
+    pod.build(data_dir=d, out_dir=o, n_repeats=2)
+    assert "3oct_july" not in set(pd.read_parquet(d / "Q_trials.parquet")["cohort"])     # never trained on
+    drops = pd.read_csv(o / "Q_dropped_trials.csv")
+    held = drops[drops["sensitivity_set"].isna()].set_index("reason")
+    assert held.loc["abdomen unusable", "n_trials"] == len(gone)
+    h = pod.heldout_stage(data_dir=d, out_dir=o, opts=FAST_OPTS)
+    assert h["sensitivity_set"].tolist() == [s for s in cd.SENSITIVITY_SETS for _ in range(2)]
+    assert h["evaluation"].tolist()[:2] == ["cross-validated within Odor10sP + Sensitivity",
+                                            "trained on Odor10sP + Sensitivity, tested on 3Oct July"]
+    moved = h["evaluation"].str.startswith("trained")
+    assert (h["n_classes"] == 7).all() and (h.loc[moved, "ba"] > 0.5).all() and (h.loc[moved, "n_flies"] == 15).all()
+    conf = pd.read_csv(o / "Q_3oct_confusion.csv")
+    assert set(conf["true_odor"]) == set(PANEL[:7]) and conf.groupby("sensitivity_set").size().eq(49).all()
