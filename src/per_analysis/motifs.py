@@ -56,6 +56,7 @@ from scipy.ndimage import binary_erosion
 from scipy.signal import fftconvolve
 
 from per_analysis import coupling_data as cd
+from per_analysis import fig_style
 from per_analysis import fly_stats as fs
 
 INPUTS = ("per_eu", "per_speed", "abd_bend_rel", "abd_dist", "tip_ap", "tip_dv", "abd_speed")
@@ -733,3 +734,124 @@ def param_scan(embedding: np.ndarray, ref_cluster: np.ndarray, *, grid=SCAN_GRID
                          ari_vs_reference=ari,
                          is_reference=bool(f == MIN_CLUSTER_FRAC and ms == MIN_SAMPLES)))
     return pd.DataFrame(recs)
+
+
+# ---------------------------------------------------------------------------
+# Profiles, names, families, exemplar choice (Task 6)
+#
+# Motif names are generated from the profiles by fixed rules (not chosen by
+# hand), so a name says what the median frame looks like; the gallery (Task 8)
+# is where a person checks it.
+# ---------------------------------------------------------------------------
+PROFILE_UNITS = {"per_eu": "eye widths", "per_speed": "eye widths/s", "abd_bend_rel": "deg",
+                 "abd_dist": "eye widths", "tip_ap": "eye widths", "tip_dv": "eye widths",
+                 "abd_speed": "deg/s"}
+NAME_Z = 1.0
+EXEMPLAR_EDGE_S = 1.5
+
+
+def family_color(family: int) -> str:
+    """The shared categorical slot for a family; IndexError from 8 up. P keeps no palette."""
+    return fig_style.categorical(family)
+
+
+def motif_profiles(sig: Mapping[str, np.ndarray], labels: np.ndarray, n_motifs: int,
+                   norm: Mapping[str, tuple[float, float]], *, rows: np.ndarray | None = None) -> pd.DataFrame:
+    """Long table, one row per motif x input: median / quartiles of the robust z (and the raw
+    median) over every labelled frame of `rows` (default all trials)."""
+    labels = np.atleast_2d(labels)
+    sel = np.arange(labels.shape[0]) if rows is None else np.asarray(rows)
+    lab = labels[sel]
+    recs = []
+    for s in INPUTS:
+        raw = np.atleast_2d(np.asarray(sig[s], dtype=float))[sel]
+        med, scale = norm[s]
+        z = np.clip((raw - med) / scale, -CLIP_Z, CLIP_Z)
+        for m in range(n_motifs):
+            hit = (lab == m) & np.isfinite(raw)
+            if not hit.any():
+                recs.append((m, s, np.nan, np.nan, np.nan, np.nan, PROFILE_UNITS[s], 0))
+                continue
+            zz = z[hit]
+            recs.append((m, s, float(np.median(zz)), float(np.percentile(zz, 25)),
+                         float(np.percentile(zz, 75)), float(np.median(raw[hit])),
+                         PROFILE_UNITS[s], int(hit.sum())))
+    return pd.DataFrame(recs, columns=["motif", "signal", "median_z", "q25_z", "q75_z",
+                                       "median_raw", "unit", "n_frames"])
+
+
+def _proboscis_part(r) -> str:
+    if r["per_eu"] >= NAME_Z:
+        return "PER out"
+    if r["per_eu"] <= -NAME_Z:
+        return "proboscis pulled in"
+    if r["per_speed"] >= NAME_Z:
+        return "proboscis flicking"
+    return "proboscis at rest"
+
+
+def _abdomen_part(r) -> str:
+    # + abd_bend_rel is a curl toward the proboscis side as the layer delivers it (never re-signed)
+    if r["abd_bend_rel"] >= NAME_Z:
+        return "abdomen curled up"
+    if r["abd_bend_rel"] <= -NAME_Z:
+        return "abdomen bent down"
+    if r["abd_speed"] >= NAME_Z:
+        return "abdomen moving"
+    if r["abd_dist"] >= NAME_Z:
+        return "abdomen tip displaced"
+    return "abdomen still"
+
+
+def name_motifs(median_z: pd.DataFrame) -> dict[int, str]:
+    """Rule-based names from the median-z profile (index = motif, columns = INPUTS)."""
+    base = {int(m): f"{_proboscis_part(r)} · {_abdomen_part(r)}" for m, r in median_z.iterrows()}
+    out = {}
+    seen: dict[str, int] = {}
+    total: dict[str, int] = {}
+    for n in base.values():
+        total[n] = total.get(n, 0) + 1
+    for m in sorted(base):
+        n = base[m]
+        if total[n] > 1:
+            k = seen.get(n, 0)
+            seen[n] = k + 1
+            out[m] = f"{n} ({chr(ord('a') + k)})"
+        else:
+            out[m] = n
+    return out
+
+
+def motif_families(median_z: pd.DataFrame, max_families: int = 8) -> dict[int, int]:
+    """Identity with <= max_families motifs; else average-linkage clusters of the profiles,
+    numbered 0, 1, ... in order of their lowest motif."""
+    from scipy.cluster.hierarchy import fcluster, linkage
+    motifs_ = [int(m) for m in median_z.index]
+    if len(motifs_) <= max_families:
+        return {m: i for i, m in enumerate(motifs_)}
+    cl = fcluster(linkage(median_z.values, "average"), t=max_families, criterion="maxclust")
+    renum: dict[int, int] = {}
+    out = {}
+    for m, c in zip(motifs_, cl):
+        if c not in renum:
+            renum[c] = len(renum)
+        out[m] = renum[c]
+    return out
+
+
+def exemplar_candidates(runs: pd.DataFrame, trials: pd.DataFrame, motif: int, *,
+                        n_max: int = 30) -> pd.DataFrame:
+    """Typical (own 25-75 % duration), confident (mean_p) runs clear of the trace edge, one per fly."""
+    r = runs[runs["motif"] == motif]
+    if r.empty:
+        return r.assign(fly_id=pd.Series(dtype=object), centre=pd.Series(dtype=int))
+    lo, hi = r["dur_s"].quantile(0.25), r["dur_s"].quantile(0.75)
+    r = r[(r["dur_s"] >= lo) & (r["dur_s"] <= hi)].copy()
+    r["centre"] = (r["start"] + r["stop"]) // 2
+    half = int(round(EXEMPLAR_EDGE_S * cd.FPS))
+    r = r[(r["centre"] - half >= EDGE_FRAMES) & (r["centre"] + half <= cd.N_FRAMES - EDGE_FRAMES)]
+    r = r.sort_values(["mean_p", "trial_row", "start"], ascending=[False, True, True], kind="stable")
+    fly = trials["fly_id"].to_numpy()
+    r["fly_id"] = fly[r["trial_row"].to_numpy()]
+    r = r.drop_duplicates("fly_id", keep="first").head(n_max)
+    return r.reset_index(drop=True)

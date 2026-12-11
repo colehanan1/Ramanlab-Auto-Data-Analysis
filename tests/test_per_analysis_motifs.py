@@ -326,3 +326,56 @@ def test_chunk_shuffle_collapses_planted_run_structure(planted):             # s
           f"persistence {planted['persistence']:.3f} vs {shuf['persistence']:.3f}")
     assert planted["median_run_s"] >= 1.0 and shuf["median_run_s"] <= 0.5
     assert shuf["persistence"] < planted["persistence"]
+
+
+def test_family_colors_are_the_shared_categorical_slots():
+    # validate_palette.js, light mode (2026-12-11): adjacent pairs pass; --pairs all fails for the 8 slots
+    #   (CVD #008a17<->#f47230 dE 3.6 protan, exit 1) and passes for CATEGORICAL[:3] (CVD 12.6, exit 0)
+    #   -> P1 and P3 draw families in one ink, inside ALL_PAIRS_SLOTS (Global Constraints, Task 10)
+    from per_analysis import fig_style
+    assert [motifs.family_color(i) for i in range(8)] == [fig_style.categorical(i) for i in range(8)]
+    assert tuple(motifs.family_color(i) for i in range(8)) == fig_style.CATEGORICAL
+    with pytest.raises(IndexError):
+        motifs.family_color(8)
+    assert not hasattr(motifs, "MOTIF_COLORS")                                  # no palette of P's own
+
+
+def test_motif_profiles_are_medians_over_each_motifs_labelled_frames():
+    sig = {s: np.zeros((2, 1800), np.float32) for s in motifs.INPUTS}
+    sig["per_eu"][:, 500:600] = 2.0
+    lab = np.full((2, 1800), -1, np.int16)
+    lab[:, 500:600] = 1
+    lab[:, 600:700] = 0
+    p = motifs.motif_profiles(sig, lab, 2, {s: (0.0, 0.5) for s in motifs.INPUTS})
+    row = p[(p.motif == 1) & (p.signal == "per_eu")].iloc[0]
+    assert row.median_z == pytest.approx(4.0) and row.median_raw == pytest.approx(2.0) and row.n_frames == 200
+    assert row.unit == "eye widths" and len(p) == 2 * len(motifs.INPUTS)
+
+
+def test_name_motifs_reads_the_profile_and_suffixes_duplicates():
+    z = pd.DataFrame({"per_eu": [2.0, 0.1, 0.0, 0.2], "per_speed": [0.5, 0.0, 1.5, 0.1],
+                      "abd_bend_rel": [0.0, 1.4, -0.2, 1.1], "abd_dist": [0.0, 1.2, 0.0, 1.0],
+                      "tip_ap": 0.0, "tip_dv": 0.0, "abd_speed": [0.1, 2.0, 0.0, 0.3]})
+    assert motifs.name_motifs(z) == {0: "PER out · abdomen still",
+                                     1: "proboscis at rest · abdomen curled up (a)",
+                                     2: "proboscis flicking · abdomen still",
+                                     3: "proboscis at rest · abdomen curled up (b)"}
+
+
+def test_motif_families_identity_up_to_8_then_merge_similar_profiles():
+    centres = np.random.default_rng(0).normal(0, 5, (8, len(motifs.INPUTS)))
+    z = pd.DataFrame(np.vstack([centres, centres[:4] + 0.01]), columns=list(motifs.INPUTS))
+    fam = motifs.motif_families(z)
+    assert [fam[i] for i in range(8)] == list(range(8)) and all(fam[8 + i] == fam[i] for i in range(4))
+    assert motifs.motif_families(z.iloc[:5]) == {i: i for i in range(5)}
+
+
+def test_exemplar_candidates_one_typical_confident_run_per_fly():
+    runs = pd.DataFrame(dict(trial_row=[0, 0, 1, 2, 3, 3], motif=[1, 1, 1, 1, 1, 0],
+                             start=[400, 600, 500, 95, 800, 900], stop=[440, 640, 700, 135, 840, 940],
+                             mean_p=[0.9, 0.95, 0.99, 0.97, 0.8, 0.99]))
+    runs["dur_s"] = (runs.stop - runs.start) / 40
+    c = motifs.exemplar_candidates(runs, pd.DataFrame(dict(fly_id=["a", "a", "b", "c"])), 1)
+    # trial 1's 5 s run is atypically long; trial 2's run sits within 1.5 s of the trace edge
+    assert c["trial_row"].tolist() == [0, 3] and c["start"].tolist() == [600, 800]
+    assert c["fly_id"].tolist() == ["a", "c"] and c["centre"].tolist() == [620, 820]
