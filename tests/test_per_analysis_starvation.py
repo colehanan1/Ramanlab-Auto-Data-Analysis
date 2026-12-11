@@ -770,3 +770,148 @@ def test_cmd_analyze_needs_build_first_and_runs_in_a_pool(tmp_path, monkeypatch)
     assert len(t) == 2 * 3 * 2 * len(sv.MEASURES)
     meta = json.loads((tmp_path / "out" / "T_run_meta.json").read_text())
     assert meta["params"]["n_boot"] == 20 and len(meta["params"]["data_meta"]) == 40
+
+
+# ---------------------------------------------------------------------------------------------- figures (plot)
+import re  # noqa: E402
+
+import matplotlib  # noqa: E402
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+import matplotlib.text  # noqa: E402
+
+from per_analysis import fig_style as st  # noqa: E402
+
+T1_FIGS = {"T1_design.png", "T1_summary.png"} | {f"T1_{m}.png" for m in sv.MEASURES}
+T3_FIGS = {"T3_placement.png"} | {f"T3_by_odor_{m}.png" for m in sv.T3_MEASURES}
+T2_FIGS = {"T2_traces_speed.png", "T2_traces_distance.png", "T2_traces_by_odor_speed.png",
+           "T2_traces_by_odor_distance.png", "T2_windows.png", "T2_measures.png"}
+NOTE = "6, 24 and 30 h ran only 17:41–18:46"                             # the fixture copies the real times
+
+
+def _texts(fig):
+    return [t.get_text() for t in fig.findobj(matplotlib.text.Text) if t.get_text()]
+
+
+def test_plot_writes_every_figure_without_3oct(tmp_path):
+    _analyzed(tmp_path)
+    paths = ps.plot(tmp_path / "out")
+    assert {p.name for p in paths} == T1_FIGS | T3_FIGS and len(paths) == 24
+    assert all(p.stat().st_size > 10_000 for p in paths)
+
+
+def test_plot_adds_the_t2_figures_with_3oct_and_per_only_flies(tmp_path):
+    r = _analyzed(tmp_path, with_3oct=True, oct3_per_only=True)
+    assert {p.name for p in ps.plot(tmp_path / "out")} == T1_FIGS | T3_FIGS | T2_FIGS
+    f = ps.fig_t2_windows(r["T2_tests"], r["T2_curves"])
+    notes = [s for s in _texts(f) if s.startswith("underpowered (control n = ")]
+    assert notes == ["underpowered (control n = 19 trials, 19 flies)"] * 2  # abdomen x 3-octanol #1, greyed (F4)
+    plt.close(f)
+
+
+def test_every_figure_has_a_question_title_n_and_no_t1_test_claim(tmp_path):
+    _analyzed(tmp_path, with_3oct=True, oct3_per_only=True)
+    part_n = ps.t2_n_text(pd.read_csv(tmp_path / "out" / "T2_curves.csv"))
+    assert part_n == ("abdomen n = 168 / 152 trials, 21 / 19 flies, 11 / 9 batches; "
+                      "PER n = 184 / 160 trials, 23 / 20 flies, 11 / 10 batches (trained / control)")   # F4
+    seen = set()
+    for name, fig in ps.figures(tmp_path / "out"):
+        title, sub = fig.t_header
+        assert fig.get_suptitle() == title and title.endswith("?") and "n = " in sub, name
+        if name.startswith("T2_"):
+            assert "trained vs control (batch-confounded)" in title and "tested after training" in sub, name
+            assert part_n in sub and "batches" in sub, name              # n per group and per part (B7)
+        if name.startswith("T2_traces"):
+            assert "0.1 s bins, 0.5 s running mean" in sub and "median across trials" in sub, name
+        if name.startswith("T1_") and name != "T1_design.png":
+            assert "no confirmatory test" in sub, name                    # D2
+            assert all("exploratory" in s for s in _texts(fig) if re.search(r"\bp\s*[=(:]", s)), name
+        if name.startswith(("T1_", "T3_")):
+            assert NOTE in sub, name                                     # the time-of-day mix is named (D2)
+        seen.add(name)
+        plt.close(fig)
+    assert seen == T1_FIGS | T3_FIGS | T2_FIGS
+
+
+def test_measure_figure_has_a_set_by_view_grid_shared_y_and_greyed_levels(tmp_path):
+    r = _analyzed(tmp_path)
+    fig = ps.fig_measure(r["T1_levels"], r["T1_sessions"], r["T1_trend_tests"], "pre_frac_moving",
+                         {"day_window": True, "all_hours": True}, note=NOTE)
+    assert min(t.get_fontsize() for t in fig.findobj(matplotlib.text.Text) if t.get_text()) >= 9
+    assert len(fig.axes) == 6 and len({a.get_ylim() for a in fig.axes}) == 1
+    firsts = [a.get_title(loc="left").splitlines()[0] for a in fig.axes]
+    assert firsts == [f"{ps.SET_TITLE[s]} · {v}" for s in sv.SETS for v in ("day window", "all hours")]   # D1
+    assert any("underpowered (n = 7 flies, 49 trials)" in s for s in _texts(fig))
+    plt.close(fig)
+
+
+def test_summary_figure_names_each_sets_n_in_each_view(tmp_path):
+    r = _analyzed(tmp_path)
+    counts = pd.read_csv(tmp_path / "out" / "T1_level_counts.csv")
+    n = counts.groupby(["view", "set"])[["n_trials", "n_flies"]].sum()   # a fly belongs to one level
+    assert n.loc[("all_hours", "pre")].tolist() == [672, 96] and n.loc[("day_window", "pooled")].tolist() == [686, 49]
+    fig = ps.fig_summary(r["T1_trend_tests"], counts, {"day_window": True, "all_hours": True}, note=NOTE)
+    titles = [a.get_title(loc="left") for a in fig.axes]
+    assert [s.splitlines()[0] for s in titles] == ["day window", "all hours"]
+    for title, view in zip(titles, ("day_window", "all_hours")):
+        for s in sv.SETS:                                                 # D1: every set's n in every view
+            t, f = (int(x) for x in n.loc[(view, s)])
+            assert f"{ps.SET_TITLE[s]}: {st.n_text(t, f)}" in title, (view, s)
+    plt.close(fig)
+
+
+def test_placement_figure_tells_the_sensitivity_sets_apart_without_colour(tmp_path):
+    r = _analyzed(tmp_path)
+    f = ps.fig_placement(r["T3_placement"], r["T3_odor_set"], note=NOTE)
+    leg = f.legends[0]
+    rows = {t.get_text(): h for t, h in zip(leg.get_texts(), leg.legend_handles)}
+    sens = {lab: h for lab, h in rows.items() if lab.startswith("Sensitivity")}
+    assert len(sens) == 3 and len({h.get_marker() for h in sens.values()}) == 3     # marker and label (D1)
+    assert all(any(cd.SENSITIVITY_SET_LABELS[s] in lab for lab in sens) for s in sv.SETS)
+    assert any("(IAA twice)" in lab for lab in rows)                    # odor composition named (§4.1)
+    plt.close(f)
+
+
+def test_by_odor_figure_gives_every_cell_its_n_in_every_panel(tmp_path):
+    pl = _analyzed(tmp_path)["T3_placement"]
+    for m in sv.T3_MEASURES:                                              # every T3_by_odor_<measure>.png
+        f = ps.fig_placement_by_odor(pl, m, note=NOTE)
+        blocks = {a.get_title(loc="left"): "\n".join(t.get_text() for t in a.texts)
+                  for a in f.axes if a.get_title(loc="left")}
+        assert set(blocks) == {cd.ODOR_LABELS[o] for o in SERIES_ODORS} | {"all odors"}, m
+        for odor, cells in pl[pl["measure"] == m].groupby("odor"):        # B5: each panel's own n, cell by cell
+            block = blocks["all odors" if odor == "all" else cd.ODOR_LABELS[odor]]
+            for name, t, fl in cells[["name", "n_trials", "n_flies"]].itertuples(index=False):
+                assert f"{ps.CELL_SHORT[name]} {int(t)}/{int(fl)}" in block, (m, odor, name)
+        if m == sv.PRIMARY_MEASURE:                                       # not the all-odor n
+            assert "Odor10sP 32/16" in blocks["IAA"] and "Odor10sP 128/16" in blocks["all odors"]
+        assert "n = " not in " ".join(t.get_text() for t in f.legends[0].get_texts()), m
+        plt.close(f)
+
+
+def test_header_note_and_group_colours(tmp_path):
+    fig = plt.figure()
+    with pytest.raises(ValueError, match="question"):
+        ps._header(fig, "Starvation and movement", "n = 4 trials, 2 flies")
+    with pytest.raises(ValueError, match="n = "):
+        ps._header(fig, "Does it change?", "pooled means")
+    ps._header(fig, "Does it change?", "pooled means; n = 4 trials, 2 flies")
+    assert fig.t_header == ("Does it change?", "pooled means; n = 4 trials, 2 flies")
+    assert fig.get_suptitle() == "Does it change?"
+    plt.close(fig)
+    removal = sv.day_window_removal(make_roster())
+    assert ps.time_of_day_note(removal) == NOTE
+    assert ps.time_of_day_note(removal.assign(n_flies_day=removal["n_flies_all"])) == ""
+    assert {ps.group_color(f"sensitivity_{s}") for s in sv.SETS} == {st.GROUP["sensitivity"]}
+    assert ps.group_color("odor10sp_control") == st.GROUP["odor10sp"]
+    with pytest.raises(KeyError):
+        ps.group_color("series")
+
+
+def test_t2_trace_figure_puts_per_on_a_twin_axis(tmp_path):
+    r = _analyzed(tmp_path, with_3oct=True)
+    f = ps.fig_t2_traces(r["T2_curves"], "abd_speed", by_odor=False)
+    assert len(f.axes) == 4                                               # trained, control and their PER twins
+    assert any("PER" in a.get_ylabel() for a in f.axes)
+    plt.close(f)

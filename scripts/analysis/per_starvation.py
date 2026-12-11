@@ -5,8 +5,6 @@ Hand-run.
     PYTHONPATH=src <yolo-env python> scripts/analysis/per_starvation.py {score-july,build,analyze,plot,all} \
         [--workers 4] [--allow-day-window-only]
 
-(``plot`` is added by a later task; this file has ``score-july``, ``build``, ``analyze`` and ``all``.)
-
 Inputs (read only): the data layer ``_data/coupling_*`` (``coupling_data``), the wide parquets, the live
 ``model_predictions.csv``, ``flagged-flys-truth.csv``, ``3Oct-July/_data/{roster,model_predictions_3oct_july}.csv``
 and the raw folders (through ``tuck_data.load_roster``).
@@ -21,7 +19,8 @@ and the raw folders (through ``tuck_data.load_roster``).
 * ``analyze``: checkpointed cells under ``_data/T_cells/`` (a re-run continues) -> ``T1_{levels,sessions,trend_tests,
   primary,calibration}.csv``, ``T3_{odor_set,placement}.csv``, with 3Oct rows ``T2_{tests,curves}.csv``, and
   ``T_run_meta.json``. T1 has no confirmatory test (D2): every p is exploratory, Holm within its family.
-* ``all``: ``build`` then ``analyze``.
+* ``plot``: the figures (24 without 3Oct, 30 with) from the analyze CSVs; every header is a question with its n.
+* ``all``: ``build``, ``analyze``, then ``plot``.
 
 Exit codes: 0 ok; 2 no ``iaa_starve_series`` in the data layer; 3 the layer holds only day-window series rows
 (rerun with ``--allow-day-window-only`` to continue without the all-hours view); 4 scoring checks failed; 5 the
@@ -38,9 +37,12 @@ import hashlib
 import json
 import multiprocessing as mp
 import os
+import re
 import subprocess
 import sys
+import textwrap
 import zlib
+from collections.abc import Iterator
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -49,10 +51,15 @@ for _p in (_REPO, _REPO / "src"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
+import matplotlib  # noqa: E402
+import matplotlib.patches  # noqa: E402
+import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
+from matplotlib.lines import Line2D  # noqa: E402
 
 from per_analysis import coupling_data as cd  # noqa: E402
+from per_analysis import fig_style as st  # noqa: E402
 from per_analysis import fly_stats as fs  # noqa: E402
 from per_analysis import july_scores as js  # noqa: E402
 from per_analysis import starvation as sv  # noqa: E402
@@ -586,6 +593,643 @@ def _t2_curves(oct3: pd.DataFrame, traces: dict[str, np.ndarray]) -> pd.DataFram
     return pd.concat(rows, ignore_index=True)
 
 
+# --- figures (plot) ----------------------------------------------------------------------------------------
+SET_MARKER = {"pre": "^", "post": "s", "pooled": "D"}
+SET_TITLE = {s: cd.SENSITIVITY_SET_LABELS[s].removeprefix("Sensitivity, ") for s in sv.SETS}
+PLACED_MARKER = {"odor10sp": "o", "odor10sp_control": "o", "3oct_july": "P"} | {
+    f"sensitivity_{s}": SET_MARKER[s] for s in sv.SETS}
+CELL_SHORT = ({f"{h} h": f"{h} h" for h in sv.LEVELS}
+              | {"odor10sp": "Odor10sP", "odor10sp_control": "Odor10sP control", "3oct_july": "3Oct July"}
+              | {f"sensitivity_{s}": f"Sensitivity {s}" for s in sv.SETS})
+# Sideways shifts (hours) so markers placed at the same hour do not sit on top of each other.
+DODGE = {"odor10sp": -1.2, "odor10sp_control": 1.2, "sensitivity_pre": -1.5, "sensitivity_post": 1.5,
+         "sensitivity_pooled": 3.0, "3oct_july": 0.0}
+SIGNAL_LABEL = {"abd_speed": "abdomen speed (deg/s)", "abd_dist": "abdomen tip distance (eye widths)",
+                "per_eu": "proboscis distance (eye widths)"}
+FONT = st.FONT_MIN
+_N_FORMAT = "n = {t} trials, {f} flies"
+
+
+def group_color(name: str) -> str:
+    if name in ("odor10sp", "odor10sp_control"):
+        return st.GROUP["odor10sp"]
+    if name == "sensitivity" or name.startswith("sensitivity_"):
+        return st.GROUP["sensitivity"]
+    if name in ("3oct_july", "trained", "control"):
+        return st.GROUP[name]
+    raise KeyError(name)
+
+
+def _join_and(items: list[str]) -> str:
+    return items[0] if len(items) == 1 else ", ".join(items[:-1]) + " and " + items[-1]
+
+
+def time_of_day_note(removal: pd.DataFrame) -> str:
+    """The levels that only ran outside the day window and when, from the data (D2); '' when there are none."""
+    ev = removal[(removal["n_flies_day"] == 0) & (removal["n_flies_all"] > 0)].sort_values("level")
+    if ev.empty:
+        return ""
+    times = sorted(t for s in ev["sessions"].astype(str) for t in re.findall(r"\b\d{2}:\d{2}\b", s))
+    levels = _join_and([str(int(v)) for v in ev["level"]])
+    if not times:
+        return f"{levels} h ran only outside the day window"
+    return f"{levels} h ran only {times[0]}–{times[-1]}"
+
+
+def _header(fig, title: str, subtitle: str) -> None:
+    if not title.endswith("?"):
+        raise ValueError("title must be a question (end with '?'): " + title)
+    if "n = " not in subtitle:
+        raise ValueError("subtitle must give n = <trials>, <flies>: " + subtitle)
+    st.figure_header(fig, title, subtitle)
+    fig.t_header = (title, subtitle)
+
+
+def cell_n_text(rows: pd.DataFrame, *, width: int = 44) -> str:
+    """The n block of one T3 panel: series levels by hours, then the placed groups, ``name trials/flies``."""
+    sl = rows[rows["kind"] == "series_level"].sort_values("x_hours")
+    order = {n: i for i, n in enumerate(sv.PLACED)}
+    pl = rows[rows["kind"] == "placed"]
+    pl = pl.iloc[np.argsort([order[n] for n in pl["name"]], kind="stable")] if len(pl) else pl
+    entries = [f"{CELL_SHORT[r.name]} {int(r.n_trials)}/{int(r.n_flies)}"
+               for r in pd.concat([sl, pl]).itertuples(index=False)]
+    if not entries:
+        return "n (trials/flies): none"
+    lines, cur = [], "n (trials/flies): " + entries[0]
+    for e in entries[1:]:
+        cand = f"{cur} · {e}"
+        if len(cand) <= width:
+            cur = cand
+        else:
+            lines.append(cur + " ·")
+            cur = e
+    lines.append(cur)
+    return "\n".join(lines)
+
+
+def t2_n_text(curves: pd.DataFrame) -> str:
+    c = curves[curves["odor_set"] == "all"]
+    parts = []
+    for part, sig in (("abdomen", "abd_speed"), ("PER", "per_eu")):
+        r = {g: c[(c["signal"] == sig) & (c["group"] == g)].iloc[0] for g in ("trained", "control")}
+        t, k = r["trained"], r["control"]
+        parts.append(f"{part} n = {int(t.n_trials)} / {int(k.n_trials)} trials, {int(t.n_flies)} / {int(k.n_flies)} "
+                     f"flies, {int(t.n_batches)} / {int(k.n_batches)} batches")
+    return "; ".join(parts) + " (trained / control)"
+
+
+# -- drawing helpers
+def _point(ax, x, mean, lo, hi, *, color, marker="o", hollow=False, ms=7, powered=True, zorder=3, edge=None):
+    c = color if powered else st.TEXT2
+    kw = dict(marker=marker, ms=ms, color=c, mec=(edge if edge and powered else c), mfc="white" if hollow else c, ls="none", lw=1.2, zorder=zorder)
+    if powered and np.isfinite(lo) and np.isfinite(hi):
+        ax.errorbar([x], [mean], yerr=[[max(mean - lo, 0.0)], [max(hi - mean, 0.0)]], capsize=2.5, **kw)
+    else:
+        ax.plot([x], [mean], **kw)
+
+
+def _ylim(vals, k: int = 0) -> tuple[float, float]:
+    """Shared y-limits with headroom; the lower ``k`` label rows of underpowered notes sit under the data."""
+    v = np.asarray([x for x in vals if np.isfinite(x)], dtype=float)
+    if not len(v):
+        return 0.0, 1.0
+    lo, hi = float(v.min()), float(v.max())
+    span = (hi - lo) or max(abs(hi), 1.0) * 0.1
+    f = 0.08 if k == 0 else 0.06 * k + 0.08
+    total = span / (1.0 - f - 0.08)
+    return lo - f * total, hi + 0.08 * total
+
+
+def _underpowered_notes(ax, cells) -> None:
+    """One ``<cell>: underpowered (n = f flies, t trials)`` line per cell, stacked along the bottom of the axes."""
+    for i, (_x, name, nf, nt) in enumerate(sorted(cells, key=lambda c: c[0])):
+        ax.text(0.99, 0.02 + 0.055 * i, f"{name}: underpowered (n = {int(nf)} flies, {int(nt)} trials)",
+                transform=ax.transAxes, ha="right", va="bottom", fontsize=FONT, color=st.TEXT2)
+
+
+def _label_hours(ax, bottom: bool) -> None:
+    ax.set_xlim(-3, 33)
+    ax.set_xticks(list(sv.LEVELS))
+    if bottom:
+        ax.set_xlabel("hours starved (h)", fontsize=FONT)
+
+
+def _wrap(s: str, width: int) -> str:
+    return textwrap.fill(s, width)
+
+
+def _tests_row(tests: pd.DataFrame, view: str, s: str, measure: str, stratified: bool):
+    m = ((tests["view"] == view) & (tests["set"] == s) & (tests["measure"] == measure)
+         & (tests["stratified"].astype(bool) == stratified))
+    return tests[m].iloc[0] if m.any() else None
+
+
+def _view_n(counts: pd.DataFrame) -> pd.DataFrame:
+    """Trials and flies per (view, set) summed over the levels: a fly belongs to one level (D1)."""
+    return counts.groupby(["view", "set"])[["n_trials", "n_flies"]].sum()
+
+
+def _pooled_n(levels: pd.DataFrame, measure: str, views: dict[str, bool]) -> tuple[str, str]:
+    view = "all_hours" if views.get("all_hours") else "day_window"
+    d = levels[(levels["view"] == view) & (levels["set"] == "pooled") & (levels["measure"] == measure)]
+    return view, _N_FORMAT.format(t=int(d["n_trials"].sum()), f=int(d["n_flies"].sum()))
+
+
+# -- T1
+def fig_design(units: pd.DataFrame, removal: pd.DataFrame):
+    note = time_of_day_note(removal)
+    u = units.copy()
+    u["d"] = pd.to_datetime(u["date"])
+    u["h"] = [int(a) + int(b) / 60 for a, b in (s.split(":") for s in u["first_pretest"].astype(str))]
+    u = u.sort_values(["d", "h"]).reset_index(drop=True)          # one slot per session, in recording order
+    start, end = sv.day_window()
+    fig = plt.figure(figsize=(17, 9))
+    gs = fig.add_gridspec(1, 2, width_ratios=[3.0, 1.3], left=0.06, right=0.99, top=0.82, bottom=0.12, wspace=0.06)
+    ax = fig.add_subplot(gs[0])
+    hh = lambda s: int(s[:2]) + int(s[3:]) / 60  # noqa: E731
+    ax.axhspan(hh(start), hh(end), color=st.ODOR_SHADE, lw=0, zorder=0)
+    for i, r in enumerate(u.itertuples(index=False)):
+        inside = bool(r.in_window)
+        ax.plot([i], [r.h], marker="o", ms=8, color=st.TEXT, mfc=st.TEXT if inside else "white", ls="none", zorder=3)
+        ax.annotate(f"{int(r.level)} h \u00b7 {int(r.n_flies)} flies", (i, r.h), xytext=(0, 8),
+                    textcoords="offset points", rotation=90, ha="center", va="bottom", fontsize=FONT, color=st.TEXT)
+    ax.set_xlim(-0.7, len(u) - 0.3)
+    ax.set_ylim(21.5, 5.5)
+    ax.set_xticks(range(len(u)))
+    ax.set_xticklabels([f"{d.strftime('%b')} {d.day}" for d in u["d"]], rotation=90, fontsize=FONT)
+    ax.set_ylabel("first pre-test start (clock time, h)", fontsize=FONT)
+    ax.set_xlabel("recording date (one slot per session, in recording order)", fontsize=FONT)
+    st.style_axes(ax)
+    ax.legend([Line2D([], [], marker="o", color=st.TEXT, ls="none"),
+               Line2D([], [], marker="o", color=st.TEXT, mfc="white", ls="none"),
+               matplotlib.patches.Patch(color=st.ODOR_SHADE)],
+              ["session inside the day window", "session outside the day window", f"day window {start}\u2013{end}"],
+              loc="lower left", bbox_to_anchor=(0.0, 1.0), ncol=3, frameon=False, fontsize=FONT)
+    tab = fig.add_subplot(gs[1])
+    tab.axis("off")
+    rm = removal.sort_values("level")
+    cells = [[f"{int(r.level)} h", str(int(r.n_flies_all)), str(int(r.n_flies_day)), f"{r.pct_removed:.0f} %"]
+             for r in rm.itertuples(index=False)]
+    t = tab.table(cellText=cells, colLabels=["level", "flies, all", "flies, day", "removed"], loc="upper center",
+                  cellLoc="center")
+    t.auto_set_font_size(False)
+    t.set_fontsize(FONT)
+    t.scale(1.0, 1.9)
+    tab.set_title("flies per level: all hours vs the day window", loc="left", fontsize=FONT)
+    dwin = u[u["in_window"].astype(bool)].groupby("date")["level"].nunique()
+    mixed = [pd.Timestamp(d).strftime("%b ") + str(pd.Timestamp(d).day) for d in dwin[dwin > 1].index]
+    mix = (f"only {_join_and(mixed)} mix{'es' if len(mixed) == 1 else ''} levels inside the day window"
+           if mixed else "no date mixes levels inside the day window")
+    sub = (f"each marker is one session; filled = inside the day window ({start}\u2013{end}), hollow = outside; "
+           f"{note + '; ' if note else ''}{mix}; n = {int(u['n_flies'].sum())} flies, {len(u)} sessions")
+    _header(fig, "When was each starvation level recorded?", sub)
+    return fig
+
+
+def fig_measure(levels, sessions, tests, measure, views, *, note):
+    info = sv.MEASURE_INFO[measure]
+    lv = levels[levels["measure"] == measure]
+    ss = sessions[sessions["measure"] == measure]
+    fig, axes = plt.subplots(3, 2, figsize=(16, 13.5), sharex=True, sharey=True)
+    weak = lv[~lv["powered"].astype(bool)]
+    k = int(weak.groupby(["view", "set"]).size().max()) if len(weak) else 0
+    ylo, yhi = _ylim(list(lv[["mean", "lo", "hi"]].to_numpy().ravel()) + list(ss["mean"]), k)
+    for i, s in enumerate(sv.SETS):
+        for j, v in enumerate(sv.VIEWS):
+            ax = axes[i, j]
+            st.style_axes(ax)
+            ax.set_ylim(ylo, yhi)
+            _label_hours(ax, bottom=i == 2)
+            head = f"{SET_TITLE[s]} · {v.replace('_', ' ')}"
+            if not views.get(v):
+                ax.set_title(head, loc="left", fontsize=FONT)
+                ax.text(0.5, 0.5, "all-hours rows not in the data layer", transform=ax.transAxes, ha="center",
+                        va="center", fontsize=FONT, color=st.TEXT2)
+                continue
+            for r in ss[(ss["view"] == v) & (ss["set"] == s)].itertuples(index=False):
+                ax.hlines(r.mean, r.level - 0.8, r.level + 0.8, color=st.TEXT2, lw=1.0,
+                          ls="-" if r.in_window else ":", zorder=2)
+            d = lv[(lv["view"] == v) & (lv["set"] == s)].sort_values("level")
+            weak = []
+            for r in d.itertuples(index=False):
+                _point(ax, r.level, r.mean, r.lo, r.hi, color=st.TEXT, powered=bool(r.powered))
+                if not r.powered:
+                    weak.append((r.level, f"{int(r.level)} h", r.n_flies, r.n_trials))
+            _underpowered_notes(ax, weak)
+            a = _tests_row(tests, v, s, measure, True)
+            b = _tests_row(tests, v, s, measure, False)
+            lines = [head]
+            if a is not None:
+                how = "exact" if bool(a["exact"]) else "Monte Carlo"
+                lines.append(f"ρ = {a['rho']:.2f} (95 % CI {a['rho_lo']:.2f} to {a['rho_hi']:.2f}); "
+                             + st.n_text(int(a["n_trials"]), int(a["n_flies"])))
+                lines.append(f"exploratory p: within date {a['p']:.2f} ({how} over {int(a['n_distinct'])} assignments, "
+                             f"smallest possible {a['p_min']:.3g})"
+                             + (f"; sessions pooled {b['p']:.2f}" if b is not None else ""))
+            ax.set_title("\n".join(lines), loc="left", fontsize=FONT)
+    for ax in axes[:, 0]:
+        ax.set_ylabel(_wrap(f"{info.label} ({info.unit})", 34), fontsize=FONT)
+    fig.subplots_adjust(top=0.855, bottom=0.075, left=0.08, right=0.99, hspace=0.62, wspace=0.06)
+    fig.legend([Line2D([], [], marker="o", color=st.TEXT), Line2D([], [], color=st.TEXT2, lw=1.0),
+                Line2D([], [], color=st.TEXT2, lw=1.0, ls=":"), Line2D([], [], marker="o", color=st.TEXT2, ls="none")],
+               ["pooled level mean, 95 % CI (flies resampled)", "session mean, day window",
+                "session mean, evening", "underpowered level (no CI)"],
+               loc="lower center", ncol=4, frameon=False, fontsize=FONT, bbox_to_anchor=(0.5, 0.0))
+    view, pooled = _pooled_n(levels, measure, views)
+    sub = ("points = pooled trial means with fly-bootstrap 95 % CI; ticks = session means (solid day window, dotted "
+           "evening); greyed = underpowered; descriptive, no confirmatory test (every p exploratory); Pre-exposure = "
+           "before any IAA exposure, Post-exposure = after 6 IAA exposures; "
+           + (f"{note} (all-hours column); " if note else "")
+           + f"{view.replace('_', ' ')} pooled {pooled} in total")
+    _header(fig, f"Does {info.noun} change with hours starved?", sub)
+    return fig
+
+
+def fig_summary(tests, counts, views, *, note):
+    n = _view_n(counts)
+    rows = {(v, s, m): _tests_row(tests, v, s, m, True) for v in sv.VIEWS if views.get(v) for s in sv.SETS
+            for m in sv.MEASURES}
+    fig, axes = plt.subplots(1, 2, figsize=(16, 10.5))
+    off = dict(zip(sv.SETS, (-0.25, 0.0, 0.25)))
+    labels = [_wrap(sv.MEASURE_INFO[m].label, 36) for m in sv.MEASURES]
+    for ax, v in zip(axes, sv.VIEWS):
+        st.style_axes(ax)
+        ax.set_xlim(-1, 1)
+        ax.set_ylim(len(sv.MEASURES) - 0.4, -0.6)
+        ax.set_yticks(range(len(sv.MEASURES)))
+        ax.set_yticklabels(labels if v == sv.VIEWS[0] else [], fontsize=FONT)
+        lines = [v.replace("_", " ")]
+        lines += [f"{SET_TITLE[s]}: " + (st.n_text(int(n.loc[(v, s), "n_trials"]), int(n.loc[(v, s), "n_flies"]))
+                                         if (v, s) in n.index else "n = 0 trials, 0 flies") for s in sv.SETS]
+        ax.set_title("\n".join(lines), loc="left", fontsize=FONT)
+        if not views.get(v):
+            ax.text(0.5, 0.5, "all-hours rows not in the data layer", transform=ax.transAxes, ha="center",
+                    va="center", fontsize=FONT, color=st.TEXT2)
+            continue
+        ax.axvline(0, color=st.NULL, lw=1.0, zorder=1)
+        for i, m in enumerate(sv.MEASURES):
+            for s in sv.SETS:
+                r = rows[(v, s, m)]
+                if r is None or not np.isfinite(r["rho"]):
+                    continue
+                y = i + off[s]
+                ax.plot([r["rho_lo"], r["rho_hi"]], [y, y], color=st.TEXT, lw=1.2, zorder=2)
+                ax.plot([r["rho"]], [y], marker=SET_MARKER[s], ms=6.5, color=st.TEXT, ls="none", zorder=3)
+        ax.set_xlabel("Spearman ρ of trial values with hours starved", fontsize=FONT)
+    fig.subplots_adjust(top=0.80, bottom=0.09, left=0.19, right=0.99, wspace=0.07)
+    fig.legend([Line2D([], [], marker=SET_MARKER[s], color=st.TEXT, ms=6.5, lw=1.2) for s in sv.SETS],
+               [SET_TITLE[s] for s in sv.SETS], loc="lower center", ncol=3, frameon=False, fontsize=FONT,
+               bbox_to_anchor=(0.5, 0.0))
+    v = "all_hours" if views.get("all_hours") else "day_window"
+    tot = n.loc[(v, "pooled")]
+    sub = ("Spearman ρ of trial values with hours starved; CI from flies resampled within each level, ignoring "
+           "session and date clustering; descriptive, no confirmatory test; "
+           + (f"{note}; " if note else "")
+           + "each set's n per view is in the panel titles, each ρ uses the trials where its measure is defined; "
+           + f"{v.replace('_', ' ')} pooled total {st.n_text(int(tot['n_trials']), int(tot['n_flies']))}")
+    _header(fig, "Which behaviours change with hours starved in the October series?", sub)
+    return fig
+
+
+# -- T3
+def _series_n(pl: pd.DataFrame) -> str:
+    s = pl[(pl["kind"] == "series_level") & (pl["odor"] == "all") & (pl["measure"] == sv.PRIMARY_MEASURE)]
+    return st.n_text(int(s["n_trials"].sum()), int(s["n_flies"].sum()))
+
+
+def _draw_placement(ax, rows: pd.DataFrame, *, label_weak: bool) -> list:
+    """The series levels and the placed groups of one panel; returns the underpowered cells."""
+    weak = []
+    sl = rows[rows["kind"] == "series_level"].sort_values("x_hours")
+    ax.plot(sl["x_hours"], sl["mean"], color=st.TEXT2, lw=0.8, zorder=1)
+    for r in sl.itertuples(index=False):
+        _point(ax, r.x_hours, r.mean, r.lo, r.hi, color=st.TEXT, powered=bool(r.powered), ms=6)
+        if r.name in ("24 h", "30 h"):
+            ax.annotate(r.name, (r.x_hours, r.mean), xytext=(0, -9), textcoords="offset points", ha="center",
+                        va="top", fontsize=FONT, color=st.TEXT2)
+        if not r.powered:
+            weak.append((r.x_hours, CELL_SHORT[r.name], r.n_flies, r.n_trials))
+    for r in rows[rows["kind"] == "placed"].itertuples(index=False):
+        x = r.x_hours + DODGE.get(r.name, 0.0)
+        _point(ax, x, r.mean, r.lo, r.hi, color=group_color(r.name), marker=PLACED_MARKER[r.name],
+               hollow=r.name == "odor10sp_control", powered=bool(r.powered), ms=7, zorder=4)
+        if not r.powered:
+            weak.append((x, CELL_SHORT[r.name], r.n_flies, r.n_trials))
+    if label_weak:
+        _underpowered_notes(ax, weak)
+    return weak
+
+
+def _legend_top(fig) -> float:
+    """Top of the legend: under the 3-line subtitle (in inches, so it holds for any figure height)."""
+    return 0.945 - 0.6 / fig.get_figheight()
+
+
+def _placement_legend(fig, pl: pd.DataFrame, *, with_n: bool, top: float) -> int:
+    a = pl[(pl["odor"] == "all") & (pl["measure"] == sv.PRIMARY_MEASURE)]
+    handles = [Line2D([], [], marker="o", color=st.TEXT, ms=6, lw=0.8)]
+    labels = ["October series, 1–30 h (post-test, shared odors)"]
+    for name in sv.PLACED:
+        r = a[(a["kind"] == "placed") & (a["name"] == name)]
+        if r.empty:
+            continue
+        r = r.iloc[0]
+        c = group_color(name)
+        handles.append(Line2D([], [], marker=PLACED_MARKER[name], color=c, mfc="white" if name == "odor10sp_control"
+                              else c, ms=7, ls="none"))
+        labels.append(f"{r['label']} · {r['composition']}"
+                      + (f" · {st.n_text(int(r['n_trials']), int(r['n_flies']))}" if with_n else ""))
+    fig.legend(handles, labels, loc="upper left", bbox_to_anchor=(0.01, top), ncol=1, frameon=False, fontsize=FONT)
+    return len(labels)
+
+
+def _t3_sub(pl: pd.DataFrame, note: str, *, by_odor: bool) -> str:
+    view = str(pl["view"].iloc[0]).replace("_", " ") if "view" in pl else "all hours"
+    ser = _series_n(pl)
+    has3 = bool((pl["name"] == "3oct_july").any())
+    tested = "Odor10sP and 3Oct July were" if has3 else "Odor10sP was"
+    base = ("pooled means with fly-bootstrap 95 % CI; first 10 s of odor; "
+            + ("odor is a stratum (each group vs 24 h, odor by odor; all odors pools trials); each panel "
+               "lists its n (trials/flies)" if by_odor else
+               "the shared odors pooled (one odor at a time: T3_by_odor_*); markers at one hour are nudged sideways")
+            + f"; reference = series post-test, {view}"
+            + (f", {note}" if note else "")
+            + "; descriptive, no tests; "
+            + f"{tested} tested after training, so Pre-exposure is starved-after-training vs unstarved-naive; "
+            + "series "
+            + (f"{ser} over all shared odors" if by_odor else ser))
+    return base
+
+
+def _t3_title(pl: pd.DataFrame, by_odor: bool, measure: str | None = None) -> str:
+    who = "Odor10sP (Dec)" + (" and 3Oct July" if (pl["name"] == "3oct_july").any() else "")
+    if by_odor:
+        return f"Odor by odor, where do the starved cohorts sit on the October scale for {sv.MEASURE_INFO[measure].noun}?"
+    return f"Where do {who} flies sit on the October starvation scale?"
+
+
+def fig_placement(placement, odor_table, *, note):
+    a = placement[placement["odor"] == "all"]
+    ms = [m for m in sv.T3_MEASURES if (a["measure"] == m).any()]
+    ncol = 2
+    nrow = -(-len(ms) // ncol)
+    fig, axes = plt.subplots(nrow, ncol, figsize=(17, 3.6 * nrow + 4.0), squeeze=False)
+    for ax, m in zip(axes.ravel(), ms):
+        st.style_axes(ax)
+        rows = a[a["measure"] == m]
+        _draw_placement(ax, rows, label_weak=False)
+        ax.set_title(sv.MEASURE_INFO[m].label, loc="left", fontsize=FONT)
+        ax.set_ylabel(sv.MEASURE_INFO[m].unit, fontsize=FONT)
+        _label_hours(ax, bottom=True)
+        lo, hi = _ylim(list(rows[["mean", "lo", "hi"]].to_numpy().ravel()))
+        ax.set_ylim(lo, hi)
+    for ax in axes.ravel()[len(ms):]:
+        ax.set_visible(False)
+    top = _legend_top(fig)
+    n_leg = _placement_legend(fig, placement, with_n=True, top=top)
+    fig.subplots_adjust(top=top - (0.19 * n_leg + 0.25) / fig.get_figheight(), bottom=0.07, left=0.06, right=0.99,
+                        hspace=0.5, wspace=0.12)
+    _header(fig, _t3_title(placement, False), _t3_sub(placement, note, by_odor=False))
+    return fig
+
+
+def fig_placement_by_odor(placement, measure, *, note):
+    pl = placement[placement["measure"] == measure]
+    odors = [o for o in cd.ODOR_LABELS if (pl["odor"] == o).any()]
+    panels = odors + ["all"]
+    ncol = 4
+    nrow = -(-len(panels) // ncol)
+    fig, axes = plt.subplots(nrow, ncol, figsize=(18, 4.9 * nrow + 4.0), sharey=True, squeeze=False)
+    weak = {o: pl[(pl["odor"] == o) & ~pl["powered"].astype(bool)].shape[0] for o in panels}
+    ylo, yhi = _ylim(list(pl[["mean", "lo", "hi"]].to_numpy().ravel()), max(weak.values()))
+    for ax, o in zip(axes.ravel(), panels):
+        st.style_axes(ax)
+        rows = pl[pl["odor"] == o]
+        _draw_placement(ax, rows, label_weak=True)
+        ax.set_title("all odors" if o == "all" else cd.ODOR_LABELS[o], loc="left", fontsize=FONT)
+        ax.set_ylim(ylo, yhi)
+        _label_hours(ax, bottom=True)
+        ax.text(0.0, -0.2, cell_n_text(rows), transform=ax.transAxes, ha="left", va="top", fontsize=FONT,
+                color=st.TEXT)
+    for ax in axes[:, 0]:
+        ax.set_ylabel(sv.MEASURE_INFO[measure].unit, fontsize=FONT)
+    for ax in axes.ravel()[len(panels):]:
+        ax.set_visible(False)
+    top = _legend_top(fig)
+    n_leg = _placement_legend(fig, placement[placement["measure"] == sv.PRIMARY_MEASURE], with_n=False, top=top)
+    fig.subplots_adjust(top=top - (0.19 * n_leg + 0.25) / fig.get_figheight(), bottom=0.05, left=0.05, right=0.99,
+                        hspace=0.75, wspace=0.08)
+    _header(fig, _t3_title(placement, True, measure), _t3_sub(placement, note, by_odor=True))
+    return fig
+
+
+# -- T2
+def _t2_part_n(curves: pd.DataFrame, signal: str, odor_set: str, group: str) -> str:
+    r = curves[(curves["signal"] == signal) & (curves["odor_set"] == odor_set) & (curves["group"] == group)]
+    if r.empty:
+        return "n = 0"
+    r = r.iloc[0]
+    return f"n = {int(r.n_trials)} trials, {int(r.n_flies)} flies, {int(r.n_batches)} batches"
+
+
+def fig_t2_traces(curves, signal, by_odor):
+    sets = (["all"] if not by_odor else [s for s in dict.fromkeys(curves["odor_set"]) if s != "all"])
+    groups = ("trained", "control")
+    sig_lab = SIGNAL_LABEL[signal]
+    fig, axes = plt.subplots(len(sets), 2, figsize=(14, 8.0 if not by_odor else 3.3 * len(sets) + 2.5),
+                             squeeze=False)
+    a_all = curves[curves["signal"] == signal]
+    p_all = curves[curves["signal"] == "per_eu"]
+    if not by_odor:
+        a_all, p_all = a_all[a_all["odor_set"] == "all"], p_all[p_all["odor_set"] == "all"]
+    else:
+        a_all, p_all = a_all[a_all["odor_set"] != "all"], p_all[p_all["odor_set"] != "all"]
+    alo, ahi = _ylim(list(a_all["value"]))
+    plo, phi = _ylim(list(p_all["value"]))
+    for i, s in enumerate(sets):
+        for j, g in enumerate(groups):
+            ax = axes[i, j]
+            a = curves[(curves["signal"] == signal) & (curves["odor_set"] == s) & (curves["group"] == g)]
+            p = curves[(curves["signal"] == "per_eu") & (curves["odor_set"] == s) & (curves["group"] == g)]
+            if a.empty or p.empty:
+                ax.set_visible(False)
+                continue
+            tw = st.twin_per_abdomen(ax, a["t_s"].to_numpy(), a["value"].to_numpy(),
+                                     np.interp(a["t_s"], p["t_s"], p["value"]),
+                                     abd_label=f"{sig_lab.replace('abdomen ', '')}, median" if by_odor
+                                     else f"{sig_lab}, median across trials",
+                                     per_label="PER (eye widths), mean" if by_odor
+                                     else f"PER, {SIGNAL_LABEL['per_eu']}, mean across trials")
+            st.shade_odor(ax, 30)
+            ax.set_ylim(alo, ahi)
+            tw.set_ylim(plo, phi)
+            ax.set_xlabel("time from odor onset (s)", fontsize=FONT)
+            ax.yaxis.label.set_size(FONT)
+            tw.yaxis.label.set_size(FONT)
+            head = g if not by_odor else f"{_odor_label(s)}: {g}"
+            ax.set_title(f"{head}\nabdomen {_t2_part_n(curves, signal, s, g)}\nPER {_t2_part_n(curves, 'per_eu', s, g)}",
+                         loc="left", fontsize=FONT)
+    leg = next((a.get_legend() for a in axes.ravel() if a.get_visible() and a.get_legend() is not None), None)
+    if leg is not None:                                  # one legend outside every axes (spec 18.3)
+        handles, labels = leg.legend_handles, [t.get_text() for t in leg.get_texts()]
+        for a in axes.ravel():
+            if a.get_legend() is not None:
+                a.get_legend().remove()
+        fig.legend(handles, labels, loc="lower center", ncol=2, frameon=False, fontsize=FONT,
+                   bbox_to_anchor=(0.5, 0.0))
+    H = fig.get_figheight()
+    fig.subplots_adjust(top=0.945 - (1.55 if not by_odor else 1.1) / H, bottom=0.14 if not by_odor else 0.5 / H + 0.03,
+                        left=0.07,
+                        right=0.93, wspace=0.42, hspace=0.85)
+    sub = ("abdomen: median across trials; PER: mean across trials; 0.1 s bins, 0.5 s running mean; no band; tested "
+           f"after training; {t2_n_text(curves)}; tests are in T2_windows.png (batch permutation, Holm, MDD)")
+    _header(fig, "Do 3Oct July flies move the abdomen and proboscis differently, trained vs control "
+                 "(batch-confounded)?", sub)
+    return fig
+
+
+def _odor_label(s: str) -> str:
+    odor, _, k = s.partition(" #")
+    return f"{cd.ODOR_LABELS.get(odor, odor)} #{k}" if k else cd.ODOR_LABELS.get(odor, odor)
+
+
+def _weak_note(r) -> str:
+    bad = [f"{g} n = {int(r[f'n_trials_{g}'])} trials, {int(r[f'n_flies_{g}'])} flies" for g in ("trained", "control")
+           if r[f"n_trials_{g}"] < sv.MIN_TRIALS or r[f"n_flies_{g}"] < sv.MIN_FLIES]
+    return f"underpowered ({', '.join(bad)})" if bad else "underpowered"
+
+
+T2_MARKER = {"trained": "o", "control": "s"}      # shape as well as colour, so greyed cells stay readable
+
+
+def _t2_legend(fig) -> None:
+    fig.legend([Line2D([], [], marker=T2_MARKER[g], color=group_color(g), mec=st.TEXT, ms=7, ls="none")
+                for g in ("trained", "control")], ["trained", "control"], loc="lower center", ncol=2, frameon=False,
+               fontsize=FONT, bbox_to_anchor=(0.5, 0.0))
+
+
+def _test_set_label(s: str) -> str:
+    if s == "all":
+        return "all odors"
+    odor, _, k = s.partition(" #")
+    return f"{cd.ODOR_LABELS.get(odor, odor)}, presentation {k} (first test after training)"
+
+
+T2_SUB = "tested after training; "
+T2_TAIL = " (batch label permutation, batches nested in group, Holm, MDD)"
+
+
+def fig_t2_windows(tests, curves):
+    w = tests[tests["kind"] == "window"]
+    names = [x[0] for x in sv.T2_WINDOWS]
+    fig, axes = plt.subplots(len(sv.T2_SIGNALS), len(sv.T2_TEST_SETS), figsize=(15, 11), sharey="row", squeeze=False)
+    for i, sig in enumerate(sv.T2_SIGNALS):
+        rows = w[w["signal"] == sig]
+        lo, hi = _ylim(list(rows[["mean_t", "lo_t", "hi_t", "mean_c", "lo_c", "hi_c"]].to_numpy().ravel()))
+        hi = hi + 0.25 * (hi - lo)
+        for j, ts in enumerate(sv.T2_TEST_SETS):
+            ax = axes[i, j]
+            st.style_axes(ax)
+            ax.set_ylim(lo, hi)
+            d = rows[rows["test_set"] == ts].set_index("window").reindex(names)
+            for g, key, dx in (("trained", "t", -0.13), ("control", "c", 0.13)):
+                for x, (nm, r) in enumerate(d.iterrows()):
+                    _point(ax, x + dx, r[f"mean_{key}"], r[f"lo_{key}"], r[f"hi_{key}"], color=group_color(g),
+                           marker=T2_MARKER[g], edge=st.TEXT, powered=bool(r["powered"]), ms=7)
+            for x, (nm, r) in enumerate(d.iterrows()):
+                if bool(r["powered"]):
+                    ax.text(x, 0.985, f"Holm p {r['p_holm']:.2f}\nMDD {r['mdd']:.3g}", transform=ax.get_xaxis_transform(),
+                            ha="center", va="top", fontsize=FONT, color=st.TEXT)
+            if not d.empty and not bool(d["powered"].all()):
+                ax.text(0.5, 0.97, _weak_note(d.iloc[0]), transform=ax.transAxes, ha="center", va="top",
+                        fontsize=FONT, color=st.TEXT2)
+            ax.set_xticks(range(len(names)))
+            ax.set_xticklabels(names, fontsize=FONT)
+            ax.set_xlim(-0.6, len(names) - 0.4)
+            ax.set_title(f"{SIGNAL_LABEL[sig]} · {_test_set_label(ts)}", loc="left", fontsize=FONT)
+            if j == 0:
+                ax.set_ylabel(SIGNAL_LABEL[sig], fontsize=FONT)
+            if i == len(sv.T2_SIGNALS) - 1:
+                ax.set_xlabel("window (s from odor onset)", fontsize=FONT)
+    fig.subplots_adjust(top=0.84, bottom=0.09, left=0.07, right=0.99, hspace=0.42, wspace=0.06)
+    _t2_legend(fig)
+    sub = (f"pooled trial means with fly-bootstrap 95 % CI; {T2_SUB}{t2_n_text(curves)}; p from a batch-label "
+           "permutation (batches nested in group, n_distinct assignments); Holm within each signal x odor set; "
+           "MDD = minimum detectable difference")
+    _header(fig, "Do 3Oct July flies differ in each odor window, trained vs control (batch-confounded)?", sub)
+    return fig
+
+
+def fig_t2_measures(tests, curves):
+    m = tests[tests["kind"] == "measure"].set_index("measure")
+    ms = [x for x in sv.MEASURES if x in m.index]
+    ncol = 4
+    nrow = -(-len(ms) // ncol)
+    fig, axes = plt.subplots(nrow, ncol, figsize=(17, 4.2 * nrow + 2.0), squeeze=False)
+    for ax, name in zip(axes.ravel(), ms):
+        r = m.loc[name]
+        st.style_axes(ax)
+        for x, (g, key) in enumerate((("trained", "t"), ("control", "c"))):
+            _point(ax, x, r[f"mean_{key}"], r[f"lo_{key}"], r[f"hi_{key}"], color=group_color(g),
+                   marker=T2_MARKER[g], edge=st.TEXT, powered=bool(r["powered"]), ms=8)
+        ax.set_xticks([0, 1])
+        ax.set_xticklabels(["trained", "control"], fontsize=FONT)
+        ax.set_xlim(-0.6, 1.6)
+        lo, hi = _ylim([r["mean_t"], r["lo_t"], r["hi_t"], r["mean_c"], r["lo_c"], r["hi_c"]])
+        ax.set_ylim(lo, hi)
+        ax.set_ylabel(sv.MEASURE_INFO[name].unit, fontsize=FONT)
+        res = (f"p = {r['p']:.2f}, Holm {r['p_holm']:.2f}, MDD {r['mdd']:.3g}" if bool(r["powered"])
+               else _weak_note(r))
+        ax.set_title(_wrap(sv.MEASURE_INFO[name].label, 42) + "\n" + res, loc="left", fontsize=FONT)
+    for ax in axes.ravel()[len(ms):]:
+        ax.set_visible(False)
+    H = fig.get_figheight()
+    fig.subplots_adjust(top=0.90 - 0.8 / H, bottom=0.08, left=0.05, right=0.99, hspace=0.62, wspace=0.28)
+    _t2_legend(fig)
+    sub = ("pooled trial means with fly-bootstrap 95 % CI; all odors; tested after training; "
+           f"{t2_n_text(curves)}; p from a batch-label permutation, Holm across the 11 measures, MDD")
+    _header(fig, "Do 3Oct July flies differ in rest, pre-odor activity and odor responses, trained vs control "
+                 "(batch-confounded)?", sub)
+    return fig
+
+
+def figures(out_dir: Path) -> Iterator[tuple[str, "matplotlib.figure.Figure"]]:
+    """Every figure whose input CSVs exist in ``out_dir`` (24 without 3Oct, 30 with)."""
+    matplotlib.use("Agg")
+    out_dir = Path(out_dir)
+
+    def rd(name: str) -> pd.DataFrame:
+        return pd.read_csv(out_dir / name)
+
+    levels, sessions, tests = rd("T1_levels.csv"), rd("T1_sessions.csv"), rd("T1_trend_tests.csv")
+    counts, units, removal = rd("T1_level_counts.csv"), rd("T1_units.csv"), rd("T1_day_window_removal.csv")
+    meta = json.loads((out_dir / "T_run_meta.json").read_text())
+    views = {v: bool(meta["views"].get(v)) for v in sv.VIEWS}
+    note = time_of_day_note(removal)
+    yield "T1_design.png", fig_design(units, removal)
+    for m in sv.MEASURES:
+        yield f"T1_{m}.png", fig_measure(levels, sessions, tests, m, views, note=note)
+    yield "T1_summary.png", fig_summary(tests, counts, views, note=note)
+    placement, odor_set = rd("T3_placement.csv"), rd("T3_odor_set.csv")
+    yield "T3_placement.png", fig_placement(placement, odor_set, note=note)
+    for m in sv.T3_MEASURES:
+        yield f"T3_by_odor_{m}.png", fig_placement_by_odor(placement, m, note=note)
+    if (out_dir / "T2_curves.csv").exists() and (out_dir / "T2_tests.csv").exists():
+        curves, t2 = rd("T2_curves.csv"), rd("T2_tests.csv")
+        for sig, tag in (("abd_speed", "speed"), ("abd_dist", "distance")):
+            yield f"T2_traces_{tag}.png", fig_t2_traces(curves, sig, by_odor=False)
+            yield f"T2_traces_by_odor_{tag}.png", fig_t2_traces(curves, sig, by_odor=True)
+        yield "T2_windows.png", fig_t2_windows(t2, curves)
+        yield "T2_measures.png", fig_t2_measures(t2, curves)
+
+
+def plot(out_dir: Path) -> list[Path]:
+    out_dir = Path(out_dir)
+    paths = [st.save(fig, out_dir / name) for name, fig in figures(out_dir)]
+    _print(f"[plot] {len(paths)} figures -> {out_dir}")
+    return paths
+
+
 # --- commands ----------------------------------------------------------------------------------------------
 def cmd_score_july(a) -> int:
     return score_july_cmd()
@@ -635,11 +1279,23 @@ def cmd_analyze(a) -> int:
     return 0
 
 
+def cmd_plot(a) -> int:
+    out = Path(OUT)
+    if not (out / "T1_levels.csv").exists():
+        _print(f"{out / 'T1_levels.csv'} is missing: run analyze first")
+        return 2
+    plot(out)
+    return 0
+
+
 def cmd_all(a) -> int:
     status = cmd_build(a)
     if status in (EXIT_NO_SERIES, EXIT_DAY_ONLY):
         return status
     rc = cmd_analyze(a)
+    if rc:
+        return rc
+    rc = cmd_plot(a)
     return rc if rc else status
 
 
@@ -650,7 +1306,8 @@ def main(argv: list[str] | None = None) -> int:
     b = sub.add_parser("build", help="per-trial measures, level counts, units and the 3Oct checks")
     b.add_argument("--allow-day-window-only", action="store_true",
                    help="continue when the data layer holds only day-window series rows (no all-hours view)")
-    for name, hlp in (("analyze", "checkpointed cells -> T1/T2/T3 tables"), ("all", "build, then analyze")):
+    sub.add_parser("plot", help="figures from the analyze CSVs")
+    for name, hlp in (("analyze", "checkpointed cells -> T1/T2/T3 tables"), ("all", "build, analyze, then plot")):
         q = sub.add_parser(name, help=hlp)
         q.add_argument("--workers", type=int, default=4)
         q.add_argument("--n-boot", type=int, default=2000)
@@ -659,7 +1316,7 @@ def main(argv: list[str] | None = None) -> int:
         if name == "all":
             q.add_argument("--allow-day-window-only", action="store_true")
     a = ap.parse_args(argv)
-    return {"score-july": cmd_score_july, "build": cmd_build, "analyze": cmd_analyze, "all": cmd_all}[a.cmd](a)
+    return {"score-july": cmd_score_july, "build": cmd_build, "analyze": cmd_analyze, "plot": cmd_plot, "all": cmd_all}[a.cmd](a)
 
 
 if __name__ == "__main__":
