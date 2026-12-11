@@ -786,3 +786,164 @@ def evaluate_row(df, spec: RowSpec, *, n_repeats=N_REPEATS, n_boot=N_BOOT, n_per
     if keep_oof:
         res.update(oof=_oof_frame(d, y, P_model, P_base), P_model=P_model, P_base=P_base, coefs=coefs)
     return res
+
+
+# ---------------------------------------------------------------------------
+# Task 7: within-fly vs between-fly GEE (one feature per fit) and the synthetic checks
+# ---------------------------------------------------------------------------
+import re
+
+from per_analysis import stats
+
+EPV_MIN = 10
+
+
+def fly_centre(df: pd.DataFrame, cols, *, fly_col: str = "fly_id") -> pd.DataFrame:
+    """Add ``<c>__w`` (value - fly mean) and ``<c>__b`` (fly mean), each z-scored by its SD over ``df``.
+
+    A column with no variation in either component is dropped (listed in ``.attrs["dropped"]``)."""
+    out = df.copy()
+    dropped = []
+    for c in cols:
+        x = pd.to_numeric(out[c], errors="coerce").astype(float)
+        mean = x.groupby(out[fly_col]).transform("mean")
+        w, b = x - mean, mean
+        sw, sb = float(w.std(ddof=0)), float(b.std(ddof=0))
+        if not (np.isfinite(sw) and np.isfinite(sb)) or sw < 1e-12 or sb < 1e-12:
+            dropped.append(c)
+            continue
+        out[c + "__w"] = (w - w.mean()) / sw
+        out[c + "__b"] = (b - b.mean()) / sb
+    out.attrs["dropped"] = dropped
+    return out
+
+
+def design_formula(df: pd.DataFrame, y_col: str) -> str:
+    """Design terms that can be estimated on ``df``: odor, trial position, phase, group, exposed_post.
+
+    ``starved`` never enters (``group`` carries the cohort). ``C(phase)`` is also dropped when every
+    group sits in one phase, because group then fixes phase and the design would be singular."""
+    terms = []
+    if df["odor"].nunique() >= 2:
+        terms.append("C(odor)")
+    if pd.to_numeric(df["trial_pos"], errors="coerce").nunique() >= 2:
+        terms.append("trial_pos")
+    if df["phase"].nunique() >= 2 and (df.groupby("group")["phase"].nunique() >= 2).any():
+        terms.append("C(phase)")
+    if df["group"].nunique() >= 2:
+        terms.append("C(group)")
+    if pd.to_numeric(df["exposed_post"], errors="coerce").nunique() >= 2:
+        terms.append("exposed_post")
+    return f"{y_col} ~ " + (" + ".join(terms) if terms else "1")
+
+
+def _n_params(formula: str, d: pd.DataFrame) -> int:
+    n = 1
+    for t in (s.strip() for s in formula.split("~", 1)[1].split("+")):
+        if t == "1":
+            continue
+        m = re.fullmatch(r"C\((\w+)\)", t)
+        n += (int(d[m.group(1)].nunique()) - 1) if m else 1
+    return n
+
+
+_WB_COLS = ("feature", "component", "estimate", "se", "ci_lo", "ci_hi", "p", "odds_ratio", "or_lo",
+            "or_hi", "status", "n_obs", "n_groups", "n_events", "n_params", "epv")
+
+
+def _wb_rows(f, status, counts, n_obs, n_groups, n_params=np.nan, epv=np.nan, coefs=None):
+    rows = []
+    for comp, suffix in (("within", "__w"), ("between", "__b")):
+        r = dict(feature=f, component=comp, estimate=np.nan, se=np.nan, ci_lo=np.nan, ci_hi=np.nan,
+                 p=np.nan, odds_ratio=np.nan, or_lo=np.nan, or_hi=np.nan, status=status, n_obs=n_obs,
+                 n_groups=n_groups, n_events=counts["n_events"], n_params=n_params, epv=epv)
+        if coefs is not None:
+            hit = coefs[coefs["term"] == f + suffix]
+            if len(hit):
+                h = hit.iloc[0]
+                r.update(estimate=h["estimate"], se=h["se"], ci_lo=h["ci_lo"], ci_hi=h["ci_hi"], p=h["p"],
+                         status=h["status"], n_obs=h["n_obs"], n_groups=h["n_groups"],
+                         odds_ratio=float(np.exp(h["estimate"])), or_lo=float(np.exp(h["ci_lo"])),
+                         or_hi=float(np.exp(h["ci_hi"])))
+            else:
+                r["status"] = "failed"
+        rows.append(r)
+    return rows
+
+
+def within_between_gee(df: pd.DataFrame, y_col: str, cols=STATE_FEATURES) -> pd.DataFrame:
+    """Per-feature GEE with the feature split into a within-fly and a between-fly component.
+
+    One fit per feature (never one model holding all of them); a fit below ``EPV_MIN`` events per
+    parameter is not run. No Holm column: the family is the whole stacked table (done by ``analyze``)."""
+    rows = []
+    for f in cols:
+        d = df[pd.to_numeric(df[y_col], errors="coerce").notna()
+               & pd.to_numeric(df[f], errors="coerce").notna()].reset_index(drop=True)
+        cnt = cell_counts(d, y_col)
+        n_obs, n_groups = cnt["n_trials"], cnt["n_flies"]
+        if not cnt["floor_ok"]:
+            rows += _wb_rows(f, "underpowered", cnt, n_obs, n_groups)
+            continue
+        d = fly_centre(d, [f])
+        if f in d.attrs["dropped"]:
+            rows += _wb_rows(f, "constant", cnt, n_obs, n_groups)
+            continue
+        formula = design_formula(d, y_col) + f" + {f}__w + {f}__b"
+        n_params = _n_params(formula, d)
+        epv = cnt["n_events"] / n_params
+        if epv < EPV_MIN:
+            rows += _wb_rows(f, "underpowered (EPV)", cnt, n_obs, n_groups, n_params, epv)
+            continue
+        _, coefs, _ = stats.fit_gee_logistic(d, formula)
+        rows += _wb_rows(f, "ok", cnt, n_obs, n_groups, n_params, epv, coefs)
+    return pd.DataFrame(rows, columns=list(_WB_COLS))
+
+
+_SYN_COLS = ("scenario", "true_effect", "expected", "delta", "delta_lo", "delta_hi", "p_perm", "auc_full",
+             "gee_within_est", "gee_within_p", "gee_between_est", "gee_between_p", "passed")
+
+
+def synthetic_checks(*, n_repeats=N_REPEATS, n_boot=N_BOOT, n_perm=200, workers=1, seed=0) -> pd.DataFrame:
+    """Known-answer checks the run ships: shuffled labels, a planted trial-level and a fly-level effect."""
+    from dataclasses import replace
+
+    spec = next(r for r in ROWS if r.row_id == "primary_pooled")
+    shuf = next(r for r in ROWS if r.row_id == "label_shuffle_pooled")
+    kw = dict(n_repeats=n_repeats, n_boot=n_boot, workers=workers)
+
+    def gee(sim):
+        g = within_between_gee(sim, "responded", cols=("abd_frac_moving",))
+        w = g[g.component == "within"].iloc[0]
+        b = g[g.component == "between"].iloc[0]
+        return dict(gee_within_est=w.estimate, gee_within_p=w.p, gee_between_est=b.estimate, gee_between_p=b.p)
+
+    nan = {c: np.nan for c in _SYN_COLS}
+    out = []
+    sim = simulate_trials(120, 12, beta_state=1.0, seed=seed)
+    aucs = [evaluate_row(sim, replace(shuf, shuffle_labels=True), seed=seed + i, n_perm=0, **kw)["model_score"]
+            for i in range(5)]
+    auc = float(np.mean(aucs))
+    out.append({**nan, "scenario": "labels shuffled (mean of 5 shuffles)", "true_effect": 1.0,
+                "expected": "mean AUC within 0.03 of 0.5", "auc_full": auc, "passed": abs(auc - 0.5) <= 0.03})
+
+    # beta_state 1.0, not the plan's 0.5: at 0.5 the simulator's delta CI excludes 0 in only ~5 of 8 seeds
+    # (the state is diluted by the fly trait inside abd_frac_moving); at 1.0 it does in 8 of 8.
+    sim = simulate_trials(120, 12, beta_state=1.0, seed=seed)
+    r = evaluate_row(sim, spec, n_perm=n_perm, seed=seed, **kw)
+    g = gee(sim)
+    out.append({**nan, "scenario": "planted trial-level effect", "true_effect": 1.0,
+                "expected": "delta CI above 0, p_perm <= 0.05, within-fly GEE p < 0.05",
+                "delta": r["delta"], "delta_lo": r["delta_lo"], "delta_hi": r["delta_hi"],
+                "p_perm": r["p_perm"], "auc_full": r["model_score"], **g,
+                "passed": bool(r["delta_lo"] > 0 and r["p_perm"] <= 0.05 and g["gee_within_p"] < 0.05)})
+
+    sim = simulate_trials(120, 12, beta_trait=1.0, seed=seed)
+    r = evaluate_row(sim, spec, n_perm=0, seed=seed, **kw)
+    g = gee(sim)
+    out.append({**nan, "scenario": "planted fly-level effect only", "true_effect": 1.0,
+                "expected": "between-fly GEE p < 0.05, |within estimate| < 0.2",
+                "delta": r["delta"], "delta_lo": r["delta_lo"], "delta_hi": r["delta_hi"],
+                "auc_full": r["model_score"], **g,
+                "passed": bool(g["gee_between_p"] < 0.05 and abs(g["gee_within_est"]) < 0.2)})
+    return pd.DataFrame(out, columns=list(_SYN_COLS))

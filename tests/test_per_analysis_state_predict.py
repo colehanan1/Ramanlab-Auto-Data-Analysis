@@ -418,3 +418,62 @@ def test_lobo_row_and_keep_oof():
     assert k["P_model"].shape == k["P_base"].shape == (2, len(df))
     assert np.allclose(k["P_model"].mean(axis=0), k["oof"].p_model)
     assert k["coefs"].groupby(["repeat", "fold"]).ngroups == 10
+
+
+# ---- Task 7: within/between-fly GEE, one feature per fit, synthetic checks ----
+def test_fly_centre_splits_within_and_between():
+    df = pd.DataFrame(dict(fly_id=np.repeat(["a", "b", "c"], 4), x=np.arange(12.0), k=1.0))
+    out = sp.fly_centre(df, ["x", "k"])
+    assert np.allclose(out.groupby("fly_id")["x__w"].sum(), 0)
+    assert out.groupby("fly_id")["x__b"].nunique().eq(1).all()
+    assert out["x__w"].std(ddof=0) == pytest.approx(1) and out.attrs["dropped"] == ["k"]
+
+
+def test_design_formula_drops_single_level_terms():
+    f = sp.design_formula(sp.simulate_trials(16, 8, seed=0).query("cohort == 'sensitivity'"), "responded")
+    assert "C(group)" not in f and "C(phase)" in f and "C(odor)" in f and "starved" not in f
+
+
+def test_design_formula_drops_phase_when_group_fixes_it():
+    df = sp.simulate_trials(16, 8, seed=0)
+    pre = sp.design_formula(df[sp.set_mask(df, "both_pre")], "responded")    # pretest exactly when unstarved
+    assert "C(phase)" not in pre and "C(group)" in pre
+    assert "C(phase)" in sp.design_formula(df[sp.set_mask(df, "both_pooled")], "responded")
+
+
+def _wb(seed, **kw):
+    g = sp.within_between_gee(sp.simulate_trials(120, 12, seed=seed, **kw), "responded")
+    return {c: g[(g.feature == "abd_frac_moving") & (g.component == c)].iloc[0] for c in ("within", "between")}
+
+
+def test_within_between_recovers_trial_level_effect():
+    r = _wb(4, beta_state=1.0)
+    assert r["within"].estimate > 0.5 and r["within"].p < 0.001
+
+
+def test_within_between_recovers_fly_level_effect():
+    r = _wb(5, beta_trait=1.0)
+    assert r["between"].estimate > 0.4 and r["between"].p < 0.001 and abs(r["within"].estimate) < 0.2
+
+
+def test_within_between_fits_one_feature_per_gee(monkeypatch):
+    seen, real = [], sp.stats.fit_gee_logistic
+    monkeypatch.setattr(sp.stats, "fit_gee_logistic", lambda d, f, *a, **k: seen.append(f) or real(d, f, *a, **k))
+    g = sp.within_between_gee(sp.simulate_trials(120, 12, beta_state=1.0, seed=4), "responded")
+    assert len(seen) == len(sp.STATE_FEATURES) and all(f.count("__w") == f.count("__b") == 1 for f in seen)
+    assert (g.epv >= sp.EPV_MIN).all() and g.groupby("component").size().eq(len(sp.STATE_FEATURES)).all()
+    assert "p_holm" not in g        # no per-set family: analyze runs Holm over the whole table (Task 9)
+
+
+def test_within_between_epv_guard_skips_a_starved_sized_set(monkeypatch):
+    d = sp.simulate_trials(46, 9, seed=0).assign(responded=0.0)
+    d.loc[d.index[::9][:45], "responded"] = 1.0          # 45 responses in 45 of 46 flies, like the real starved set
+    monkeypatch.setattr(sp.stats, "fit_gee_logistic", lambda *a, **k: pytest.fail("GEE fitted below EPV_MIN"))
+    g = sp.within_between_gee(d, "responded")
+    assert set(g.status) == {"underpowered (EPV)"} and g.p.isna().all()
+    assert (g.n_events == 45).all() and np.allclose(g.epv, 45 / g.n_params) and (g.epv < sp.EPV_MIN).all()
+
+
+def test_synthetic_checks_pass():
+    s = sp.synthetic_checks(n_repeats=2, n_boot=200, n_perm=49)
+    assert len(s) == 3 and s.passed.all(), s.to_string()
