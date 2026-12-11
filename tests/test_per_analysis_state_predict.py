@@ -304,3 +304,57 @@ def test_binary_metrics_and_r2_bootstrap_basics():
     assert m["brier_ref"] == pytest.approx(y.mean() * (1 - y.mean()))
     r = sp.boot_metric_delta(y, np.repeat(np.arange(20), 10), np.vstack([p, p]), metric="r2", n_boot=100)
     assert np.isfinite(r["estimate"])
+
+
+def _perm_args(seed=0, flip=False):
+    df = sp.add_history(sp.simulate_trials(30, 8, beta_state=0.5, seed=seed), "responded")
+    if flip:
+        df["responded"] = 1.0 - df["responded"]
+        df = sp.add_history(df, "responded")
+    cat, num = sp.model_columns("full")
+    split = sp.cv_splits(df.responded.to_numpy(), df.fly_id.to_numpy(), n_repeats=1)[0]
+    bc, bn = sp.model_columns("B2")
+    base = sp.weighted_auc(df.responded.to_numpy(), sp.oof_predict(df, bc, bn, "responded", [split])[0])
+    return (df, cat, num, list(sp.STATE_FEATURES), "responded", split, base)
+
+
+def test_permute_block_keeps_strata_and_other_columns():
+    df = sp.simulate_trials(30, 8, seed=0)
+    block = list(sp.STATE_FEATURES)
+    out = sp.permute_block(df, block, ("cohort", "odor"), np.random.default_rng(0))
+    other = [c for c in df.columns if c not in block]
+    pd.testing.assert_frame_equal(out[other], df[other])
+    for _, g in df.groupby(["cohort", "odor"]):
+        key = lambda a: sorted(map(tuple, np.round(a, 12)))
+        assert key(out.loc[g.index, block].to_numpy()) == key(g[block].to_numpy())
+    assert not out[block].equals(df[block])
+
+
+def test_perm_null_deterministic_across_workers():
+    a = sp.perm_null(*_perm_args(), n_perm=8, workers=1)
+    assert np.array_equal(a, sp.perm_null(*_perm_args(), n_perm=8, workers=2))
+
+
+def test_perm_null_resumes_from_checkpoint(tmp_path):
+    f = tmp_path / "row.npz"
+    a = sp.perm_null(*_perm_args(), n_perm=10, checkpoint=f)
+    z = dict(np.load(f))
+    z["null"] = z["null"].copy()
+    z["null"][0] = 99.0                                           # sentinel proves the file is reused
+    np.savez(f, **z)
+    b = sp.perm_null(*_perm_args(), n_perm=20, checkpoint=f)
+    c = sp.perm_null(*_perm_args(), n_perm=20)
+    assert b[0] == 99.0 and np.array_equal(b[1:10], a[1:10]) and np.array_equal(b[10:], c[10:])
+
+
+def test_perm_null_discards_stale_checkpoint(tmp_path):
+    f = tmp_path / "row.npz"
+    sp.perm_null(*_perm_args(), n_perm=6, checkpoint=f)
+    old = str(np.load(f)["input_hash"])
+    got = sp.perm_null(*_perm_args(flip=True), n_perm=6, checkpoint=f)
+    assert np.array_equal(got, sp.perm_null(*_perm_args(flip=True), n_perm=6))
+    assert str(np.load(f)["input_hash"]) != old
+
+
+def test_perm_p_counts_ties_and_adds_one():
+    assert sp.perm_p(0.1, np.array([0.1, 0.05, 0.2])) == pytest.approx(0.75)

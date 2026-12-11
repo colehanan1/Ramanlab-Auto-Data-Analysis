@@ -518,3 +518,127 @@ def cell_counts(df: pd.DataFrame, y_col: str) -> dict:
         ok = cell_ok(n_flies, n_trials, n_events, n_event_flies)
     return dict(n_trials=n_trials, n_flies=n_flies, n_events=n_events,
                 n_event_flies=n_event_flies, floor_ok=bool(ok))
+
+
+# ---------------------------------------------------------------------------
+# Feature-block permutation null (checkpointed)
+# ---------------------------------------------------------------------------
+PERM_CHUNK = 25
+
+
+def permute_block(df: pd.DataFrame, cols, strata, rng) -> pd.DataFrame:
+    """Shuffle the rows of ``cols`` together inside each stratum; every other column is untouched."""
+    cols = list(cols)
+    out = df.copy()
+    vals = out[cols].to_numpy(copy=True)
+    for _, pos in out.reset_index(drop=True).groupby(list(strata), sort=True, dropna=False).indices.items():
+        pos = np.asarray(pos)
+        vals[pos] = vals[pos[rng.permutation(len(pos))]]
+    out[cols] = vals
+    return out
+
+
+_PERM_CTX: dict = {}
+
+
+def _perm_init(ctx) -> None:
+    from threadpoolctl import threadpool_limits
+
+    threadpool_limits(1)
+    _PERM_CTX.clear()
+    _PERM_CTX.update(ctx)
+
+
+def _perm_chunk(span):
+    c = _PERM_CTX
+    lo, hi = span
+    y = pd.to_numeric(c["df"][c["y_col"]], errors="coerce").to_numpy(dtype=float)
+    metric = weighted_auc if c["metric"] == "auc" else weighted_r2
+    out = np.empty(hi - lo)
+    for j, i in enumerate(range(lo, hi)):
+        rng = np.random.default_rng([c["seed"], i])
+        d = permute_block(c["df"], c["block_cols"], c["strata"], rng)
+        p = oof_predict(d, c["cat_cols"], c["num_cols"], c["y_col"], [c["split"]],
+                        family=c["family"], seed=c["seed"])[0]
+        out[j] = metric(y, p) - c["base_score"]
+    return out
+
+
+def _perm_hash(df, cat_cols, num_cols, block_cols, y_col, split, family, metric, strata, seed) -> str:
+    import hashlib
+
+    cols = list(dict.fromkeys(list(cat_cols) + list(num_cols) + [y_col] + list(strata)))
+    h = hashlib.sha1()
+    h.update(pd.util.hash_pandas_object(df[cols], index=False).to_numpy().tobytes())
+    h.update(repr((list(cat_cols), list(num_cols), list(block_cols), y_col, family, metric,
+                   tuple(strata), seed)).encode())
+    h.update(np.concatenate([np.asarray(te) for _, te in split]).astype(np.int64).tobytes())
+    return h.hexdigest()
+
+
+def perm_null(df, cat_cols, num_cols, block_cols, y_col, split, base_score, *, family="logistic",
+              metric="auc", n_perm=1000, strata=("cohort", "odor"), seed=0, workers=1,
+              checkpoint=None) -> np.ndarray:
+    """Null of (metric with the block permuted) - base_score, one value per permutation.
+
+    Permutation i draws from ``default_rng([seed, i])``, so the result does not depend on
+    ``workers`` or on how the work is chunked.  With ``checkpoint`` (an .npz path) finished
+    chunks survive a kill; a file written for other inputs is ignored and overwritten.
+    """
+    import os
+    from concurrent.futures import ProcessPoolExecutor
+    from pathlib import Path
+
+    if metric not in ("auc", "r2"):
+        raise ValueError(f"unknown metric {metric!r}")
+    strata = tuple(strata)
+    ih = _perm_hash(df, cat_cols, num_cols, block_cols, y_col, split, family, metric, strata, seed)
+    null = np.empty(0)
+    path = Path(checkpoint) if checkpoint is not None else None
+    if path is not None and path.exists():
+        try:
+            z = np.load(path)
+            if str(z["input_hash"]) == ih:
+                null = np.asarray(z["null"], dtype=float)
+        except Exception:
+            null = np.empty(0)
+    if len(null) >= n_perm:
+        return null[:n_perm].copy()
+
+    ctx = dict(df=df.reset_index(drop=True), cat_cols=list(cat_cols), num_cols=list(num_cols),
+               block_cols=list(block_cols), y_col=y_col, split=split, base_score=float(base_score),
+               family=family, metric=metric, strata=strata, seed=seed)
+    spans = [(lo, min(lo + PERM_CHUNK, n_perm)) for lo in range(len(null), n_perm, PERM_CHUNK)]
+
+    def _save(arr):
+        if path is None:
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.stem + ".tmp.npz")
+        np.savez(tmp, null=arr.astype(np.float64), input_hash=np.array(ih))
+        os.replace(tmp, path)
+
+    if workers <= 1:
+        from threadpoolctl import threadpool_limits
+
+        _PERM_CTX.clear()
+        _PERM_CTX.update(ctx)
+        try:
+            with threadpool_limits(1):
+                for sp_ in spans:
+                    null = np.concatenate([null, _perm_chunk(sp_)])
+                    _save(null)
+        finally:
+            _PERM_CTX.clear()
+    else:
+        with ProcessPoolExecutor(workers, initializer=_perm_init, initargs=(ctx,)) as ex:
+            for part in ex.map(_perm_chunk, spans):
+                null = np.concatenate([null, part])
+                _save(null)
+    return null
+
+
+def perm_p(observed: float, null) -> float:
+    """One-sided permutation p ("the block helps"): (1 + #{null >= observed}) / (1 + len(null))."""
+    null = np.asarray(null, dtype=float)
+    return float((1 + np.sum(null >= observed)) / (1 + len(null)))
