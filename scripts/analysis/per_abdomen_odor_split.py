@@ -39,6 +39,11 @@ from per_analysis import abdomen_coupling as ac  # noqa: E402
 from per_analysis import abdomen_odor as ao  # noqa: E402
 from per_analysis import abdomen_phase as ap  # noqa: E402
 from per_analysis import tuck_data as td  # noqa: E402
+from per_analysis.cohort import COHORT  # noqa: E402
+from per_abdomen_odor import LBL, ODOR10SP, STARVED_S  # noqa: E402
+
+STARVED = ODOR10SP          # the PER_COHORT starved Training + Control pair (IAA-Odor10sP by default)
+IS_O10 = COHORT.key == "odor10sp"
 
 DATA = td.RESULTS_ROOT / "_data"
 OUT = td.RESULTS_ROOT / "J_abdomen_during_odor" / "J6_J2_split_mean_median"
@@ -57,6 +62,8 @@ def _j2_index() -> pd.DataFrame:
     idx = build_index()
     # Sensitivity: naive pre-test (J2/J6) and the post-exposure test (J9 dataset view; user 2026-12-10)
     j2 = idx["dataset"].isin(ODOR10SP) | (idx["dataset"].isin(SENS) & idx["phase"].isin(["pretest", "testing"]))
+    if not IS_O10:          # other cohorts: only their own Training + Control pair (the trained-vs-control set)
+        j2 = idx["dataset"].isin(ODOR10SP)
     return idx[j2 & idx["trial_key"].isin(set(keep))].reset_index(drop=True)
 
 
@@ -554,7 +561,7 @@ def _dual_trials(sens_phase: str) -> pd.DataFrame:
     after the exposures), from the abdomen-phase trial table."""
     t = pd.read_csv(DATA / "abdomen_phase_trials.csv", usecols=["trial_key", "dataset", "phase", "odor", "fly_id",
                                                                  "odor_on_s", "odor_off_s"])
-    o10 = t["dataset"].str.startswith("IAA-Odor10sP") & t["phase"].eq("testing")
+    o10 = t["dataset"].isin(STARVED) & t["phase"].eq("testing")
     sens = t["dataset"].str.contains("Sensitivity") & t["phase"].eq(sens_phase)
     t = t[o10 | sens].copy()
     t["odor_dur_s"] = t["odor_off_s"] - t["odor_on_s"]
@@ -942,7 +949,7 @@ def _all_rows(raw):
         A = ao.bin_rows(raw[src][idx].astype(float), BIN, "mean")
         sig[k] = pd.DataFrame(A.T).rolling(SMOOTH, center=True, min_periods=1).mean().to_numpy().T
     x = (np.arange(sig["abdomen"].shape[1]) * BIN + (BIN - 1) / 2) / FPS - PRE
-    t["starved"] = t["dataset"].str.startswith("IAA-Odor10sP")
+    t["starved"] = t["dataset"].isin(STARVED)
     return t, sig, x
 
 
@@ -1033,6 +1040,54 @@ def _groups_fig(t, sig, x, groups, plt, title, sub, star=()):
     return fig
 
 
+def _grid_fig(t, sig, x, rows, cols, plt, title, sub):
+    """One figure, one row per odor (label, mask), one column per group (label, mask). The two panels of
+    a row share their scales (so Training and Control compare directly); rows are scaled separately."""
+    import textwrap
+    import warnings
+    from matplotlib.lines import Line2D
+    W, head, rh = 17.0, 2.3, 3.0
+    H = head + rh * len(rows) + 0.5
+    fig, axes = plt.subplots(len(rows), len(cols), figsize=(W, H), squeeze=False)
+    fig.subplots_adjust(top=1 - head / H, bottom=0.5 / H, left=0.07, right=0.92, wspace=0.22,
+                        hspace=0.75)
+    fig.suptitle(title, fontsize=16, color=TEXT, fontweight="bold", x=0.01, ha="left", y=1 - 0.2 / H, va="top")
+    fig.text(0.01, 1 - 0.62 / H, textwrap.fill(sub, int(W * 13.5)), fontsize=10.5, color=TEXT2, ha="left",
+             va="top")
+    for r, (rlab, rm) in enumerate(rows):
+        cells = []
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            for clab, cm in cols:
+                mk = np.asarray(rm & cm)
+                if not mk.any():
+                    cells.append(None)
+                    continue
+                dur = float(np.round(np.nanmedian(t.loc[mk, "odor_dur_s"])))
+                cells.append((f"{rlab}: {clab}\n{int(mk.sum())} trials, {t.loc[mk, 'fly_id'].nunique()} flies",
+                              np.nanmedian(sig["abdomen"][mk], 0), np.nanmean(sig["per"][mk], 0), dur))
+        ok = [c for c in cells if c is not None]
+        ya = (0, 1.1 * max(np.nanmax(c[1]) for c in ok))
+        pl = 1.1 * max(np.nanmax(np.abs(c[2])) for c in ok)
+        for j, (ax, c) in enumerate(zip(axes[r], cells)):
+            if c is None:
+                ax.axis("off")
+                continue
+            ttl, a, pp, dur = c
+            tw = _dual_panel(ax, x, a, pp, ya, (-pl, pl), dur, ttl, first=j == 0, last=j == len(cols) - 1)
+            if j == 0:
+                ax.set_ylabel(f"{ABD['name']}\n(median)", color=SIG_COL["abdomen"], fontsize=9.5)
+            if j == len(cols) - 1:
+                tw.set_ylabel("PER (mean,\neye widths)", color=SIG_COL["per"], fontsize=9.5)
+            if r < len(rows) - 1:
+                ax.set_xlabel("")
+    fig.legend([Line2D([], [], color=SIG_COL["abdomen"], lw=2), Line2D([], [], color=SIG_COL["per"], lw=2)],
+               [f"{ABD['name']}: median across trials (left axis)",
+                "PER: mean of all trials (right axis; dotted = rest, below = pulled in)"],
+               ncol=2, frameon=False, fontsize=11, loc="upper left", bbox_to_anchor=(0.01, 1 - 1.45 / H))
+    return fig
+
+
 def _diff_fig(t, sig, x, odor, plt, title, sub, n_boot=300):
     """Per Sensitivity cohort: post-exposure test − naive pre-test, fly-bootstrap bands."""
     import warnings
@@ -1116,11 +1171,40 @@ def cmd_simple(a) -> None:
     lab = dict(DATASETS)
     dirs = {k: OUT11 / k for k in ("2_by_odor_starved_vs_unstarved", "3_starved_trained_vs_control",
                                    "4_sensitivity_post_minus_pre", "5_sensitivity_naive_pretest")}
+    if not IS_O10:
+        dirs = {"3_starved_trained_vs_control": OUT11 / "3_trained_vs_control"}
     for dd in dirs.values():
         dd.mkdir(parents=True, exist_ok=True)
     n = 0
+    if not IS_O10:              # one figure, every odor (user 2026-12-11)
+        tr = COHORT.trained_odor
+        rows = [("All odors pooled", real)]
+        for o, ol in ODORS:
+            om = t["odor"].eq(o)
+            if (om & starved).any():
+                rows.append((ol + (" ★ trained odor" if o.startswith(tr) else ""), om))
+        cols = [(f"{LBL} Training", t["dataset"].eq(STARVED[0])), (f"{LBL} Control", t["dataset"].eq(STARVED[1]))]
+        nrep = int(t[starved & t["odor"].str.startswith(tr)].groupby("fly_id").size().max())
+        f = _grid_fig(t, sig, x, rows, cols, plt, f"{LBL}: {ABD['name']} and PER around each odor, "
+                      "Training vs Control",
+                      base + f" Shaded = {STARVED_S:.0f} s odor. Each row has its own scales, shared by its two "
+                      f"panels. Each fly has 1 trial per odor ({nrep} for the trained odor, trials 1 and 8).")
+        out = OUT11 / "trained_vs_control_all_odors.png"
+        f.savefig(out, dpi=110)
+        plt.close(f)
+        print(f"[simple] -> {out}")
+        return
     for o, ol, fn in odors:
         om = real if o is None else t["odor"].eq(o)
+        if not IS_O10:
+            f = _groups_fig(t, sig, x, [(f"{LBL} trained (testing)", t["dataset"].eq(STARVED[0]) & om),
+                                        (f"{LBL} control (testing)", t["dataset"].eq(STARVED[1]) & om)],
+                            plt, f"{ol[0].upper() + ol[1:]}: {LBL}, trained vs control",
+                            base + f" Same scales in both panels. Shaded = {STARVED_S:.0f} s odor.")
+            f.savefig(dirs["3_starved_trained_vs_control"] / f"{fn}.png", dpi=120)
+            plt.close(f)
+            n += 1
+            continue
         f = _groups_fig(t, sig, x, [("starved: Odor10sP trained + control, testing", starved & om),
                                     ("unstarved: 4 Sensitivity cohorts, post-exposure test", unst & om)], plt,
                         f"{ol[0].upper() + ol[1:]}: starved vs unstarved",

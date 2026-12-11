@@ -34,9 +34,24 @@ SCORE_BIN_LAB = {"-1/0/1": "−1 / 0 / 1", "2": "2", ">=3": "≥ 3"}
 WITH, ALONE = "Abdomen moves with the PER", "PER alone (abdomen at rest)"
 
 
+IS_3OCT = td.COHORT.key == "3oct-july"
+TRAINED_GRP, CONTROL_GRP = f"{td.COHORT.label} Trained", f"{td.COHORT.label} Control"
+
+
 def _sets(df):
+    if IS_3OCT:
+        return [(f"{td.COHORT.label}: Training", df["group"].eq(TRAINED_GRP).to_numpy()),
+                (f"{td.COHORT.label}: Control", df["group"].eq(CONTROL_GRP).to_numpy())]
     return [("Sensitivity (4 cohorts)", df["group"].eq("Sensitivity").to_numpy()),
             ("Odor10sP (trained + control)", df["dataset"].str.startswith("IAA-Odor10sP").to_numpy())]
+
+
+def _t_vs_c(ev, y):
+    """Training vs Control on one per-event measure: GEE (Gaussian) clustered by fly."""
+    from per_abdomen_phase import _gee
+    d = ev[ev["group"].isin([TRAINED_GRP, CONTROL_GRP])]
+    r = _gee(d, y, "group", CONTROL_GRP, family="gaussian")
+    return (np.nan, np.nan) if r.empty or "p" not in r else (float(r["coef"].iloc[0]), float(r["p"].iloc[0]))
 
 
 def _band(ax, x, m, color, label, lw=2.2):
@@ -103,13 +118,26 @@ def f1(ev, z, plt):
         ax.set_yticks([0, 1], ["extensions", "tucks"])
         ax.set_ylim(-0.6, 1.8)
         ax.set_xlabel("bend change, 1 s after vs 1 s before onset (°)", color=TEXT2, fontsize=9)
-        if r == 0:
+        if IS_3OCT:
+            grp = (TRAINED_GRP, CONTROL_GRP)[r]
+            p = t3.loc[grp, "p_holm"]
+            txt = f"tuck vs extension: Holm {_p(p).replace('p ', '')}"
+        elif r == 0:
             p = t3.loc["Sensitivity", "p_holm"]
             txt = f"tuck vs extension: Holm {_p(p).replace('p ', '')}"
         else:
             txt = "trained, control each n.s. (Holm 1.0)"
         ax.text(0.0, 1.02, txt, transform=ax.transAxes, fontsize=9, color=TEXT2)
         _style(ax, "x")
+    if IS_3OCT:
+        pe = [_t_vs_c(ev[ev["kind"].eq(k)], "dbend_1s")[1] for k in ("extension", "tuck")]
+        _title(fig, f"{td.COHORT.label}: abdomen bend around a PER, Training vs Control",
+               "Mean abdomen bend relative to the second before PER onset (± 95 % CI over events). Right: mean change "
+               "in the grey window,\nfly-clustered 95 % CI; test = GEE clustered by fly. Training vs Control (GEE): "
+               f"extensions {_p(pe[0])}, tucks {_p(pe[1])}. Unlike Sensitivity\n(tucks −3.8°, extensions +8.6°), "
+               "July extensions barely bend and tucks bend up. The sign is set from the proboscis side, so a "
+               "mirrored rig cannot flip it.")
+        return fig
     _title(fig, "After a tuck the abdomen bends down; after an extension it bends up",
            "Mean abdomen bend relative to the second before PER onset (± 95 % CI over events). Right: mean change in "
            "the grey window,\nfly-clustered 95 % CI; test = GEE clustered by fly. Clear only in the Sensitivity flies "
@@ -125,6 +153,7 @@ def f2(ev, z, plt):
     fig, axes = plt.subplots(2, 3, figsize=(14, 8), gridspec_kw=dict(width_ratios=[2, 1, 1]))
     fig.subplots_adjust(top=0.84, hspace=0.5, wspace=0.3, left=0.06, right=0.97, bottom=0.08)
     win = (X >= -1) & (X <= 4)
+    ev = ev.assign(_pk=pk, _dur=dur)
     for r, (name, m) in enumerate(_sets(ev)):
         ax = axes[r, 0]
         for cat, col, lab in ((WITH, BLUE, "abdomen moves with the PER"), (ALONE, YELLOW, "PER alone, abdomen at rest")):
@@ -154,6 +183,14 @@ def f2(ev, z, plt):
             ax.set_ylim(-0.6, 1.7)
             ax.set_xlabel(xl, color=TEXT2, fontsize=9)
             _style(ax, "x")
+    if IS_3OCT:
+        e = ev[d & ev["cat"].isin([WITH, ALONE]).to_numpy()]
+        pp, pd_ = _t_vs_c(e, "_pk")[1], _t_vs_c(e, "_dur")[1]
+        _title(fig, f"{td.COHORT.label}: PERs with vs without abdomen movement, Training vs Control",
+               "Extensions only. Left: mean proboscis extension around onset (± 95 % CI over events). Middle / right: "
+               "pooled mean per extension,\nfly-clustered 95 % CI; p = permutation test swapping the labels within "
+               f"each fly. Training vs Control (GEE, with + alone pooled): peak speed {_p(pp)}, duration {_p(pd_)}.")
+        return fig
     _title(fig, "PERs without abdomen movement are sharper: faster out, faster back",
            "Extensions only. Left: mean proboscis extension around onset (± 95 % CI over events). Middle / right: "
            "pooled mean per extension,\nfly-clustered 95 % CI; p = permutation test swapping the labels within each fly.")
@@ -511,6 +548,7 @@ def main() -> None:
     plt.rcParams.update({"font.family": "DejaVu Sans"})
     OUT.mkdir(parents=True, exist_ok=True)
     ev, z = load()
+    only = [a for a in sys.argv[1:] if a.startswith("F")]
     figs = {"F1_abdomen_direction_tuck_vs_extension": f1(ev, z, plt),
             "F2_lone_PERs_are_sharper": f2(ev, z, plt),
             "F3_tucks_need_the_abdomen": f3(ev, plt),
@@ -519,8 +557,11 @@ def main() -> None:
             "F6_what_r_means": f6(ev, plt),
             "F7_lone_extensions_by_window": f7(ev, plt),
             "F8_coupling_by_score": f8(ev, plt),
-            "F9_abdomen_activity_by_score": f9(plt)}
+            "F9_abdomen_activity_by_score": f9(plt)} if not only else {
+        n: f for n, f in (("F1_abdomen_direction_tuck_vs_extension", lambda: f1(ev, z, plt)),
+                          ("F2_lone_PERs_are_sharper", lambda: f2(ev, z, plt))) if n.split("_")[0] in only}
     for name, fig in figs.items():
+        fig = fig() if callable(fig) else fig
         fig.savefig(OUT / f"{name}.png", dpi=160)
         plt.close(fig)
         print("wrote", OUT / f"{name}.png")

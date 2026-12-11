@@ -115,3 +115,25 @@ def test_k_sets_other_cohort_adds_trained_and_control_rows():
     assert sets["3Oct July trained"](e).tolist() == [True, False, False, False]
     assert sets["3Oct July control"](e).tolist() == [False, True, False, False]
     assert sets["Sensitivity (4 cohorts)"](e).tolist() == [False, False, True, False]
+
+
+# ------------------------------------------- J11/J12 simple figures (odor split) ----
+pos_ = pytest.importorskip("per_abdomen_odor_split")
+
+
+def test_dual_trials_takes_the_cohorts_starved_pair_not_a_hardcoded_odor10sp_prefix(tmp_path, monkeypatch):
+    pd.DataFrame(dict(
+        trial_key=["a", "b", "c", "d"],
+        dataset=[OCT.training, O10.training, "IAA-Sensitivity-1-1", OCT.control],
+        phase=["testing", "testing", "pretest", "testing"], odor=["citral-1"] * 4, fly_id=list("wxyz"),
+        odor_on_s=[30.0, 10.0, 30.0, 30.0], odor_off_s=[60.0, 20.0, 60.0, 60.0],
+    )).to_csv(tmp_path / "abdomen_phase_trials.csv", index=False)
+    monkeypatch.setattr(pos_, "DATA", tmp_path)
+    monkeypatch.setattr(pos_, "STARVED", (OCT.training, OCT.control))
+    t = pos_._dual_trials("pretest")
+    assert set(t["trial_key"]) == {"a", "c", "d"}                 # 3Oct pair + Sensitivity, not Odor10sP
+    assert t.set_index("trial_key")["odor_dur_s"].to_dict() == {"a": 30.0, "c": 30.0, "d": 30.0}
+
+
+def test_split_starved_pair_defaults_to_the_active_cohort():
+    assert tuple(pos_.STARVED) == tuple(pao.ODOR10SP)
