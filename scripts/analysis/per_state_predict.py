@@ -17,6 +17,7 @@ import argparse
 import json
 import subprocess
 import sys
+import textwrap
 from datetime import datetime
 from pathlib import Path
 
@@ -28,6 +29,7 @@ import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
 from per_analysis import coupling_data as cd  # noqa: E402
+from per_analysis import fig_style  # noqa: E402
 from per_analysis import fly_stats  # noqa: E402
 from per_analysis import state_predict as sp  # noqa: E402
 
@@ -292,6 +294,7 @@ def cmd_analyze(a) -> None:
             for model, col in (("B2", "p_base"), ("full", "p_model")):
                 t = sp.calibration_table(o["y"], o[col], o["fly_id"], n_boot=a.boots)
                 t["row_id"], t["panel"], t["model"], t["brier"] = r["row_id"], panel, model, _brier(o["y"], o[col])
+                t["panel_n_trials"], t["panel_n_flies"] = int(len(o)), int(o["fly_id"].nunique())
                 cal.append(t)
     fly_of = df.drop_duplicates("trial_key").set_index("trial_key")["fly_id"]
     for w, h in held.items():
@@ -302,12 +305,13 @@ def cmd_analyze(a) -> None:
             t = sp.calibration_table(o["y"], o[col], o["fly_id"], n_boot=a.boots)
             t["row_id"], t["panel"], t["model"], t["brier"] = (f"heldout_{w}", cd.COHORTS["3oct_july"].label,
                                                                model, _brier(o["y"], o[col]))
+            t["panel_n_trials"], t["panel_n_flies"] = int(len(o)), int(o["fly_id"].nunique())
             cal.append(t)
     oof_all = pd.concat(oofs, ignore_index=True) if oofs else pd.DataFrame(
         columns=["trial_key", "cohort", "phase", "odor", "fly_id", "y", "p_model", "p_base", "row_id"])
     oof_all.to_parquet(data / "N_oof_primary.parquet", index=False)
     cal_cols = ["row_id", "panel", "model", "brier", "bin", "p_mean", "rate", "ci_lo", "ci_hi", "n_trials",
-                "n_flies", "floor_ok"]
+                "n_flies", "floor_ok", "panel_n_trials", "panel_n_flies"]
     _write(pd.concat(cal, ignore_index=True) if cal else pd.DataFrame(columns=cal_cols),
            out / "N_calibration.csv", cal_cols)
 
@@ -323,8 +327,9 @@ def cmd_analyze(a) -> None:
         for f, g in c.groupby("feature"):
             co.append(dict(row_id=r["row_id"], feature=f, block=_coef_block(f), coef_mean=g["coef"].mean(),
                            coef_p2_5=np.percentile(g["coef"], 2.5), coef_p97_5=np.percentile(g["coef"], 97.5),
-                           n_fits=int(len(g))))
-    co_cols = ["row_id", "feature", "block", "coef_mean", "coef_p2_5", "coef_p97_5", "n_fits"]
+                           n_fits=int(len(g)), n_trials=r["n_trials"], n_flies=r["n_flies"]))
+    co_cols = ["row_id", "feature", "block", "coef_mean", "coef_p2_5", "coef_p97_5", "n_fits", "n_trials",
+               "n_flies"]
     _write(pd.DataFrame(co, columns=co_cols), out / "N_coefficients.csv")
 
     # 8. within/between GEE: one Holm family per component across every set x feature row
@@ -382,8 +387,695 @@ def cmd_analyze(a) -> None:
     print("[analyze] done")
 
 
-def cmd_plot(a) -> None:                                   # figures N1-N8 arrive with Task 10
-    raise NotImplementedError("plot arrives in Task 10")
+# ------------------------------------------------------------------------------------------------ figures N1-N8
+FIG_NAMES = ("N1_response_rate_vs_preodor_abdomen_activity.png", "N2_delta_auc_vs_baselines.png",
+             "N3_calibration.png", "N4_coefficients.png", "N5_within_vs_between_fly.png",
+             "N6_secondary_and_tertiary_targets.png", "N8_contrast_delta_auc_by_odor.png")
+HELDOUT_FIG = "N7_3oct_heldout.png"
+PRE_CAPTION = ("Pre set: starved, after training vs unstarved, naive. Odor10sP has no pre-test; "
+               "its rows are always its test after training.")
+FEATURE_LABELS = {
+    "abd_frac_moving": "abdomen: fraction of time moving",
+    "abd_speed_mean": "abdomen: mean speed",
+    "abd_move_count": "abdomen: number of movements",
+    "abd_bend_sd": "abdomen: spread of the bend angle",
+    "abd_dist_mean": "abdomen: mean distance to rest position",
+    "abd_dist_sd": "abdomen: spread of the distance to rest",
+    "abd_since_move_s": "abdomen: seconds since last movement",
+    "per_rest_offset": "proboscis: rest position vs fly's median",
+    "per_path": "proboscis: path length (mean speed)",
+    "per_ext_count": "proboscis: number of extensions",
+    "per_spont": "proboscis: spontaneous extension",
+    "per_tuck_count": "proboscis: number of tucks",
+    "hist_prev": "previous trial's response",
+    "hist_prev_missing": "no previous trial",
+    "hist_loto": "fly's response rate on its other trials",
+}
+MODEL_LABELS = {"B0": "B0: odor, position, group", "B1": "B1: B0 + previous outcome",
+                "B2": "B2: B1 + fly's rate", "full": "full: B2 + pre-odor state",
+                "B2+abdomen": "B2 + abdomen state only", "B2+proboscis": "B2 + proboscis state only",
+                "full (labels shuffled)": "full, labels shuffled"}
+MODEL_ORDER = ("B0", "B1", "B2", "full", "B2+abdomen", "B2+proboscis", "full (labels shuffled)")
+KIND_LABELS = {
+    "primary": "primary (Holm across the three sets)",
+    "full_vs_B1": "full vs B1 (no fly-rate baseline)",
+    "full_vs_B0": "full vs B0 (design columns only)",
+    "xgboost": "gradient-boosted trees instead of logistic",
+    "lobo": "leave-one-batch-out validation",
+    "guard_window": "state window ends 0.5 s before odor",
+    "abdomen_block": "abdomen features only vs B2",
+    "proboscis_block": "proboscis features only vs B2",
+    "unstarved": "unstarved flies alone (shared odors)",
+    "starved": "starved flies, Odor10sP test (shared odors)",
+    "starved_control": "starved control flies only (shared odors)",
+}
+KIND_ORDER = ("full_vs_B1", "full_vs_B0", "xgboost", "lobo", "guard_window", "abdomen_block", "proboscis_block",
+              "unstarved", "starved", "starved_control")
+CONTRAST_KINDS = ("unstarved", "starved", "starved_control")
+CONTRAST_NOTE = "contrast rows (shared odors; per-odor cells in N8)"
+
+
+def response_label(threshold: int) -> str:
+    return f"response (score ≥ {threshold})"
+
+
+def _plt():
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    return plt
+
+
+def _short_set(name: str) -> str:
+    """One-line name of an analysis set; the three Sensitivity sets are always named in words."""
+    if name.startswith("both_"):
+        return cd.SENSITIVITY_SET_LABELS[name[5:]]
+    return set_label(name)
+
+
+def _wrap(text: str, width: int = 40) -> str:
+    """Break a set label at its joints only, so a Sensitivity set's name is never split across lines."""
+    return text.replace(" + Sensitivity", " +\nSensitivity").replace(", shared odors", ",\nshared odors")
+
+
+def _new_fig(w, h, title, subtitle, *, top_in=1.55, bottom_in=0.9):
+    plt = _plt()
+    fig = plt.figure(figsize=(w, h))
+    fig_style.figure_header(fig, title, subtitle)
+    fig._n_margins = (1 - top_in / h, bottom_in / h)
+    return fig
+
+
+def _foot(fig, *extra) -> None:
+    """TEXT2 footnote under the panels: PRE_CAPTION on its own line, then any figure-specific lines."""
+    h = fig.get_size_inches()[1]
+    y0 = min([a.get_position().y0 for a in fig.axes if a.get_visible()] or [0.0])
+    lines = [PRE_CAPTION]
+    for e in extra:
+        lines.extend(textwrap.wrap(e, 175))
+    for i, ln in enumerate(lines):
+        fig.text(0.01, y0 - (0.75 + 0.19 * i) / h, ln, ha="left", va="top", fontsize=9, color=fig_style.TEXT2)
+
+
+def _note(ax, text, y=0.5, **kw):
+    ax.text(0.5, y, text, transform=ax.transAxes, ha="center", va="center", fontsize=9, color=fig_style.TEXT2,
+            **kw)
+
+
+def _style(ax, title, xlabel, ylabel=None):
+    fig_style.style_axes(ax)
+    ax.set_title(title, fontsize=10, color=fig_style.TEXT)
+    ax.set_xlabel(xlabel, fontsize=10, color=fig_style.TEXT)
+    if ylabel is not None:
+        ax.set_ylabel(ylabel, fontsize=10, color=fig_style.TEXT)
+
+
+def _tab(df: pd.DataFrame, col: str, value) -> pd.DataFrame:
+    return df[df[col] == value] if col in df.columns else df.iloc[0:0]
+
+
+def _num(x) -> float:
+    try:
+        return float(x)
+    except (TypeError, ValueError):
+        return float("nan")
+
+
+def _bool(s) -> pd.Series:
+    return s.map(lambda v: str(v).lower() in ("true", "1", "1.0"))
+
+
+def _lims(vals, default, pad=0.06, include=()):
+    v = np.array([x for x in list(vals) + list(include) if np.isfinite(x)], dtype=float)
+    if v.size == 0:
+        return default
+    lo, hi = float(v.min()), float(v.max())
+    d = (hi - lo) * pad or 0.05
+    return lo - d, hi + d
+
+
+def _no_rows(ax):
+    _note(ax, "no rows")
+
+
+# ----------------------------------------------------------------------------------------------------- N1
+def fig_n1(dec, *, threshold):
+    ink = fig_style
+    panels = [(cd.COHORTS["odor10sp"].label + ", test after training", ink.GROUP["odor10sp"])]
+    panels += [(cd.SENSITIVITY_SET_LABELS[w], ink.GROUP["sensitivity"]) for w in cd.SENSITIVITY_SETS]
+    if cd.COHORTS["3oct_july"].label in set(dec.get("panel", [])):
+        panels.append((cd.COHORTS["3oct_july"].label, ink.GROUP["3oct_july"]))
+    n = len(panels)
+    fig = _new_fig(4.4 * n, 5.6, "Does a more active abdomen before the odor go with a response?",
+                   f"{response_label(threshold)} rate by decile of the fraction of the 10 s before odor with the abdomen "
+                   "moving. Points pool trials (responses over trials, never an average of per-fly averages); bars are "
+                   "95 % flies-then-trials bootstrap intervals. Unflagged flies with a usable abdomen, no light-only "
+                   "trials; Odor10sP flies are tested after training.")
+    axs = fig.subplots(1, n, sharey=True)
+    axs = np.atleast_1d(axs)
+    fig.subplots_adjust(top=fig._n_margins[0] - 0.02, bottom=fig._n_margins[1] + 0.03, wspace=0.12,
+                        left=0.05, right=0.99)
+    xs = pd.to_numeric(dec.get("x_mean", pd.Series(dtype=float)), errors="coerce")
+    xlim = _lims(xs, (0.0, 1.0), pad=0.08)
+    for ax, (name, color) in zip(axs, panels):
+        d = _tab(dec, "panel", name)
+        title = _wrap(name)
+        if len(d):
+            title += "\n" + fig_style.n_text(int(d["panel_n_trials"].iloc[0]), int(d["panel_n_flies"].iloc[0]))
+        _style(ax, title, "fraction of the 10 s before odor with the abdomen moving",
+               "pooled " + response_label(threshold) + " rate" if ax is axs[0] else None)
+        ax.set_ylim(0, 1)
+        ax.set_xlim(*xlim)
+        if d.empty:
+            _no_rows(ax)
+            continue
+        ok = d[_bool(d["floor_ok"])]
+        bad = d[~_bool(d["floor_ok"])]
+        rate = float(d["panel_rate"].iloc[0])
+        ax.axhline(rate, color=fig_style.NULL, ls="--", lw=1.2)
+        ax.text(xlim[1], rate, "this panel's overall rate\n(no relationship)", ha="right", va="bottom", fontsize=9,
+                color=fig_style.TEXT2, bbox=dict(fc="white", ec="none", alpha=0.85, pad=1))
+        if len(bad):
+            ax.plot(bad["x_mean"], bad["rate"], ls="none", marker="o", mfc="none", mec=fig_style.NULL, color=fig_style.NULL, ms=7)
+            ax.text(0.02, 0.97, f"underpowered (n = {int(bad['n_trials'].sum())} trials in {len(bad)} "
+                    "deciles; hollow grey)", transform=ax.transAxes, ha="left", va="top", fontsize=9,
+                    color=fig_style.TEXT2, wrap=True)
+        if len(ok):
+            ax.errorbar(ok["x_mean"], ok["rate"], yerr=[ok["rate"] - ok["ci_lo"], ok["ci_hi"] - ok["rate"]],
+                        fmt="o", color=color, ms=6, capsize=3, lw=1.3)
+    _foot(fig, "Descriptive; N2 tests it. Deciles of the abdomen-moving fraction in the 10 s before odor onset; "
+               "a decile is drawn solid only with ≥ 8 flies and ≥ 20 trials.")
+    return fig
+
+
+# ----------------------------------------------------------------------------------------------------- shared
+def _forest_rows(ax, rows, *, xlabel, count_cols, with_p):
+    """Draw forest rows. rows: list of ('header', text) or ('row', label, Series, bold)."""
+    T, N = fig_style.TEXT, fig_style.NULL
+    ys, labels, y = [], [], 0.0
+    for item in rows:
+        y -= 1.0
+        if item[0] == "gap":
+            y -= 0.35
+            continue
+        if item[0] == "header":
+            ax.text(0.005, y, item[1], transform=ax.get_yaxis_transform(), ha="left", va="center", fontsize=9.5,
+                    fontweight="bold", color=T)
+            continue
+        _, label, r, bold = item
+        ys.append(y)
+        labels.append(label)
+        nt, nf = int(_num(r.get("n_trials"))), int(_num(r.get("n_flies")))
+        ok = str(r.get("status")) == "ok" and np.isfinite(_num(r.get("delta")))
+        fw = "bold" if bold else "normal"
+        if not ok:
+            txt = f"underpowered (n = {nt} trials, {nf} flies)"
+            ax.text(1.02, y, txt, transform=ax.get_yaxis_transform(), ha="left", va="center", fontsize=9,
+                    color=fig_style.TEXT2)
+            continue
+        if np.isfinite(_num(r.get("null_lo"))) and np.isfinite(_num(r.get("null_hi"))):
+            ax.plot([r["null_lo"], r["null_hi"]], [y, y], color=N, lw=9, solid_capstyle="butt", zorder=1)
+        ax.plot([r["delta_lo"], r["delta_hi"]], [y, y], color=T, lw=2.4 if bold else 1.4, zorder=3)
+        ax.plot([r["delta"]], [y], marker="o", color=T, ms=8 if bold else 6, ls="none", zorder=4)
+        counts = " · ".join(f"{int(_num(r.get(c)))} {nm}" for c, nm in count_cols)
+        if with_p:
+            p, ph = _num(r.get("p_perm")), _num(r.get("p_holm"))
+            counts += (f" | p = {p:.3f} (Holm {ph:.3f})" if np.isfinite(p) else " | not tested")
+        ax.text(1.02, y, counts, transform=ax.get_yaxis_transform(), ha="left", va="center", fontsize=9,
+                color=fig_style.TEXT2, fontweight=fw)
+    ax.set_yticks(ys)
+    ax.set_yticklabels(labels, fontsize=9, color=T)
+    ax.set_ylim(y - 3.2, 0.6)
+    ax.axvline(0, color=N, ls="--", lw=1.2, zorder=0)
+    ax.set_xlabel(xlabel, fontsize=10, color=T)
+    ax.yaxis.grid(False)
+
+
+def _forest_legend(ax, stat):
+    from matplotlib.lines import Line2D
+    h = [Line2D([], [], color=fig_style.TEXT, lw=1.6, marker="o", ms=6, label=f"{stat} with 95 % CI"),
+         Line2D([], [], color=fig_style.NULL, lw=9, solid_capstyle="butt", label="permutation null, 2.5-97.5 %")]
+    ax.legend(handles=h, loc="lower right", fontsize=9, frameon=False, labelcolor=fig_style.TEXT)
+
+
+def _zero_label(ax, text):
+    ax.text(0, 1.0, " " + text, transform=ax.get_xaxis_transform(), ha="left", va="top", fontsize=9,
+            color=fig_style.TEXT2)
+
+
+def _frame_has(df, *cols):
+    return all(c in df.columns for c in cols)
+
+
+# ----------------------------------------------------------------------------------------------------- N2
+def fig_n2(metrics, primary, deltas, *, threshold):
+    plt = _plt()
+    T, N = fig_style.TEXT, fig_style.NULL
+    fig = _new_fig(21, 13.5, "Does the pre-odor state add to odor, trial position, cohort and the fly's own history?",
+                   f"{response_label(threshold)}. Left: out-of-fold ROC AUC (fly-grouped 5-fold cross-validation, mean of the "
+                   "repeats) with 95 % flies-then-trials bootstrap bars. Right: ΔAUC = full minus baseline with the "
+                   "same bars; grey band = feature-block permutation null (2.5-97.5 %). Only the three primary rows are "
+                   "confirmatory (Holm across them); every other row is exploratory.")
+    top, bot = fig._n_margins[0] - 0.03, fig._n_margins[1] + 0.02
+    gs = fig.add_gridspec(3, 1, left=0.11, right=0.30, top=top, bottom=bot, hspace=0.75)
+    gsr = fig.add_gridspec(1, 1, left=0.55, right=0.72, top=top, bottom=bot)
+    m = metrics
+    if _frame_has(m, "target", "family", "validation", "window"):
+        m = m[(m["target"] == "responded") & (m["family"] == "logistic") & (m["validation"] == "sgkf")
+              & (m["window"] == "pre")]
+    vals = []
+    for col in ("score", "ci_lo", "ci_hi"):
+        if col in m.columns:
+            vals += list(pd.to_numeric(m[col], errors="coerce"))
+    xlim = _lims(vals, (0.3, 0.8), include=(0.5,))
+    left_axes = []
+    for i, w in enumerate(cd.SENSITIVITY_SETS):
+        ax = fig.add_subplot(gs[i, 0])
+        left_axes.append(ax)
+        d = _tab(m, "set", f"both_{w}")
+        n_txt = ""
+        if len(d):
+            n_txt = "\n" + fig_style.n_text(int(d["n_trials"].iloc[0]), int(d["n_flies"].iloc[0]))
+        _style(ax, _wrap(set_label(f"both_{w}"), 46) + n_txt, "ROC AUC (out-of-fold, mean of the repeats)")
+        ax.yaxis.grid(False)
+        names = list(MODEL_ORDER)
+        ys = {nm: len(names) - 1 - j for j, nm in enumerate(names)}
+        ax.set_yticks(list(ys.values()))
+        ax.set_yticklabels([MODEL_LABELS[nm] for nm in names], fontsize=9, color=T)
+        ax.set_xlim(*xlim)
+        ax.set_ylim(-0.7, len(names) + 0.4)
+        ax.axvline(0.5, color=N, ls="--", lw=1.2)
+        ax.text(0.5, 1.0, " chance", transform=ax.get_xaxis_transform(), ha="left", va="top", fontsize=9,
+                color=fig_style.TEXT2)
+        if d.empty:
+            _no_rows(ax)
+            continue
+        for nm in names:
+            r = d[d["model_name"] == nm]
+            if r.empty:
+                continue
+            r = r.iloc[0]
+            if str(r["status"]) != "ok" or not np.isfinite(_num(r["score"])):
+                continue
+            ax.plot([r["ci_lo"], r["ci_hi"]], [ys[nm]] * 2, color=T, lw=1.5)
+            shuffled = nm == "full (labels shuffled)"
+            ax.plot([r["score"]], [ys[nm]], marker="o", ms=7, ls="none", color=T, mfc="white" if shuffled else T)
+        if (d["status"].astype(str) != "ok").all():
+            st = d.iloc[0]
+            _note(ax, f"underpowered (n = {int(st['n_trials'])} trials, {int(st['n_flies'])} flies)")
+    # right: forest of responded delta AUC rows
+    ax = fig.add_subplot(gsr[0, 0])
+    rows = []
+    P = primary
+    if len(P):
+        rows.append(("header", KIND_LABELS["primary"]))
+        for w in cd.SENSITIVITY_SETS:
+            r = _tab(P, "sens_set", w)
+            if len(r):
+                rows.append(("row", _short_set(f"both_{w}"), r.iloc[0], True))
+        rows.append(("gap",))
+    D = deltas[deltas["target"] == "responded"] if _frame_has(deltas, "target") else deltas
+    kinds = list(dict.fromkeys(D["kind"])) if _frame_has(D, "kind") else []
+    kinds.sort(key=lambda k: KIND_ORDER.index(k) if k in KIND_ORDER else KIND_ORDER.index("unstarved") + 0.5)
+    for k in kinds:
+        rk = D[D["kind"] == k]
+        head = KIND_LABELS.get(k, k)
+        if k in CONTRAST_KINDS:
+            head += "  —  " + CONTRAST_NOTE
+        rows.append(("header", head))
+        order = {w: i for i, w in enumerate(cd.SENSITIVITY_SETS)}
+        rk = rk.assign(_o=[order.get(s, 9) for s in rk["sens_set"]]).sort_values("_o", kind="stable")
+        for _, r in rk.iterrows():
+            sset = str(r["set"])
+            rows.append(("row", _short_set(sset), r, False))
+        rows.append(("gap",))
+    if not rows:
+        _style(ax, "ΔAUC of the full model over its baseline", "ΔAUC (with pre-odor state − baseline)")
+        _no_rows(ax)
+    else:
+        _style(ax, "ΔAUC of the full model over its baseline (responses)", "ΔAUC (with pre-odor state − baseline)")
+        allv = []
+        for it in rows:
+            if it[0] == "row" and str(it[2].get("status")) == "ok":
+                allv += [_num(it[2].get(c)) for c in ("delta_lo", "delta_hi", "null_lo", "null_hi")]
+        _forest_rows(ax, rows, xlabel="ΔAUC (with pre-odor state − baseline)",
+                     count_cols=[("n_trials", "trials"), ("n_flies", "flies"), ("n_events", "responses")],
+                     with_p=True)
+        ax.set_xlim(*_lims(allv, (-0.2, 0.2), include=(0.0,)))
+        _zero_label(ax, "0 = no gain")
+        _forest_legend(ax, "ΔAUC")
+    _foot(fig, "B0 = odor, trial position, cohort/group; B1 = B0 + previous outcome; B2 = B1 + the fly's response rate on "
+               "its other trials; full = B2 + the pre-odor state. Primary and exploratory rows fit Odor10sP's test plus "
+               "the Sensitivity rows of one set; contrast rows are restricted to the odors the starved and unstarved "
+               "flies share.")
+    return fig
+
+
+# ----------------------------------------------------------------------------------------------------- N3 / N7
+def _calib_panel(ax, sub, threshold, title):
+    T, N = fig_style.TEXT, fig_style.NULL
+    n_txt = ""
+    if len(sub) and _frame_has(sub, "panel_n_trials", "panel_n_flies"):
+        n_txt = "\n" + fig_style.n_text(int(sub["panel_n_trials"].iloc[0]), int(sub["panel_n_flies"].iloc[0]))
+    _style(ax, title + n_txt, "predicted probability of a response", "observed " + response_label(threshold) + " rate")
+    ax.set_xlim(0, 1)
+    ax.set_ylim(0, 1)
+    ax.plot([0, 1], [0, 1], color=N, ls=":", lw=1.3)
+    ax.text(0.98, 0.02, "dotted: perfect calibration", ha="right", va="bottom", fontsize=9, color=fig_style.TEXT2)
+    if sub.empty:
+        _no_rows(ax)
+        return
+    n_bad = 0
+    for model, ls, mfc in (("full", "-", T), ("B2", "--", "white")):
+        g = sub[sub["model"] == model].sort_values("bin")
+        if g.empty:
+            continue
+        ok = g[_bool(g["floor_ok"])]
+        bad = g[~_bool(g["floor_ok"])]
+        n_bad += len(bad)
+        b = float(g["brier"].iloc[0])
+        label = f"{model} (Brier {b:.3f})"
+        if len(bad):
+            ax.plot(bad["p_mean"], bad["rate"], ls="none", marker="o", ms=5, mfc="none", mec=N, color=N)
+        if len(ok):
+            ax.errorbar(ok["p_mean"], ok["rate"], yerr=[ok["rate"] - ok["ci_lo"], ok["ci_hi"] - ok["rate"]], color=T,
+                        ls=ls, marker="o", mfc=mfc, ms=5, capsize=2, lw=1.2, label=label)
+        else:
+            ax.plot([], [], color=T, ls=ls, marker="o", mfc=mfc, label=label)
+    ax.legend(loc="upper left", fontsize=9, frameon=False, labelcolor=T)
+    if n_bad:
+        ax.text(0.02, 0.70, f"underpowered (n = {n_bad} bins, hollow grey)", fontsize=9, color=fig_style.TEXT2,
+                transform=ax.transAxes, va="top", bbox=dict(fc="white", ec="none", alpha=0.85, pad=1))
+
+
+def fig_n3(cal, *, threshold):
+    fig = _new_fig(15, 14.5, "Are the predicted response probabilities calibrated, and does the pre-odor state help?",
+                   f"{response_label(threshold)}. Out-of-fold predicted probability (deciles of the prediction) against the "
+                   "pooled observed rate; bars are 95 % flies-then-trials bootstrap intervals, drawn only for bins with "
+                   "≥ 8 flies and ≥ 20 trials (smaller bins are hollow grey). One row per primary fit.",
+                   top_in=1.5)
+    gs = fig.add_gridspec(3, 3, left=0.07, right=0.99, top=fig._n_margins[0] - 0.045, bottom=fig._n_margins[1] + 0.03,
+                          hspace=0.95, wspace=0.28)
+    for i, w in enumerate(cd.SENSITIVITY_SETS):
+        cols = ["All trials", cd.COHORTS["odor10sp"].label, cd.SENSITIVITY_SET_LABELS[w]]
+        row = _tab(cal, "row_id", f"primary_{w}")
+        for j, c in enumerate(cols):
+            ax = fig.add_subplot(gs[i, j])
+            _calib_panel(ax, _tab(row, "panel", c), threshold, c)
+            if j == 0:
+                fig.text(ax.get_position().x0, ax.get_position().y1 + 0.62 / fig.get_size_inches()[1],
+                         "Fit on " + set_label(f"both_{w}"), ha="left", va="bottom", fontsize=10.5,
+                         fontweight="bold", color=fig_style.TEXT)
+    _foot(fig, "Full is the model with the pre-odor state; B2 is odor, trial position, cohort/group, the previous outcome and "
+               "the fly's response rate on its other trials. Legend values are Brier scores (lower is better).")
+    return fig
+
+
+def fig_n7(held, cal, *, threshold):
+    T, N = fig_style.TEXT, fig_style.NULL
+    fig = _new_fig(15, 13.5, "Does a model fitted on Odor10sP and Sensitivity carry over to 3Oct July?",
+                   f"{response_label(threshold)}. Each Sensitivity set's fit is applied to the 3Oct July flies unchanged. "
+                   "Left: ROC AUC with 95 % flies-then-trials bootstrap bars. Right: calibration of the same predictions. "
+                   "3Oct July is never in a training set.", top_in=1.45)
+    gs = fig.add_gridspec(3, 2, width_ratios=[1, 1], left=0.15, right=0.98, top=fig._n_margins[0] - 0.045,
+                          bottom=fig._n_margins[1] + 0.03, hspace=0.9, wspace=0.35)
+    vals = []
+    for c in ("model_lo", "model_hi", "base_lo", "base_hi", "model_score", "base_score"):
+        if c in held.columns:
+            vals += list(pd.to_numeric(held[c], errors="coerce"))
+    xlim = _lims(vals, (0.2, 0.9), include=(0.5,))
+    for i, w in enumerate(cd.SENSITIVITY_SETS):
+        ax = fig.add_subplot(gs[i, 0])
+        h = _tab(held, "train_set", f"both_{w}")
+        title = _wrap("Fit on " + set_label(f"both_{w}"), 44)
+        if len(h):
+            title += "\n" + fig_style.n_text(int(h["n_trials"].iloc[0]), int(h["n_flies"].iloc[0]))
+        _style(ax, title, "ROC AUC on 3Oct July")
+        ax.yaxis.grid(False)
+        ax.set_xlim(*xlim)
+        ax.set_ylim(-0.7, 2.0)
+        ax.set_yticks([1, 0])
+        ax.set_yticklabels(["full", "B2"], fontsize=9, color=T)
+        ax.axvline(0.5, color=N, ls="--", lw=1.2)
+        ax.text(0.5, 1.0, " chance", transform=ax.get_xaxis_transform(), ha="left", va="top", fontsize=9,
+                color=fig_style.TEXT2)
+        if h.empty:
+            _no_rows(ax)
+        elif str(h["status"].iloc[0]) != "ok":
+            _note(ax, f"3Oct held-out: {h['status'].iloc[0]}")
+        else:
+            h = h.iloc[0]
+            for y, pre, mfc in ((1, "model", T), (0, "base", "white")):
+                ax.plot([h[f"{pre}_lo"], h[f"{pre}_hi"]], [y, y], color=T, lw=1.5)
+                ax.plot([h[f"{pre}_score"]], [y], marker="o", ms=7, ls="none", color=T, mfc=mfc)
+            if _num(h.get("n_unseen_odor")) > 0:
+                ax.text(0.02, 0.5, f"{int(h['n_unseen_odor'])} trials use an odor the training set never had",
+                        transform=ax.transAxes, fontsize=9, color=fig_style.TEXT2, va="center")
+        ax2 = fig.add_subplot(gs[i, 1])
+        _calib_panel(ax2, _tab(cal, "row_id", f"heldout_{w}"), threshold, "3Oct July calibration")
+    _foot(fig, "Fitted on Odor10sP + Sensitivity, applied unchanged; never trained on 3Oct; old glue. Filled = full model, "
+               "open = B2 baseline.")
+    return fig
+
+
+# ----------------------------------------------------------------------------------------------------- N4
+def fig_n4(coefs, *, threshold):
+    T, N = fig_style.TEXT, fig_style.NULL
+    fig = _new_fig(17, 13.5, "Which pre-odor features carry the weight in the full model?",
+                   f"{response_label(threshold)}. Coefficients of the full L2 logistic model per standard deviation of "
+                   "each feature, averaged over the cross-validation fits; whiskers show the 2.5-97.5 % spread across "
+                   "those fits. One panel per feature block and primary set; all panels share one x range.",
+                   top_in=1.5)
+    gs = fig.add_gridspec(3, 3, left=0.2, right=0.985, top=fig._n_margins[0] - 0.035, bottom=fig._n_margins[1] + 0.03,
+                          hspace=0.6, wspace=0.95)
+    blocks = (("abdomen", sp.ABD_FEATURES, fig_style.ABD), ("proboscis", sp.PER_FEATURES, fig_style.PER),
+              ("history", sp.HIST_COLS, fig_style.TEXT2))
+    lo = pd.to_numeric(coefs.get("coef_p2_5", pd.Series(dtype=float)), errors="coerce")
+    hi = pd.to_numeric(coefs.get("coef_p97_5", pd.Series(dtype=float)), errors="coerce")
+    xlim = _lims(list(lo) + list(hi), (-1, 1), include=(0.0,))
+    for i, (block, feats, color) in enumerate(blocks):
+        for j, w in enumerate(cd.SENSITIVITY_SETS):
+            ax = fig.add_subplot(gs[i, j])
+            c = _tab(_tab(coefs, "row_id", f"primary_{w}"), "block", block)
+            title = f"{block}: {_wrap(set_label(f'both_{w}'), 40)}"
+            if i == 0:
+                allc = _tab(coefs, "row_id", f"primary_{w}")
+                if len(allc):
+                    title += "\n" + fig_style.n_text(int(allc["n_trials"].iloc[0]), int(allc["n_flies"].iloc[0]))
+            _style(ax, title, "log-odds per SD (L2 logistic, full model)")
+            ax.yaxis.grid(False)
+            ax.set_xlim(*xlim)
+            ax.set_ylim(len(feats) - 0.4, -1.1)
+            ax.set_yticks(range(len(feats)))
+            ax.set_yticklabels([FEATURE_LABELS[f] for f in feats], fontsize=9, color=T)
+            ax.axvline(0, color=N, ls="--", lw=1.2)
+            ax.text(0, 1.0, " 0 = no effect", transform=ax.get_xaxis_transform(), ha="left", va="top", fontsize=9,
+                    color=fig_style.TEXT2)
+            if c.empty:
+                _no_rows(ax)
+                continue
+            for k, f in enumerate(feats):
+                r = c[c["feature"] == f]
+                if r.empty:
+                    continue
+                r = r.iloc[0]
+                ax.barh([k], [r["coef_mean"]], height=0.55, color=color)
+                ax.plot([r["coef_p2_5"], r["coef_p97_5"]], [k, k], color=T, lw=1.4)
+    _foot(fig, "Whiskers are the spread across the cross-validation fits, not a confidence interval. A feature block has one "
+               "colour per panel; the panel title, not the colour, names the block.")
+    return fig
+
+
+# ----------------------------------------------------------------------------------------------------- N5
+def fig_n5(gee, *, threshold):
+    from matplotlib.lines import Line2D
+    T, N = fig_style.TEXT, fig_style.NULL
+    fig = _new_fig(20, 12, "Is the pre-odor state tied to a response within a fly, or only between flies?",
+                   f"{response_label(threshold)}. GEE (logistic, exchangeable by fly) with one feature per fit, split into a "
+                   "within-fly part (a trial's deviation from the fly's own mean) and a between-fly part (the fly's mean). "
+                   "Odds ratio per SD with robust 95 % intervals. Sensitivity sets appear three ways; sets with too few "
+                   "events per parameter are not fitted.", top_in=1.5)
+    names = [f"both_{w}" for w in cd.SENSITIVITY_SETS] + ["starved"] + [f"unstarved_{w}" for w in cd.SENSITIVITY_SETS]
+    gs = fig.add_gridspec(2, 4, left=0.2, right=0.985, top=fig._n_margins[0] - 0.045, bottom=fig._n_margins[1] + 0.03,
+                          hspace=0.6, wspace=0.12)
+    feats = list(sp.STATE_FEATURES)
+    ors = []
+    for c in ("or_lo", "or_hi"):
+        if c in gee.columns:
+            ors += list(pd.to_numeric(gee[c], errors="coerce"))
+    ors = [v for v in ors if np.isfinite(v) and v > 0]
+    xlim = (max(min(ors) * 0.8, 1e-2), min(max(ors) * 1.25, 1e2)) if ors else (0.25, 4.0)
+    first = None
+    for k, s in enumerate(names):
+        ax = fig.add_subplot(gs[k // 4, k % 4])
+        g = _tab(gee, "set", s)
+        title = _wrap(set_label(s), 36)
+        if len(g) and _frame_has(g, "n_obs", "n_groups"):
+            title += "\n" + fig_style.n_text(int(g["n_obs"].iloc[0]), int(g["n_groups"].iloc[0]))
+        _style(ax, title, "odds ratio per SD (GEE, robust 95 % CI)")
+        ax.set_xscale("log")
+        ax.set_xlim(*xlim)
+        ax.yaxis.grid(False)
+        ax.set_ylim(len(feats) - 0.4, -1.1)
+        ax.set_yticks(range(len(feats)))
+        ax.set_yticklabels([FEATURE_LABELS[f] if k % 4 == 0 else "" for f in feats], fontsize=9, color=T)
+        ax.axvline(1, color=N, ls="--", lw=1.2)
+        ax.text(1, 1.0, " 1 = no association", transform=ax.get_xaxis_transform(), ha="left", va="top",
+                fontsize=9, color=fig_style.TEXT2)
+        if g.empty:
+            _no_rows(ax)
+            continue
+        est = False
+        for comp, off, mk, mfc in (("within", -0.17, "o", T), ("between", 0.17, "s", "white")):
+            c = g[g["component"] == comp]
+            for i, f in enumerate(feats):
+                r = c[c["feature"] == f]
+                if r.empty or not np.isfinite(_num(r.iloc[0].get("odds_ratio"))):
+                    continue
+                r = r.iloc[0]
+                est = True
+                ax.plot([r["or_lo"], r["or_hi"]], [i + off] * 2, color=T, lw=1.3)
+                ax.plot([r["odds_ratio"]], [i + off], marker=mk, mfc=mfc, color=T, ms=6, ls="none")
+                if np.isfinite(_num(r.get("p_holm"))) and r["p_holm"] < 0.05:
+                    ax.text(r["or_hi"] * 1.06, i + off, "*", ha="left", va="center", fontsize=11, color=T)
+        if not est:
+            st = str(g["status"].iloc[0])
+            msg = f"{st}"
+            if "EPV" in st:
+                msg += (f"\n{int(g['n_events'].iloc[0])} events, {int(g['n_params'].iloc[0])} parameters "
+                        f"(EPV {g['epv'].iloc[0]:.1f}; fitted only at EPV ≥ 10)")
+            _note(ax, msg)
+    ax8 = fig.add_subplot(gs[1, 3])
+    ax8.axis("off")
+    ax8.legend(handles=[Line2D([], [], color=T, marker="o", mfc=T, ls="-", label="within-fly (filled circle)"),
+                        Line2D([], [], color=T, marker="s", mfc="white", ls="-", label="between-fly (open square)")],
+               loc="center", fontsize=10, frameon=False, labelcolor=T)
+    _foot(fig, "* Holm-adjusted p < 0.05; Holm within each component (within-fly, between-fly) across all sets and features "
+               "shown. GEE is a sensitivity check; the primary test is N2.")
+    return fig
+
+
+# ----------------------------------------------------------------------------------------------------- N6
+def fig_n6(deltas, r2):
+    fig = _new_fig(21, 7.5, "Do the pre-odor features also predict onset tucks or the size of the proboscis response?",
+                   "Secondary targets, exploratory. Left: ΔAUC (full minus B2) for an abdomen tuck at odor onset; right: "
+                   "ΔR² (full minus B2) for the peak proboscis extension in the first 10 s of odor. Bars are 95 % "
+                   "flies-then-trials bootstrap intervals; grey bands are the feature-block permutation null (2.5-97.5 %). "
+                   "Each Sensitivity set is shown separately.", top_in=1.45)
+    gs = fig.add_gridspec(1, 2, left=0.20, right=0.84, top=fig._n_margins[0] - 0.08, bottom=fig._n_margins[1] + 0.08,
+                          wspace=1.15, width_ratios=[1, 1])
+    specs = [("tuck", "tuck_starved", deltas, "ΔAUC, onset tuck (with pre-odor state − B2)", "n_events", "tucks",
+              "onset tuck"),
+             ("peak", None, r2, "ΔR², peak PER in the first 10 s of odor", None, None,
+              "peak proboscis extension")]
+    for i, (kind, extra, df, xl, ecol, ename, title) in enumerate(specs):
+        ax = fig.add_subplot(gs[0, i])
+        _style(ax, title, xl)
+        rows = []
+        for w in cd.SENSITIVITY_SETS:
+            r = _tab(df, "row_id", f"{kind}_{w}")
+            if len(r):
+                rows.append(("row", _short_set(f"both_{w}"), r.iloc[0], False))
+        if extra:
+            r = _tab(df, "row_id", extra)
+            if len(r):
+                rows.append(("row", set_label("starved"), r.iloc[0], False))
+        if not rows:
+            _no_rows(ax)
+            continue
+        cc = [("n_trials", "trials"), ("n_flies", "flies")] + ([(ecol, ename)] if ecol else [])
+        vals = []
+        for it in rows:
+            if str(it[2].get("status")) == "ok":
+                vals += [_num(it[2].get(c)) for c in ("delta_lo", "delta_hi", "null_lo", "null_hi")]
+        _forest_rows(ax, rows, xlabel=xl, count_cols=cc, with_p=False)
+        ax.set_xlim(*_lims(vals, (-0.2, 0.2), include=(0.0,)))
+        _zero_label(ax, "0 = no gain")
+        if kind == "tuck":
+            ax.text(0.0, 0.02, "tuck detector validated on Odor10sP only", transform=ax.transAxes, ha="left",
+                    va="bottom", fontsize=9, color=fig_style.TEXT2)
+    _foot(fig, "Rows fit Odor10sP's test plus the Sensitivity rows of one set (cohort as a feature); the starved row is "
+               "Odor10sP's test alone.")
+    return fig
+
+
+# ----------------------------------------------------------------------------------------------------- N8
+def fig_n8(by_odor, *, threshold):
+    T, N = fig_style.TEXT, fig_style.NULL
+    fig = _new_fig(20, 9.5, "Does the pre-odor state help more for starved or for unstarved flies, odor by odor?",
+                   f"{response_label(threshold)}. ΔAUC (full − B2) on each odor's out-of-fold predictions of the row's "
+                   "own fit (no refit); a cell needs ≥ 20 responses from ≥ 8 flies; confidence intervals only, no test. "
+                   "Starved flies are Odor10sP's test after training; unstarved flies are Sensitivity, shown three ways.",
+                   top_in=1.5)
+    rows_ids = ["starved"] + [f"unstarved_{w}" for w in cd.SENSITIVITY_SETS]
+    gs = fig.add_gridspec(1, 4, left=0.13, right=0.99, top=fig._n_margins[0] - 0.02, bottom=fig._n_margins[1] + 0.05,
+                          wspace=0.08)
+    levels = list(dict.fromkeys(by_odor["level"])) if _frame_has(by_odor, "level") else []
+    vals = []
+    for c in ("delta", "delta_lo", "delta_hi"):
+        if c in by_odor.columns:
+            vals += list(pd.to_numeric(by_odor[c], errors="coerce"))
+    xlim = _lims(vals, (-0.3, 0.3), include=(0.0,))
+    first = None
+    for k, rid in enumerate(rows_ids):
+        ax = fig.add_subplot(gs[0, k])
+        d = _tab(by_odor, "row_id", rid)
+        title = _wrap(set_label(rid), 34)
+        alld = d[d["level"] == "all shared odors"] if len(d) else d
+        if len(alld):
+            title += "\n" + fig_style.n_text(int(alld["n_trials"].iloc[0]), int(alld["n_flies"].iloc[0]))
+        _style(ax, title, "ΔAUC (full − B2) within the odor")
+        ax.yaxis.grid(False)
+        ax.set_xlim(*xlim)
+        ax.axvline(0, color=N, ls="--", lw=1.2)
+        ax.text(0, 1.0, " 0 = no gain", transform=ax.get_xaxis_transform(), ha="left", va="bottom", fontsize=9,
+                color=fig_style.TEXT2)
+        if levels:
+            ax.set_ylim(len(levels) - 0.4, -0.6)
+            ax.set_yticks(range(len(levels)))
+            ax.set_yticklabels(levels if k == 0 else [""] * len(levels), fontsize=9, color=T)
+        if d.empty:
+            _no_rows(ax)
+            continue
+        for i, lv in enumerate(levels):
+            r = d[d["level"] == lv]
+            if r.empty:
+                continue
+            r = r.iloc[0]
+            if str(r["status"]) == "ok" and np.isfinite(_num(r["delta"])):
+                bold = lv == "all shared odors"
+                ax.plot([r["delta_lo"], r["delta_hi"]], [i, i], color=T, lw=2.2 if bold else 1.4)
+                ax.plot([r["delta"]], [i], marker="o", color=T, ms=8 if bold else 6, ls="none")
+            else:
+                ax.text(0.03, i, f"underpowered (n = {int(r['n_trials'])} trials, {int(r['n_events'])} responses)",
+                        transform=ax.get_yaxis_transform(), ha="left", va="center", fontsize=9, color=fig_style.TEXT2)
+    _foot(fig, "Starved row: Odor10sP's test trials. Unstarved rows: the Sensitivity rows of one set. Both are restricted to "
+               "the odors the two groups share; 'all shared odors' pools them.")
+    return fig
+
+
+# ----------------------------------------------------------------------------------------------------- plot
+def cmd_plot(a) -> None:
+    out, data = Path(a.out_dir), Path(a.data_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    k = int(json.loads((data / "N_build_meta.json").read_text())["binary_threshold"])
+
+    def r(name):
+        return pd.read_csv(out / name)
+
+    held = r("N_heldout_3oct.csv")
+    figs = {FIG_NAMES[0]: fig_n1(r("N_response_by_decile.csv"), threshold=k),
+            FIG_NAMES[1]: fig_n2(r("N_model_metrics.csv"), r("N_primary.csv"), r("N_delta_auc.csv"), threshold=k),
+            FIG_NAMES[2]: fig_n3(r("N_calibration.csv"), threshold=k),
+            FIG_NAMES[3]: fig_n4(r("N_coefficients.csv"), threshold=k),
+            FIG_NAMES[4]: fig_n5(r("N_within_between_gee.csv"), threshold=k),
+            FIG_NAMES[5]: fig_n6(r("N_delta_auc.csv"), r("N_peak_r2.csv")),
+            FIG_NAMES[6]: fig_n8(r("N_delta_auc_by_odor.csv"), threshold=k)}
+    if (held["status"].astype(str) == "ok").any():
+        figs[HELDOUT_FIG] = fig_n7(held, r("N_calibration.csv"), threshold=k)
+    for name, fig in figs.items():
+        fig_style.save(fig, out / name)
+    print(f"[plot] {len(figs)} figures")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -405,7 +1097,7 @@ def main(argv=None) -> None:
         cmd_build(a)
     if a.command in ("analyze", "all"):
         cmd_analyze(a)
-    if a.command == "plot":
+    if a.command in ("plot", "all"):
         cmd_plot(a)
 
 

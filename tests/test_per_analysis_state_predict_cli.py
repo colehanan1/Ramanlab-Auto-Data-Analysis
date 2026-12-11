@@ -1,5 +1,10 @@
 import json
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+from matplotlib.text import Text
 import numpy as np, pandas as pd, pytest
+from per_analysis import fig_style
 from per_analysis import coupling_data as cd
 from per_analysis import fly_stats
 from per_analysis import state_predict as sp
@@ -176,6 +181,8 @@ def test_cli_without_3oct_skips_heldout(layer, tmp_path, monkeypatch):
     _fast(monkeypatch)
     _run(tmp_path, "build", "analyze")
     assert pd.read_csv(tmp_path / "out" / "N_heldout_3oct.csv").status.tolist() == ["no_3oct_rows"] * 3
+    _run(tmp_path, "plot")
+    assert not (tmp_path / "out" / cli.HELDOUT_FIG).exists()
 
 
 def test_cli_unscored_3oct_reports_status(layer, tmp_path, monkeypatch):
@@ -195,3 +202,121 @@ def test_cli_build_copies_the_layer_threshold_and_refuses_without_it(layer, tmp_
     (cd.DATA_DIR / "coupling_build_meta.json").unlink()
     with pytest.raises(FileNotFoundError, match="per_coupling_data.py build"):
         _run(tmp_path, "build")
+
+
+# ---------------------------------------------------------------------------------------------- figures (Task 10)
+@pytest.fixture(scope="module")
+def quick_out(tmp_path_factory):
+    mp = pytest.MonkeyPatch()
+    trials, traces, events = _layer(True, True, seed=0)
+    mp.setattr(cd, "load_trials", lambda cohorts=None: trials.copy())
+    mp.setattr(cd, "load_traces", lambda keys=None, signals=None: _subset(traces, keys, signals))
+    mp.setattr(cd, "load_events", lambda kinds=None: events if kinds is None else events[events.kind.isin(kinds)])
+    mp.setattr(cd, "DATA_DIR", _layer_meta(tmp_path_factory, 3))
+    root = tmp_path_factory.mktemp("n")
+    _run(root, "all")
+    yield root / "out"
+    mp.undo()
+
+
+def _texts(fig):
+    return " ".join(t.get_text() for t in fig.findobj(Text))
+
+
+def _thr(out):
+    return json.loads((out.parent / "data" / "N_build_meta.json").read_text())["binary_threshold"]
+
+
+def _figs(out):
+    r, k = (lambda n: pd.read_csv(out / n)), _thr(out)
+    return {"N1": cli.fig_n1(r("N_response_by_decile.csv"), threshold=k),
+            "N2": cli.fig_n2(r("N_model_metrics.csv"), r("N_primary.csv"), r("N_delta_auc.csv"), threshold=k),
+            "N3": cli.fig_n3(r("N_calibration.csv"), threshold=k),
+            "N4": cli.fig_n4(r("N_coefficients.csv"), threshold=k),
+            "N5": cli.fig_n5(r("N_within_between_gee.csv"), threshold=k),
+            "N6": cli.fig_n6(r("N_delta_auc.csv"), r("N_peak_r2.csv")),
+            "N7": cli.fig_n7(r("N_heldout_3oct.csv"), r("N_calibration.csv"), threshold=k),
+            "N8": cli.fig_n8(r("N_delta_auc_by_odor.csv"), threshold=k)}
+
+
+def test_figures_have_titles_labels_and_n(quick_out):
+    for name, fig in _figs(quick_out).items():
+        txt = _texts(fig)
+        assert "trials" in txt and "flies" in txt, name
+        assert all(lbl in txt for lbl in cd.SENSITIVITY_SET_LABELS.values()) and cli.PRE_CAPTION in txt, name
+        axes = [a for a in fig.axes if a.get_visible() and a.has_data()]
+        assert axes and all(a.get_xlabel() for a in axes), name
+        for a in axes:      # one line ink per panel besides NULL (F8); TEXT with TEXT2 fails the validator:
+            # node "$V" "#191919,#666666" --mode light --pairs all      (2026-12-11; $V as in the N4 test)
+            #   [FAIL] Lightness band (#191919 0.213); [FAIL] Chroma floor (both read gray);
+            #   [PASS] CVD dE 29.7 (deutan); [PASS] normal 29.7; [PASS] contrast  -> FAILED (rc=1)
+            inks = {matplotlib.colors.to_hex(ln.get_color()) for ln in a.get_lines()} - {fig_style.NULL}
+            assert len(inks) <= 1, f"{name}: {a.get_title()!r} draws {sorted(inks)}"
+        pos = [tuple(np.round(a.get_position().bounds, 4)) for a in fig.axes]
+        assert len(pos) == len(set(pos)), f"{name}: twin axes"
+    plt.close("all")
+
+
+def test_underpowered_rows_are_greyed_and_labelled(quick_out):
+    # Text ink (2026-12-11): #666666 5.74 (APCA 78.8) TEXT2 passes the 4.5:1 text minimum;
+    #                        #9a9a9a 2.81 (APCA 54.1) NULL: marks and fills only, never text.
+    k = _thr(quick_out)
+    fig = cli.fig_n2(pd.read_csv(quick_out / "N_model_metrics.csv"), pd.read_csv(quick_out / "N_primary.csv"),
+                     pd.read_csv(quick_out / "N_delta_auc.csv"), threshold=k)
+    hits = [t for t in fig.findobj(Text) if "underpowered (n = " in t.get_text()]
+    assert hits and all(matplotlib.colors.same_color(t.get_color(), fig_style.TEXT2) for t in hits)
+    for name, f in _figs(quick_out).items():              # no figure writes any text in NULL
+        assert not [t.get_text() for t in f.findobj(Text)
+                    if t.get_text() and matplotlib.colors.same_color(t.get_color(), fig_style.NULL)], name
+    plt.close("all")
+
+
+def test_figures_label_the_response_from_the_build_meta(quick_out):
+    assert _thr(quick_out) == 3                            # the fake layer's threshold, not the live 2
+    for name, fig in _figs(quick_out).items():
+        txt = _texts(fig)
+        assert "score \u2265 2" not in txt and (name == "N6" or cli.response_label(3) in txt), name
+    plt.close("all")
+
+
+def test_n4_puts_one_feature_block_in_each_panel(quick_out):
+    # V = <dataviz base>/scripts/validate_palette.js, 2026-12-11
+    # node "$V" "#7b3fa0,#0f8a6c,#666666" --mode light --pairs all      (ABD, PER, TEXT2 in one panel)
+    #   [FAIL] Chroma floor (#666666 reads gray); [FAIL] CVD separation worst #666666<->#0f8a6c dE 5.4 (deutan);
+    #   [FAIL] Normal-vision floor dE 12.2 (<15)                                    -> FAILED (rc=1)
+    # node "$V" "#7b3fa0,#0f8a6c,#9a9a9a" --mode light --pairs all      (one-panel variant with NULL for history)
+    #   [FAIL] Chroma floor (#9a9a9a reads gray); [WARN] contrast 2.81              -> FAILED (rc=1)
+    # Hence one block per panel: no panel holds two of ABD / PER / TEXT2, and the title names the block.
+    fig = cli.fig_n4(pd.read_csv(quick_out / "N_coefficients.csv"), threshold=_thr(quick_out))
+    ink = {"abdomen": fig_style.ABD, "proboscis": fig_style.PER, "history": fig_style.TEXT2}
+    seen = set()
+    for a in [a for a in fig.axes if a.patches]:
+        block = next(b for b in ink if a.get_title().startswith(b))
+        assert {matplotlib.colors.to_hex(p.get_facecolor()) for p in a.patches} == {ink[block]}, a.get_title()
+        seen.add(block)
+    assert seen == set(ink)
+    plt.close(fig)
+
+
+def test_cli_all_writes_every_figure(quick_out):
+    assert set(cli.FIG_NAMES) | {cli.HELDOUT_FIG} <= {p.name for p in quick_out.iterdir()}
+
+
+def test_empty_tables_give_no_rows_panels_not_errors():
+    k = 2
+    e = pd.DataFrame
+    for fig in (cli.fig_n1(e(columns=["panel"]), threshold=k), cli.fig_n3(e(columns=["row_id"]), threshold=k),
+                cli.fig_n4(e(columns=["row_id"]), threshold=k), cli.fig_n5(e(columns=["set"]), threshold=k),
+                cli.fig_n6(e(columns=["row_id"]), e(columns=["row_id"])),
+                cli.fig_n8(e(columns=["row_id"]), threshold=k)):
+        assert "no rows" in _texts(fig)
+        plt.close(fig)
+
+
+def test_n5_draws_estimates_and_stars_for_a_fitted_set():
+    rows = [dict(set="both_post", feature=f, component=c, odds_ratio=1.3, or_lo=0.9, or_hi=1.9, p_holm=0.01,
+                 status="ok", n_obs=100, n_groups=20, n_events=40, n_params=5, epv=8.0)
+            for f in sp.STATE_FEATURES[:3] for c in ("within", "between")]
+    fig = cli.fig_n5(pd.DataFrame(rows), threshold=2)
+    assert "*" in _texts(fig) and "n = 100 trials, 20 flies" in _texts(fig)
+    plt.close(fig)
