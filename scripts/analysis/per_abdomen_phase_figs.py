@@ -22,6 +22,7 @@ import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
 from per_analysis import tuck_data as td  # noqa: E402
+from per_analysis.cohort import COHORT  # noqa: E402
 from per_analysis.stats import holm, phase_swap_test, pooled_rate_ci, sign_flip_test  # noqa: E402
 
 DATA = td.RESULTS_ROOT / "_data"
@@ -35,7 +36,7 @@ CAT = {  # coupling category -> (phase classes, colour)
     "PER alone (abdomen at rest)": (("no abdomen movement",), "#f2a600"),
 }
 CLS2CAT = {c: k for k, (cs, _) in CAT.items() for c in cs}
-ROWS = [("IAA-Odor10sP-Training-24-1", "Odor10sP trained"), ("IAA-Odor10sP-Control-24-1", "Odor10sP control"),
+ROWS = [(COHORT.training, f"{COHORT.label} trained"), (COHORT.control, f"{COHORT.label} control"),
         ("IAA-Sensitivity-1-1", "IAA Sensitivity"), ("Hex-Sensitivity-1-0.1", "Hex Sensitivity"),
         ("3Oct-Sensitivity-1-0.1", "3-Oct Sensitivity"), ("Paraffin-Sensitivity-1-100", "Paraffin Sensitivity")]
 SENS = [r for r in ROWS if "Sensitivity" in r[0]]
@@ -115,9 +116,9 @@ def _ci_band(ax, x, m, color, label):
 def h2(ev, per, abd, alone, path, plt):
     d = ev[ev["kind"] == "extension"]
     al_ds = pd.Series(alone["dataset"])
-    al_sets = [al_ds.str.startswith("IAA-Odor10sP").to_numpy(), al_ds.str.contains("Sensitivity").to_numpy()]
+    al_sets = [al_ds.isin(COHORT.datasets).to_numpy(), al_ds.str.contains("Sensitivity").to_numpy()]
     x = (np.arange(per.shape[1]) - TRIG_PRE) / TRIG_HZ
-    sets = [("Odor10sP (trained + control)", d["group"].str.startswith("Odor10sP")),
+    sets = [(f"{COHORT.label} (trained + control)", d["dataset"].isin(COHORT.datasets)),
             ("Sensitivity (4 cohorts)", d["group"].eq("Sensitivity"))]
     show = ["Abdomen moves with the PER", "PER alone (abdomen at rest)"]
     fig, axes = plt.subplots(2, 2, figsize=(12, 7.2), sharex=True, constrained_layout=True)
@@ -146,10 +147,12 @@ def h2(ev, per, abd, alone, path, plt):
         _, lr = axes[r, 1].get_legend_handles_labels()
         axes[r, 1].text(0.99, 0.97, "n = " + " · ".join(l.split("(n=")[1].split(")")[0] for l in lr),
                         transform=axes[r, 1].transAxes, ha="right", va="top", fontsize=8.5, color=TEXT2)
-    fig.suptitle("Coupled PERs: abdomen speed climbs from ~0.6 s before the PER and peaks at PER onset.\n"
-                 "Lone PERs are sharper: a bigger out-and-back proboscis speed.  Abdomen moving alone: the "
-                 "proboscis stays still.\n(mean ± 95 % CI over events)",
-                 fontsize=12, color=TEXT, x=0.01, ha="left")
+    head = ("Coupled PERs: abdomen speed climbs from ~0.6 s before the PER and peaks at PER onset.\n"
+            "Lone PERs are sharper: a bigger out-and-back proboscis speed.  Abdomen moving alone: the "
+            "proboscis stays still.\n" if COHORT.key == "odor10sp" else       # Odor10sP-run findings
+            "Extensions that move with the abdomen vs lone extensions, and abdomen movements with no PER:\n"
+            "PER speed (left) and abdomen speed (right) around the event.\n")
+    fig.suptitle(head + "(mean ± 95 % CI over events)", fontsize=12, color=TEXT, x=0.01, ha="left")
     fig.savefig(path, dpi=170)
     plt.close(fig)
 
@@ -187,9 +190,17 @@ def h3(r0, path, plt):
                   color=TEXT2)
     _style(ax)
     ax.legend(frameon=False, fontsize=9, loc="center left")
-    fig.suptitle("Do the proboscis and the abdomen speed up at the same moments?  Yes, weakly (r ≈ 0.2) —\n"
-                 "and cutting the PERs out does not lower it: the shared motion is mostly small, not PERs.\n"
-                 "(mean over trials, 95 % CI by resampling flies)", fontsize=11, color=TEXT, x=0.01, ha="left")
+    if COHORT.key == "odor10sp":                        # the Odor10sP-run finding
+        head = ("Do the proboscis and the abdomen speed up at the same moments?  Yes, weakly (r ≈ 0.2) —\n"
+                "and cutting the PERs out does not lower it: the shared motion is mostly small, not PERs.\n")
+    else:
+        o = pd.DataFrame(out)
+        mine = o[o["dataset"].isin(COHORT.datasets) & o["condition"].eq("all")]["mean_r"]
+        sens = o[o["dataset"].str.contains("Sensitivity") & o["condition"].eq("all")]["mean_r"]
+        head = ("Do the proboscis and the abdomen speed up at the same moments?  "
+                f"r = {mine.min():.2f}–{mine.max():.2f} in {COHORT.label}, {sens.min():.2f}–{sens.max():.2f} in "
+                "Sensitivity.\nLighter dots: the same r with the coupled PERs, or every PER, cut out (±1 s).\n")
+    fig.suptitle(head + "(mean over trials, 95 % CI by resampling flies)", fontsize=11, color=TEXT, x=0.01, ha="left")
     fig.savefig(path, dpi=170)
     plt.close(fig)
     return pd.DataFrame(out)

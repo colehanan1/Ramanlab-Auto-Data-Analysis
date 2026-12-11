@@ -5,11 +5,12 @@
     PYTHONPATH=src <yolo-env python> scripts/analysis/per_abdomen_phase.py build [--workers 8]
     PYTHONPATH=src <yolo-env python> scripts/analysis/per_abdomen_phase.py analyze
 
-Trials: Part C's set -- IAA-Odor10sP Training + Control testing (unflagged), Pair First/Second
+Trials: Part C's set -- the starved Training + Control testing trials of the ``PER_COHORT`` cohort
+(default IAA-Odor10sP, unflagged; ``PER_COHORT=3oct-july``: the 3Oct-24-0.1 roster), Pair First/Second
 testing and the four Sensitivity cohorts' pre-test + testing (unflagged, day-window flies).
 Light-only trials dropped. PER = production tracking (main YOLO model) only.
 
-Output: Results/PER-Retractions/G_abdomen_phase/
+Output: <cohort results root>/G_abdomen_phase/ (default Results/PER-Retractions/G_abdomen_phase/)
 """
 from __future__ import annotations
 
@@ -30,10 +31,13 @@ from per_analysis import abdomen_coupling as ac  # noqa: E402
 from per_analysis import abdomen_phase as ap  # noqa: E402
 from per_analysis import activity as act  # noqa: E402
 from per_analysis import tuck_data as td  # noqa: E402
+from per_analysis.cohort import COHORT  # noqa: E402
 
 OUT = td.RESULTS_ROOT / "G_abdomen_phase"
 DATA = td.RESULTS_ROOT / "_data"
-ODOR10SP = ["IAA-Odor10sP-Training-24-1", "IAA-Odor10sP-Control-24-1"]
+ODOR10SP = COHORT.datasets                    # the starved Training + Control pair (name kept from Odor10sP)
+TRAINED_GRP, CONTROL_GRP = f"{COHORT.label} Trained", f"{COHORT.label} Control"
+STARVED_SET = f"{COHORT.label} (trained + control)"
 PAIR = ["IAA-PairFirst-Control-1-1", "IAA-PairSecond-Control-1-1"]
 SENS = ["IAA-Sensitivity-1-1", "Hex-Sensitivity-1-0.1", "3Oct-Sensitivity-1-0.1", "Paraffin-Sensitivity-1-100"]
 E_UNSTARVED = PAIR + ["Hex-Sensitivity-1-0.1", "Paraffin-Sensitivity-1-100"]   # Part E's unstarved set
@@ -44,11 +48,27 @@ XC_HZ = 10.0
 XC_LAG_S = 5.0
 PREDICTIONS = Path("/home/ramanlab/Documents/cole/Data/CSVs-New-Opto-Flys/model_predictions.csv")
 HUMAN = Path("/home/ramanlab/Documents/cole/Data/CSVs-New-Opto-Flys/blinded_video_scores.csv")
+SCORE_KEY = ["dataset", "fly", "fly_number", "trial_label"]
 
 
-def group_of(ds: str) -> str:
-    return {ODOR10SP[0]: "Odor10sP Trained", ODOR10SP[1]: "Odor10sP Control"}.get(
+def group_of(ds: str, cohort=COHORT) -> str:
+    return {cohort.training: f"{cohort.label} Trained", cohort.control: f"{cohort.label} Control"}.get(
         ds, "Sensitivity" if ds in SENS else "Pair")
+
+
+def merge_model_scores(prod: pd.DataFrame, extra: pd.DataFrame | None, datasets) -> pd.DataFrame:
+    """Model scores, one row per trial: ``extra`` (the cohort's own predictions file) wins for its
+    ``datasets``; every other trial -- and any of those datasets' trials ``extra`` lacks -- comes from
+    the production file ``prod``."""
+    cols = SCORE_KEY + ["score"]
+    prod = prod[cols].copy()
+    if extra is None or not len(extra):
+        return prod.reset_index(drop=True)
+    extra = extra.loc[extra["dataset"].isin(list(datasets)), cols].copy()
+    key = lambda d: list(zip(*(d[c].astype(str) for c in SCORE_KEY)))  # noqa: E731
+    have = set(key(extra))
+    keep = prod[[k not in have for k in key(prod)]]
+    return pd.concat([extra, keep], ignore_index=True)
 
 
 # ---------------------------------------------------------------- per trial ----
@@ -194,7 +214,9 @@ def build_index() -> pd.DataFrame:
     from per_analysis.config import load_windows
     w = load_windows()[0]
     win = (w.start.strftime("%H:%M"), w.end.strftime("%H:%M"))
-    parts = [td.trial_index(td.load_roster(ODOR10SP), phases=("testing",))]
+    own = td.trial_index(td.load_roster(ODOR10SP), phases=("testing",))
+    own["odor"] = own["odor"].map(COHORT.canon_odor)      # 3Oct: bare names -> the Sensitivity panel's keys
+    parts = [own]
     for ds, ph in ((PAIR, ("testing",)), (SENS, ("pretest", "testing"))):
         parts.append(td.trial_index(td.load_roster(ds, window=win, phases=ph), phases=ph))
     idx = pd.concat(parts, ignore_index=True)
@@ -248,8 +270,13 @@ def cmd_build(a) -> None:
 
 # ---------------------------------------------------------------- analysis ----
 def _scores() -> pd.DataFrame:
-    m = pd.read_csv(PREDICTIONS, usecols=["dataset", "fly", "fly_number", "trial_label", "score"])
+    m = pd.read_csv(PREDICTIONS, usecols=SCORE_KEY + ["score"])
+    extra = (pd.read_csv(COHORT.model_scores_csv, usecols=SCORE_KEY + ["score"])
+             if COHORT.model_scores_csv is not None else None)
     m["fly_number"] = m["fly_number"].map(td.canon_fly_number)
+    if extra is not None:
+        extra["fly_number"] = extra["fly_number"].map(td.canon_fly_number)
+    m = merge_model_scores(m, extra, ODOR10SP)
     h = pd.read_csv(HUMAN, usecols=["dataset", "fly", "fly_number", "trial_type", "trial_label", "user_score"])
     h["fly_number"] = h["fly_number"].map(td.canon_fly_number)
     h["trial_label"] = h["trial_type"] + "_" + h["trial_label"].str.extract(r"_(\d+)$")[0]
@@ -311,6 +338,8 @@ def cmd_analyze(a) -> None:
     tr, ev = tr[tr["group"].ne("Pair")], ev[ev["group"].ne("Pair")]
     ev["with_abdomen"] = ev["cls"].ne("no abdomen movement")
     md = ["# G — PER vs abdomen movement phase", "",
+          f"Starved cohort: **{COHORT.label}** ({ODOR10SP[0]} = trained, {ODOR10SP[1]} = control; "
+          f"{COHORT.odor_s:g} s odor). Comparison: the 4 Sensitivity cohorts (unstarved).", "",
           "Abdomen movement = bend >= 10° from a local rest, up OR down, >= 0.3 s, lasting until it is back",
           "at rest (user rule 2026-12-09). PER events from the main YOLO model's tracking: extensions",
           "(>= 0.25 eye widths above rest, >= 0.3 s) and the frozen clear-tuck detector. Chance = the same",
@@ -320,7 +349,7 @@ def cmd_analyze(a) -> None:
 
     # G1 phase classes vs chance
     rows = []
-    ev["set"] = np.where(ev["group"].str.startswith("Odor10sP"), ev["group"], ev["group"])
+    ev["set"] = ev["group"]
     for (grp, kind), g in ev.groupby(["set", "kind"]):
         n = len(g)
         for c in ap.CLASSES:
@@ -345,8 +374,7 @@ def cmd_analyze(a) -> None:
     key_grp = pd.Series(z["keys"]).map(tr.set_index("trial_key")["group"])
     fig, ax = plt.subplots(figsize=(7, 4), constrained_layout=True)
     g2 = []
-    for grp, col in (("Odor10sP Trained", "#257de0"), ("Odor10sP Control", "#f47230"), ("Sensitivity", "#7a7a7a"),
-                     ("Pair", "#2ca02c")):
+    for grp, col in GROUP_COL.items():
         m = (key_grp == grp).to_numpy()
         if not m.any():
             continue
@@ -433,7 +461,7 @@ def cmd_analyze(a) -> None:
                   right_on=["dataset", "fly", "fly_number", "trial_short"], how="left", suffixes=("", "_h"))
     t5["model_bin"] = t5["score"].map(_score_bin)
     t5["human_bin"] = t5["user_score"].map(_score_bin)
-    t5["set"] = np.where(t5["group"].str.startswith("Odor10sP"), "Odor10sP (trained + control)",
+    t5["set"] = np.where(t5["group"].isin([TRAINED_GRP, CONTROL_GRP]), STARVED_SET,
                          np.where(t5["group"].eq("Sensitivity"), "Sensitivity (pre-test + testing)", "Pair"))
     t5 = t5[t5["set"].ne("Pair")]
     t5["frac_moving_change"] = t5["frac_moving_odor"] - t5["frac_moving_pre"]
@@ -484,7 +512,13 @@ def cmd_analyze(a) -> None:
     if len(g5et):
         g5et["p_holm"] = holm(g5et["p"].to_numpy(float))
     g5et.to_csv(OUT / "G5_odor_extensions_score_tests.csv", index=False)
-    md += ["## G5 Abdomen movement during the odor, by trial score (>=3 vs 2 vs -1/0/1)", "",
+    own = t5[t5["set"].eq(STARVED_SET)]
+    cov = (f"Score coverage, {COHORT.label}: model {int(own['score'].notna().sum())} / {len(own)} trials"
+           + (f" (cohort file `{COHORT.model_scores_csv.name}`, production model; production "
+              "`model_predictions.csv` for every other dataset)" if COHORT.model_scores_csv is not None else "")
+           + f"; human {int(own['user_score'].notna().sum())} / {len(own)} trials from "
+           f"{own.loc[own['user_score'].notna(), 'fly_id'].nunique()} flies.")
+    md += ["## G5 Abdomen movement during the odor, by trial score (>=3 vs 2 vs -1/0/1)", "", cov, "",
            "model = ordinal scorer (`model_predictions.csv`, every trial); human = blinded video labels",
            "(`blinded_video_scores.csv`, the labelled subset). frac_moving_change = fraction of the odor window",
            "the abdomen is moving minus the same for the pre-odor window (controls for generally active flies).",
@@ -500,8 +534,10 @@ def cmd_analyze(a) -> None:
                                   dataset=("dataset", "first"), batch=("batch", "first"), group=("group", "first"))
     pf = pf.reset_index()
     pf["starved"] = pf["dataset"].isin(ODOR10SP)
+    # the Nov 24 / Dec split is an Odor10sP recording-date question; other cohorts have one era
     pf["era"] = np.where(~pf["starved"], "unstarved",
-                         np.where(pf["batch"].str.startswith("november"), "starved Nov 24", "starved Dec"))
+                         np.where(pf["batch"].str.startswith("november"), "starved Nov 24", "starved Dec")
+                         if COHORT.key == "odor10sp" else "starved")
     meas = ["move_per_min_pre", "frac_moving_pre"]
     parts = [act.compare_groups(pf[pf["starved"]], "dataset", ODOR10SP[0], ODOR10SP[1], meas).assign(
                  comparison="trained vs control"),
@@ -509,7 +545,7 @@ def cmd_analyze(a) -> None:
                                 ).assign(comparison="starved vs unstarved (Part E set)"),
              act.compare_groups(pf, "starved", True, False, meas).assign(
                  comparison="starved vs unstarved (all 6 unstarved cohorts)")]
-    for era in ("starved Nov 24", "starved Dec"):
+    for era in (("starved Nov 24", "starved Dec") if COHORT.key == "odor10sp" else ()):
         sub = pf[pf["era"].isin([era, "unstarved"]) & (pf["starved"] | pf["dataset"].isin(E_UNSTARVED))]
         parts.append(act.compare_groups(sub, "era", era, "unstarved", meas).assign(comparison=f"{era} vs unstarved"))
     g6 = pd.concat(parts, ignore_index=True)
@@ -520,6 +556,46 @@ def cmd_analyze(a) -> None:
            "two measures within each row pair.", "",
            _md(g6[["comparison", "measure", "n_a", "n_b", "median_a", "median_b", "p_perm", "p_perm_holm"]].round(4)),
            ""]
+    if COHORT.key != "odor10sp":
+        md += ["The Odor10sP Nov 24 / Dec split is not made for this cohort (one recording period). Starved vs",
+               "unstarved is also a recording-date contrast here: the starved flies are from "
+               f"{', '.join(sorted({b.split('_')[0] for b in pf.loc[pf['starved'], 'batch']}))}, the unstarved "
+               "ones from November.", ""]
+
+    # G7 trained vs control, directly (GEE clustered by fly; Holm across the table)
+    ev7 = ev[ev["group"].isin([TRAINED_GRP, CONTROL_GRP])].assign(
+        coupled=lambda d: d["cls"].isin(COUPLED).astype(float), with_abd=lambda d: d["with_abdomen"].astype(float))
+    rows7 = []
+    for kind, g in ev7.groupby("kind"):
+        for y, lab in (("coupled", "starts together / inside a moving abdomen"),
+                       ("with_abd", "any abdomen movement within 1 s")):
+            for grp in (TRAINED_GRP, CONTROL_GRP):
+                gg = g[g["group"].eq(grp)]
+                rows7.append(dict(kind=kind, measure=lab, group=grp, n_events=len(gg),
+                                  n_flies=gg["fly_id"].nunique(), pct=100 * gg[y].mean() if len(gg) else np.nan))
+            r = _gee(g, y, "group", CONTROL_GRP)
+            if len(r):
+                rows7.append(r.assign(kind=kind, measure=lab).iloc[0].to_dict())
+    r0 = pd.read_csv(DATA / "abdomen_phase_r0.csv").merge(tr[["trial_key", "fly_id", "group"]], on="trial_key")
+    r0 = r0[r0["group"].isin([TRAINED_GRP, CONTROL_GRP])]
+    for grp in (TRAINED_GRP, CONTROL_GRP):
+        gg = r0[r0["group"].eq(grp)]
+        rows7.append(dict(kind="trial", measure="PER-abdomen speed r at lag 0", group=grp, n_events=len(gg),
+                          n_flies=gg["fly_id"].nunique(), pct=gg["all"].mean()))
+    r = _gee(r0.rename(columns={"all": "r_all"}), "r_all", "group", CONTROL_GRP, family="gaussian")
+    if len(r):
+        rows7.append(r.assign(kind="trial", measure="PER-abdomen speed r at lag 0").iloc[0].to_dict())
+    g7 = pd.DataFrame(rows7)
+    if "p" in g7:
+        g7["p_holm"] = np.nan
+        ok = g7["p"].notna()
+        g7.loc[ok, "p_holm"] = holm(g7.loc[ok, "p"].to_numpy(float))
+    g7.to_csv(OUT / "G7_trained_vs_control.csv", index=False)
+    md += [f"## G7 {COHORT.label}: trained vs control, directly", "",
+           "Rows with a group: pooled % of events (or the trial-mean r; n_events = trials there). Rows with a",
+           f"term: GEE clustered by fly, {TRAINED_GRP} vs {CONTROL_GRP} (coef = log-odds, or r difference);",
+           "Holm across the p values of this table.", "",
+           _md(g7.round(4)), ""]
     (OUT / "summary.md").write_text("\n".join(md))
     print("\n".join(md))
 
@@ -534,8 +610,7 @@ def _md(df: pd.DataFrame) -> str:
     return "\n".join(lines)
 
 
-GROUP_COL = {"Odor10sP Trained": "#257de0", "Odor10sP Control": "#f47230", "Sensitivity": "#7a7a7a",
-             "Pair": "#2ca02c"}
+GROUP_COL = {TRAINED_GRP: "#257de0", CONTROL_GRP: "#f47230", "Sensitivity": "#7a7a7a", "Pair": "#2ca02c"}
 
 
 def _fig_g1(g1, path, plt):
@@ -556,7 +631,7 @@ def _fig_g1(g1, path, plt):
         ax.set_title(f"{kind}s", fontsize=11)
         ax.set_xlabel("% of events  (black tick = chance)")
         ax.spines[["top", "right"]].set_visible(False)
-        ax.legend(frameon=False, fontsize=8, loc="upper right")
+        ax.legend(frameon=False, fontsize=8, loc="center right")   # the middle classes are the short bars
     fig.suptitle("Where PER events fall relative to abdomen movement", fontsize=12)
     fig.savefig(path, dpi=150)
     plt.close(fig)
@@ -579,7 +654,8 @@ def _fig_g4(g4w, path, plt):
         ax.set_ylim(0, 100)
         ax.spines[["top", "right"]].set_visible(False)
     axes[0].set_ylabel("% of events (fly-clustered 95 % CI)")
-    axes[0].legend(frameon=False, fontsize=8)
+    h, lb = axes[0].get_legend_handles_labels()
+    fig.legend(h, lb, frameon=False, fontsize=8, loc="outside lower center", ncol=len(lb))
     fig.savefig(path, dpi=150)
     plt.close(fig)
 

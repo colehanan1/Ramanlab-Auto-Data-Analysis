@@ -31,10 +31,19 @@ class Cohort:
     odor_s: float                      # nominal odor duration
     reference_odor: str | None         # air/solvent control odor in the testing panel, if any
     roster_csv: Path | None = None     # explicit fly list (dataset, batch, fly_number); None = all unflagged
+    # odor label in this cohort's trial labels -> the canonical name the Sensitivity panel uses
+    # (``isoamylacetate-1`` ...), so per-odor tables line up across cohorts; empty = labels kept as-is
+    odor_alias: tuple[tuple[str, str], ...] = ()
+    # model scores for this cohort's flies when the production model_predictions.csv lacks them
+    # (frozen rows); None = production file only
+    model_scores_csv: Path | None = None
 
     @property
     def datasets(self) -> list[str]:
         return [self.training, self.control]
+
+    def canon_odor(self, odor: str) -> str:
+        return dict(self.odor_alias).get(odor, odor)
 
 
 COHORTS = {
@@ -46,7 +55,14 @@ COHORTS = {
         key="3oct-july", training="3Oct-Training-24-0.1", control="3Oct-Control-24-0.1",
         label="3Oct July", results_root=PER_RETRACTIONS / "3Oct-July", trained_odor="3-oct",
         repeat_trials=(1, 8), odor_s=30.0, reference_odor=None,
-        roster_csv=PER_RETRACTIONS / "3Oct-July" / "_data" / "roster.csv"),
+        roster_csv=PER_RETRACTIONS / "3Oct-July" / "_data" / "roster.csv",
+        # config_new odor_remap for both datasets: the "acv" channel delivered Isoamyl Acetate (1%);
+        # concentrations as in the Sensitivity panel
+        odor_alias=(("3-octonol", "3-octonol-0.1"), ("acv", "isoamylacetate-1"),
+                    ("benzaldehyde", "benzaldehyde-0.1"), ("citral", "citral-1"),
+                    ("ethylbutyrate", "ethylbutyrate-1"), ("hexanol", "hexanol-0.1"),
+                    ("linalool", "linalool-1")),
+        model_scores_csv=PER_RETRACTIONS / "3Oct-July" / "_data" / "model_predictions_3oct_july.csv"),
 }
 
 

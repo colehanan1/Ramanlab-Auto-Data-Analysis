@@ -5,10 +5,12 @@ what ``per_abdomen_phase.py build`` wrote (user request 2026-12-10).
     PYTHONPATH=src <yolo-env python> scripts/analysis/per_abdomen_odor.py odor   # -> J_abdomen_during_odor/
     PYTHONPATH=src <yolo-env python> scripts/analysis/per_abdomen_odor.py size   # -> K_PER_size_and_timing/
 
-Datasets: IAA-Odor10sP Training + Control (testing, starved 24 h) and the four Sensitivity cohorts
-(pre-test + testing, unstarved, day-window flies). The Pair (back-to-back) sets are left out.
+Datasets: the ``PER_COHORT`` starved Training + Control pair (default IAA-Odor10sP, 10 s odor;
+``3oct-july``: 3Oct-24-0.1, 30 s odor; testing trials) and the four Sensitivity cohorts (pre-test +
+testing, unstarved, day-window flies). The Pair (back-to-back) sets are left out.
 Abdomen "moving" = abdomen speed >= 20 deg/s; before = 10 s before odor onset; during = the first
-10 s of odor. PER = main YOLO model tracking. Tucks are called PER retractions here.
+10 s of odor (plus 1/2/5 s, 5-10 s and whole-odor windows). PER = main YOLO model tracking. Tucks are
+called PER retractions here.
 """
 from __future__ import annotations
 
@@ -25,6 +27,7 @@ import pandas as pd  # noqa: E402
 
 from per_analysis import abdomen_odor as ao  # noqa: E402
 from per_analysis import tuck_data as td  # noqa: E402
+from per_analysis.cohort import COHORT  # noqa: E402
 from per_analysis.stats import holm, pooled_rate_ci, sign_flip_test  # noqa: E402
 
 DATA = td.RESULTS_ROOT / "_data"
@@ -33,7 +36,9 @@ OUT_K = td.RESULTS_ROOT / "K_PER_size_and_timing"
 HZ = 10.0
 TEXT, TEXT2, GRID = "#191919", "#666666", "#e6e6e6"
 BLUE, ORANGE, INDIV = "#257de0", "#f47230", "#8a8a8a"
-DATASETS = [("IAA-Odor10sP-Training-24-1", "Odor10sP trained"), ("IAA-Odor10sP-Control-24-1", "Odor10sP control"),
+LBL = COHORT.label                       # "Odor10sP" / "3Oct July"
+STARVED_S = COHORT.odor_s                # the starved cohort's odor length (s)
+DATASETS = [(COHORT.training, f"{LBL} trained"), (COHORT.control, f"{LBL} control"),
             ("IAA-Sensitivity-1-1", "IAA Sensitivity"), ("Hex-Sensitivity-1-0.1", "Hex Sensitivity"),
             ("3Oct-Sensitivity-1-0.1", "3-Oct Sensitivity"), ("Paraffin-Sensitivity-1-100", "Paraffin Sensitivity")]
 DS_LABEL = dict(DATASETS)
@@ -44,6 +49,17 @@ ODORS = [("isoamylacetate-1", "IAA"), ("hexanol-0.1", "Hexanol"), ("3-octonol-0.
          ("linalool-1", "Linalool"), ("paraffinoil-100", "Paraffin oil (solvent)")]
 ODOR_LABEL = dict(ODORS)
 SMOOTH = 5                       # 0.5 s running mean for display traces
+
+
+def starved_covers(t_end_s: float, odor_s: float = STARVED_S) -> bool:
+    """Is a window ending ``t_end_s`` after onset inside the starved cohort's odor? (10 s Odor10sP
+    puffs cover only the 10 s windows; 30 s 3Oct odors cover the whole-odor and 10-30 s ones too.)"""
+    return t_end_s <= odor_s + 0.5
+
+
+def odor_len_note(odor_s: float = STARVED_S) -> str:
+    return (f"{odor_s:g} s for starved {LBL} flies, 30 s for the Sensitivity flies" if abs(odor_s - 30) > 0.5
+            else f"30 s for every group: {LBL} and Sensitivity")
 
 
 def _style(ax, grid_axis="y"):
@@ -57,7 +73,8 @@ def _style(ax, grid_axis="y"):
 
 def _title(fig, head, sub, y=0.985):
     fig.suptitle(head, fontsize=15, color=TEXT, fontweight="bold", x=0.01, ha="left", y=y)
-    fig.text(0.01, y - 0.03, sub, fontsize=10, color=TEXT2, ha="left", va="top")
+    gap = max(0.03, 0.3 / fig.get_figheight())        # >= 0.3 in under the title, so short figures don't overlap
+    fig.text(0.01, y - gap, sub, fontsize=10, color=TEXT2, ha="left", va="top")
 
 
 def _p(p):
@@ -167,10 +184,10 @@ def j_odor_differences(m: pd.DataFrame) -> pd.DataFrame:
 
 def j_conditions(m: pd.DataFrame) -> pd.DataFrame:
     fams = [("starved vs unstarved", m[m["starved"] | m["phase"].eq("pretest")].assign(
-                grp=lambda d: np.where(d["starved"], "starved (Odor10sP)", "unstarved (Sensitivity pre-test)")),
+                grp=lambda d: np.where(d["starved"], f"starved ({LBL})", "unstarved (Sensitivity pre-test)")),
              "unstarved (Sensitivity pre-test)"),
             ("trained vs control", m[m["starved"]].assign(grp=lambda d: d["dataset"].map(DS_LABEL)),
-             "Odor10sP control")]
+             f"{LBL} control")]
     rows = []
     for fam, d0, ref in fams:
         for odor in [o for o, _ in ODORS if o in set(d0["odor"])] + ["all odors"]:
@@ -289,7 +306,7 @@ def j_fig_dataset(m, speed, bvd, ds, plt):
 def j_fig_condition(m, speed, cond, plt):
     pre, post = 10.0, 35.0
     x = (np.arange(int(round((pre + post) * HZ))) - pre * HZ) / HZ
-    sets = [("starved (Odor10sP trained + control, testing)", m["starved"]),
+    sets = [(f"starved ({LBL} trained + control, testing)", m["starved"]),
             ("unstarved (4 Sensitivity cohorts, pre-test)", m["phase"].eq("pretest"))]
     stacks = {}
     for (lab, sel) in sets:
@@ -330,7 +347,7 @@ def j_fig_condition(m, speed, cond, plt):
     fig.text(0.008, 0.45, "abdomen speed, each trial (deg/s)", rotation=90, color=TEXT2, fontsize=10, va="center")
     fig.text(0.99, 0.45, "mean / median (deg/s)", rotation=90, color=BLUE, fontsize=10, va="center")
     _title(fig, "Abdomen movement around each odor: starved vs unstarved flies",
-           "Shaded: the odor (10 s for starved Odor10sP flies, 30 s for the Sensitivity flies). Unstarved = the naive "
+           f"Shaded: the odor ({odor_len_note()}). Unstarved = the naive "
            "pre-test of the 4 Sensitivity cohorts.\nmoving = % of the time abdomen speed ≥ 20 deg/s, 10 s before vs first 10 s "
            "of odor. Starved vs unstarved test: GEE clustered by fly on each trial's change, Holm across odors.")
     _legend(fig, 0.905)
@@ -360,7 +377,7 @@ def j_fig_heatmap(bvd, plt, wl="first 10 s"):
                         color="white" if abs(M[i, j]) > 0.6 * lim else TEXT)
             else:
                 ax.text(j, i, "—", ha="center", va="center", color="#bbbbbb")
-    ax.set_xticks(range(len(cols)), [c.replace(" Sensitivity", "\nSensitivity").replace("Odor10sP ", "Odor10sP\n")
+    ax.set_xticks(range(len(cols)), [c.replace(" Sensitivity", "\nSensitivity").replace(f"{LBL} ", f"{LBL}\n")
                                      .replace(" · ", "\n") for c in cols], fontsize=9, rotation=0)
     ax.set_yticks(range(len(rows)), [ODOR_LABEL.get(o, o) for o in rows], fontsize=10)
     ax.axhline(len(rows) - 1.5, color="white", lw=3)
@@ -473,7 +490,7 @@ def j_fig_overlay(m, speed, plt):
     fig.legend(h, lb, ncol=8, frameon=False, fontsize=10.5, loc="upper left", bbox_to_anchor=(0.01, 0.958))
     _title(fig, "Which odors move the abdomen? Every odor's trace overlaid, per dataset",
            "Lines: abdomen speed averaged over all trials of that odor (left: mean, middle: median; 1 s smoothed). "
-           "Shaded: odor on (10 s Odor10sP, 30 s Sensitivity). Sensitivity: naive pre-test trials only.\n"
+           f"Shaded: odor on ({odor_len_note()}). Sensitivity: naive pre-test trials only.\n"
            "Bars: pooled change in % of time moving (speed ≥ 20 deg/s), fly-bootstrap 95 % CI. Paraffin oil "
            "(solvent) = black dashed / hatched. Tests per odor: J3 and J_odor_differences.csv.", y=0.997)
     return fig
@@ -528,7 +545,9 @@ def j_fig_windows(bvw, cvw, plt):
     fig.legend(h, lb, ncol=9, frameon=False, fontsize=10.5, loc="upper left", bbox_to_anchor=(0.01, 0.905))
     _title(fig, "Does the answer depend on how much of the odor we count?",
            "Each line: one odor's pooled change in % of time the abdomen moves, (first 1 / 2 / 5 / 10 s of odor, or the "
-           "whole odor) − (the same 10 s before onset); 5–10 s = the second half of a 10 s puff. Whole odor = the 30 s Sensitivity odor only (starved flies get 10 s puffs).\nFilled dot = Holm "
+           "whole odor) − (the same 10 s before onset); 5–10 s = the second half of a 10 s puff. "
+           + ("Whole odor = the 30 s Sensitivity odor only (starved flies get 10 s puffs)."
+              if not starved_covers(30.0) else f"Whole odor = 30 s for every group.") + "\nFilled dot = Holm "
            "p < 0.05 (sign-flip across flies, Holm across odors × groups within each window; last panel: GEE "
            "clustered by fly, Holm across odors). Unstarved = naive pre-test trials only.", y=0.985)
     return fig
@@ -536,7 +555,7 @@ def j_fig_windows(bvw, cvw, plt):
 
 GRP_COL = {"starved": "#1f6fb2", "unstarved": "#c4541a"}          # validated (dataviz)
 WIN8 = [("10 s\nbefore", -10, 0), ("0–2 s", 0, 2), ("2–5 s", 2, 5), ("5–10 s", 5, 10),
-        ("10–30 s\n(unstarved only)", 10, 30)]
+        ("10–30 s" if starved_covers(30.0) else "10–30 s\n(unstarved only)", 10, 30)]
 
 
 def _gee_fit(d, formula):
@@ -557,8 +576,8 @@ def j_pooled_table(m, speed):
     for lab, a, b in WIN8:
         d[lab] = [100 * ao.frac_above(speed[k], on + a, on + b, thr=ao.MOVING_DEG_S, hz=HZ)
                   for k, on in zip(d["trial_key"], d["odor_on_s"])]
-        if a >= 10:
-            d.loc[d["starved"], lab] = np.nan                 # starved puffs are 10 s
+        if not starved_covers(b):
+            d.loc[d["starved"], lab] = np.nan                 # past the end of the starved flies' odor
     rows = []
     base = WIN8[0][0]
     for g in ("starved", "unstarved"):
@@ -572,7 +591,7 @@ def j_pooled_table(m, speed):
                 r[f"{k}_pct"] = x[lab].mean()
                 r[f"{k}_lo"], r[f"{k}_hi"] = _fly_boot_ci(x[lab].to_numpy(float), x["fly_id"].to_numpy())
                 r[f"{k}_trials"], r[f"{k}_flies"] = len(x), x["fly_id"].nunique()
-            if a >= 0:
+            if a >= 0 and dd["kind"].nunique() == 2:   # needs paraffin trials (none in 3Oct July)
                 f = _gee_fit(dd.assign(ch=dd[lab] - dd[base], par=dd["kind"].eq("paraffin").astype(int)),
                              "ch ~ par")
                 r["odor_minus_paraffin_change"] = -float(f.params["par"])
@@ -581,6 +600,9 @@ def j_pooled_table(m, speed):
                 r["omp_p"] = float(f.pvalues["par"])
             rows.append(r)
     t = pd.DataFrame(rows)
+    for c in ("odor_minus_paraffin_change", "omp_lo", "omp_hi", "omp_p"):
+        if c not in t:
+            t[c] = np.nan
     t["omp_p_holm"] = np.nan
     ok = t["omp_p"].notna()
     t.loc[ok, "omp_p_holm"] = holm(t.loc[ok, "omp_p"].to_numpy())
@@ -588,6 +610,20 @@ def j_pooled_table(m, speed):
     f = _gee_fit(odor.assign(bb=odor[base]), "bb ~ C(grp)")
     stats = dict(before_diff=float(f.params.iloc[1]), before_p=float(f.pvalues.iloc[1]))
     return d, t, stats
+
+
+def _end_labels(ax, ends, x, min_gap_frac=0.13):
+    """Right-edge group labels at each trace's end level, pushed apart when they would overlap."""
+    ends = sorted(ends)
+    if len(ends) == 2:
+        lo, hi = ax.get_ylim()
+        gap = min_gap_frac * (hi - lo) * 1.6
+        (y0, g0, t0), (y1, g1, t1) = ends
+        if y1 - y0 < gap:
+            mid = (y0 + y1) / 2
+            ends = [(mid - gap / 2, g0, t0), (mid + gap / 2, g1, t1)]
+    for y, g, txt in ends:
+        ax.text(x + 0.4, y, txt, color=GRP_COL[g], fontsize=9.5, va="center", fontweight="bold")
 
 
 def j_fig_pooled(m, speed, plt):
@@ -604,10 +640,17 @@ def j_fig_pooled(m, speed, plt):
                                       ("paraffin", "Paraffin oil only (solvent, no odor)"))):
         ax = fig.add_subplot(gs[0, c_])
         axs.append(ax)
-        ax.axvspan(0, 10, color="#f6e7c8", lw=0, zorder=0)
-        ax.axvspan(10, 30, color="#fbf3e3", lw=0, zorder=0)
+        both = min(30.0, STARVED_S)                    # odor on for both groups up to here
+        ax.axvspan(0, both, color="#f6e7c8", lw=0, zorder=0)
+        if both < 30:
+            ax.axvspan(both, 30, color="#fbf3e3", lw=0, zorder=0)
+        ends = []
         for g in ("starved", "unstarved"):
             gg = d[d["grp"].eq(g) & d["kind"].eq(kind)]
+            if not len(gg):                            # 3Oct July: no paraffin trials in the starved flies
+                ax.text(0.02, 0.05, f"{g} flies: no {kind} trials", transform=ax.transAxes,
+                        ha="left", va="bottom", color=GRP_COL[g], fontsize=10, fontweight="bold")
+                continue
             A = _stack(gg["trial_key"], speed, gg["odor_on_s"], pre, post)
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", RuntimeWarning)
@@ -615,9 +658,9 @@ def j_fig_pooled(m, speed, plt):
             b0 = float(np.nanmedian(md[: int(pre * HZ)]))
             ax.plot(x, md, color=GRP_COL[g], lw=2.2, zorder=3)
             ax.hlines(b0, -pre, post, color=GRP_COL[g], lw=1, ls=":", zorder=2)
-            ax.text(post + 0.4, md[-30:].mean(), f"{g}\n{len(gg)} trials,\n{gg['fly_id'].nunique()} flies",
-                    color=GRP_COL[g], fontsize=9.5, va="center", fontweight="bold")
+            ends.append((float(np.nanmean(md[-30:])), g, f"{g}\n{len(gg)} trials,\n{gg['fly_id'].nunique()} flies"))
             top = max(top, float(np.nanmax(md)))
+        _end_labels(ax, ends, post)
         ax.set_xlim(-pre, post)
         _style(ax)
         ax.spines["right"].set_visible(False)
@@ -625,10 +668,11 @@ def j_fig_pooled(m, speed, plt):
                      pad=10)
         ax.set_ylabel("abdomen speed (deg/s), median trial", color=TEXT2)
         ax.set_xlabel("time from odor onset (s)", color=TEXT2)
-        ax.text(5, 0.98, "odor,\nboth groups", transform=ax.get_xaxis_transform(), ha="center", va="top",
+        ax.text(both / 2, 0.98, "odor,\nboth groups", transform=ax.get_xaxis_transform(), ha="center", va="top",
                 fontsize=8.5, color=TEXT2)
-        ax.text(20, 0.98, "odor continues,\nunstarved only", transform=ax.get_xaxis_transform(), ha="center",
-                va="top", fontsize=8.5, color=TEXT2)
+        if both < 30:
+            ax.text(20, 0.98, "odor continues,\nunstarved only", transform=ax.get_xaxis_transform(),
+                    ha="center", va="top", fontsize=8.5, color=TEXT2)
     for ax in axs:
         ax.set_ylim(0, top * 1.2)
     # C: % of time moving per window
@@ -644,8 +688,9 @@ def j_fig_pooled(m, speed, plt):
         last = np.flatnonzero(np.isfinite(tt["odor_pct"].to_numpy(float)))[-1]
         ax.text(xs[last] + 0.16, tt["odor_pct"].iloc[last], f"{g}, odors", color=GRP_COL[g], fontsize=9.5,
                 va="center", fontweight="bold")
-        ax.text(xs[last] + 0.16, tt["paraffin_pct"].iloc[last], f"{g}, paraffin", color=GRP_COL[g],
-                fontsize=9.5, va="center")
+        if np.isfinite(tt["paraffin_pct"].iloc[last]):
+            ax.text(xs[last] + 0.16, tt["paraffin_pct"].iloc[last], f"{g}, paraffin", color=GRP_COL[g],
+                    fontsize=9.5, va="center")
     ax.set_xticks(xs, [w for w, _, _ in WIN8])
     ax.set_xlim(-0.4, len(WIN8) - 0.1)
     ax.set_ylim(0, None)
@@ -679,6 +724,16 @@ def j_fig_pooled(m, speed, plt):
                  loc="left", fontsize=12, fontweight="bold", color=TEXT)
     u = t[t["group"].eq("unstarved")].set_index("window")
     s_ = t[t["group"].eq("starved")].set_index("window")
+    if COHORT.key != "odor10sp":                   # the Odor10sP findings text does not carry over
+        _title(fig, f"Starved ({LBL}) vs unstarved (naive) flies, all trials pooled",
+               f"Before the odor: unstarved {u.loc['10 s before', 'odor_pct']:.0f} % vs starved "
+               f"{s_.loc['10 s before', 'odor_pct']:.0f} % of the time moving (unstarved − starved "
+               f"{st['before_diff']:+.0f} points, GEE p {_p(st['before_p'])}); dotted lines = each group's pre-odor "
+               f"level.\nThe starved {LBL} flies had no paraffin trials, so the odor-vs-paraffin test (bottom right) "
+               "exists for the unstarved flies only. Both groups had 30 s odors here.\n"
+               "Traces: 0.1 s bins, 0.5 s running mean per trial, median across trials. Starved = "
+               f"{LBL} trained + control testing; unstarved = the 4 Sensitivity cohorts' naive pre-test.", y=0.985)
+        return fig, t
     _title(fig, "Starved vs unstarved (naive) flies, all trials pooled: is the unstarved 'decrease' an odor effect?",
            f"Unstarved flies move about twice as much before any odor: {u.loc['10 s before', 'odor_pct']:.0f} % vs "
            f"{s_.loc['10 s before', 'odor_pct']:.0f} % of the time (+{st['before_diff']:.0f} points, GEE p "
@@ -723,7 +778,7 @@ def cmd_odor(_a) -> None:
     bvw, cvw = [], []
     for w, wl in WINDOWS:
         mw = _at_window(m, w)
-        if w == "full":
+        if w == "full" and not starved_covers(30.0):   # 10 s puffs: no starved whole-odor window
             mw = mw[~mw["starved"]]
         b_ = j_before_vs_during(mw).assign(window=w)
         c_ = j_conditions(mw).assign(window=w)
@@ -780,8 +835,18 @@ def _is(g, c):
 def _chance(g, c):
     return sum(ao.chance_of(g, k) for k in MERGE) if c == NOT_TIED else ao.chance_of(g, c)
 KIND_LAB = {"extension": "extensions (PER)", "tuck": "PER retractions"}
-SETS = [("Sensitivity (4 cohorts)", lambda e: e["dataset"].isin(SENS)),
-        ("Odor10sP (trained + control)", lambda e: e["dataset"].isin(ODOR10SP))]
+def k_sets(cohort=COHORT) -> list:
+    """Event sets for K. Odor10sP keeps its two sets; another cohort also gets trained and control
+    on their own rows (trained vs control is its main question)."""
+    sets = [("Sensitivity (4 cohorts)", lambda e: e["dataset"].isin(SENS)),
+            (f"{cohort.label} (trained + control)", lambda e, ds=tuple(cohort.datasets): e["dataset"].isin(ds))]
+    if cohort.key != "odor10sp":
+        sets += [(f"{cohort.label} trained", lambda e, d=cohort.training: e["dataset"].eq(d)),
+                 (f"{cohort.label} control", lambda e, d=cohort.control: e["dataset"].eq(d))]
+    return sets
+
+
+SETS = k_sets()
 
 
 def k_events() -> tuple[pd.DataFrame, dict]:
@@ -885,8 +950,9 @@ def k_vs_chance(ev) -> pd.DataFrame:
 
 
 def k2(t, plt):
-    fig, axes = plt.subplots(2, 2, figsize=(18, 9.5), sharex=True)
-    fig.subplots_adjust(top=0.8, bottom=0.08, left=0.17, right=0.92, hspace=0.3, wspace=0.16)
+    fig, axes = plt.subplots(len(SETS), 2, figsize=(18, 4.75 * len(SETS)), sharex=True, squeeze=False)
+    fig.subplots_adjust(top=1 - 0.2 * 2 / len(SETS), bottom=0.08 * 2 / len(SETS), left=0.17, right=0.92,
+                        hspace=0.3, wspace=0.16)
     for r_, (name, _) in enumerate(SETS):
         for c_, kind in enumerate(("extension", "tuck")):
             ax = axes[r_, c_]
@@ -897,7 +963,7 @@ def k2(t, plt):
                 ax.plot(r.observed_pct, i, "o", ms=10, color=CAT_COL[c], mec="white")
                 ax.plot(r.chance_pct, i, "|", ms=18, mew=2.5, color=TEXT)
                 verdict = ("MORE than chance" if r.observed_pct > r.chance_pct else "LESS than chance") \
-                    if r.p_holm < 0.05 else "= chance"
+                    if r.p_holm < 0.05 else "n.s. vs chance"
                 ax.text(max(r.ci_hi, r.chance_pct) + 1.5, i, f"{r.observed_pct:.0f}% vs {r.chance_pct:.0f}%: "
                         f"{verdict}\n(Holm p {_p(r.p_holm)})", va="center", fontsize=8.5, color=TEXT)
             ax.set_yticks(range(len(PLOT_CATS)), [c.replace(" (", "\n(") for c in PLOT_CATS] if c_ == 0 else [])
@@ -907,12 +973,13 @@ def k2(t, plt):
             ax.spines["right"].set_visible(False)
             ax.set_title(f"{name} · {KIND_LAB[kind]} (n = {int(g['n_events'].iloc[0])})", loc="left",
                          fontsize=11, fontweight="bold", color=TEXT)
-            if r_ == 1:
+            if r_ == len(SETS) - 1:
                 ax.set_xlabel("% of events", color=TEXT2)
     _title(fig, "Is each kind of PER–abdomen timing real, or what you'd get by chance?",
            "Dot + bar: observed % (pooled, fly-clustered 95 % CI). Black tick: chance = the same PERs against that "
            "trial's abdomen movements shifted to random times (100 shifts).\nTest: per fly, observed − chance, "
-           "sign-flip across flies, Holm across all 12 rows.\nYellow merges PER alone with the two 'abdomen only just before / after' timings.", y=0.97)
+           f"sign-flip across flies, Holm across all {len(t)} rows.\nYellow merges PER alone with the two 'abdomen only "
+           "just before / after' timings.", y=1 - 0.03 * 2 / len(SETS))
     return fig
 
 
@@ -971,8 +1038,13 @@ def k_size_tests(ev) -> pd.DataFrame:
 
 def k_auc_fig(ev, tests, subset, plt):
     e0 = ev[ev["kind"].eq("extension") & np.isfinite(ev["auc"]) & (ev["auc"] > 0)]
-    fig, axes = plt.subplots(1, 2, figsize=(23, 8.6), sharey=False)
-    fig.subplots_adjust(top=0.6, bottom=0.08, left=0.08, right=0.94, wspace=0.42)
+    nr = (len(SETS) + 1) // 2                          # two panels per row
+    fig, axes = plt.subplots(nr, 2, figsize=(23, 8.6 if nr == 1 else 6.4 * nr + 3.2), sharey=False, squeeze=False)
+    axes = axes.ravel()
+    for ax in axes[len(SETS):]:
+        ax.axis("off")
+    fig.subplots_adjust(top=0.6 if nr == 1 else 0.82, bottom=0.08 if nr == 1 else 0.04, left=0.08, right=0.94,
+                        wspace=0.42, hspace=0.35)
     for ax, (name, sel) in zip(axes, SETS):
         g = e0[sel(e0)]
         if subset != "all extensions":
@@ -998,7 +1070,7 @@ def k_auc_fig(ev, tests, subset, plt):
            "(eye widths × s). Bins are multiples of the mean AUC in each panel.\nBottom two rows: every extension "
            "below vs at/above the mean; test: GEE clustered by fly, Holm across the size table. Segments: % (count).\n"
            + CAT_DEF, y=0.995)
-    _cat_legend(fig, 0.735)
+    _cat_legend(fig, 0.735 if nr == 1 else 0.885)
     return fig
 
 
@@ -1019,8 +1091,9 @@ def k5(tests, plt):
                     label="chance, small" if i == 0 else None)
             ax.plot(r.chance_big, i + 0.12, "|", ms=14, mew=2.4, color=TEXT, zorder=2,
                     label="chance, big" if i == 0 else None)
-            ax.text(99, i, f"raw: Holm p {_p(r.p_big_vs_small_holm)}\nvs chance: Holm p {_p(r.p_excess_holm)}"
-                    f"\nn {r.n_small} / {r.n_big}", va="center", ha="right",
+            hi_row = min(r.pct_small, r.pct_big, r.chance_small, r.chance_big) > 40   # dots on the right: label left
+            ax.text(1 if hi_row else 99, i, f"raw: Holm p {_p(r.p_big_vs_small_holm)}\nvs chance: Holm p "
+                    f"{_p(r.p_excess_holm)}\nn {r.n_small} / {r.n_big}", va="center", ha="left" if hi_row else "right",
                     fontsize=8, color=TEXT, bbox=dict(facecolor="white", edgecolor="none", alpha=0.8, pad=1))
         ax.set_yticks(range(len(combos)), [f"{s}\n{sub}" for s, sub in combos], fontsize=9)
         ax.set_ylim(len(combos) - 0.5, -0.5)
@@ -1039,11 +1112,11 @@ def k5(tests, plt):
 
 
 def k6(ev, plt):
-    from per_abdomen_phase import _score_bin  # noqa: F401  (same bins as F8)
+    from per_abdomen_phase import STARVED_SET, _score_bin  # noqa: F401  (same bins as F8)
     st = pd.read_csv(DATA / "abdomen_phase_scored_trials.csv", usecols=["trial_key", "model_bin", "human_bin", "set"])
     e = ev[ev["window"].eq("during odor") & ev["kind"].eq("extension")].merge(st, on="trial_key")
     panels = [("model_bin", "Sensitivity (pre-test + testing)", "Sensitivity · model scores (every trial)"),
-              ("model_bin", "Odor10sP (trained + control)", "Odor10sP · model scores"),
+              ("model_bin", STARVED_SET, f"{LBL} · model scores"),
               ("human_bin", "Sensitivity (pre-test + testing)", "Sensitivity · your blinded scores (subset)")]
     bins = [("-1/0/1", "score −1 / 0 / 1"), ("2", "score 2"), (">=3", "score ≥ 3")]
     fig, axes = plt.subplots(3, 1, figsize=(15, 10.5))
@@ -1084,8 +1157,9 @@ def _swap_null(P, A, flies, norm, rise, rng, n_perm=5000):
 
 def k7(ev, z, plt):
     from per_abdomen_findings_figs import X, _norm, _rise
-    fig, axes = plt.subplots(1, 2, figsize=(14, 5.8), sharey=True)
-    fig.subplots_adjust(top=0.73, left=0.07, right=0.98, bottom=0.13, wspace=0.08)
+    fig, axes = plt.subplots(1, len(SETS), figsize=(7 * len(SETS), 5.8), sharey=True, squeeze=False)
+    axes = axes[0]
+    fig.subplots_adjust(top=0.73, left=0.07 * 2 / len(SETS), right=0.98, bottom=0.13, wspace=0.08)
     win = (X >= -2.5) & (X <= 2.5)
     rng = np.random.default_rng(0)
     rows = []
