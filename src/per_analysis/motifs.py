@@ -19,15 +19,34 @@ error negligible (the mean of the Gaussian-windowed oscillation is ~1e-3 of its
 peak) while keeping the frequency resolution (relative bandwidth 1/omega0 =
 20 %) fine enough to separate the 1.4x-spaced bands.  Morlet kernels are numpy
 (pywt is not installed).
+
+Sampling, fit and assignment (Task 3).  The fit is blind to odor, cohort and
+window: it sees only feature rows.  Frames are drawn fly-balanced (every fly
+gives the same number of frames, so a fly with many trials does not dominate),
+embedded with UMAP and clustered with HDBSCAN.  UMAP ``min_dist = 0`` packs
+points of one behaviour tightly, which density clustering needs (B-SOiD,
+Hsu & Yttri 2021).  HDBSCAN calls part of the sample noise; a random forest
+trained on the non-noise points relabels every frame, noise included, so every
+usable frame gets a motif.  Runs shorter than 200 ms (``MIN_RUN_FRAMES``) are
+merged into the more probable neighbouring motif, or dropped when isolated.
+A frame within ``EDGE_FRAMES`` (2.25 s, the e-folding time of the 0.5 Hz
+wavelet) of either trace end or of any invalid run is never sampled, labelled
+or counted: the zero-filled wavelet input rings that long on both sides of a
+gap, exactly as at the trace ends.
 """
 from __future__ import annotations
 
 import math
+import time
+from dataclasses import dataclass
 from typing import Mapping, Sequence
 
 import numpy as np
 import pandas as pd
+from scipy.ndimage import binary_erosion
 from scipy.signal import fftconvolve
+
+from per_analysis import coupling_data as cd
 
 INPUTS = ("per_eu", "per_speed", "abd_bend_rel", "abd_dist", "tip_ap", "tip_dv", "abd_speed")
 FREQS_HZ = tuple(np.geomspace(0.5, 10.0, 10))
@@ -37,6 +56,16 @@ MAX_GAP_FRAMES = 10
 CHUNK_FRAMES = 10
 CLIP_Z = 8.0
 N_FEATURES = 77
+
+EDGE_FRAMES = 90          # 2.25 s: e-folding time of the 0.5 Hz wavelet
+MIN_RUN_FRAMES = 8        # 200 ms (spec section 13)
+N_POINTS = 200_000
+UMAP_KW = dict(n_neighbors=30, min_dist=0.0, n_components=2, metric="euclidean", low_memory=True)
+MIN_CLUSTER_FRAC = 0.005
+MIN_SAMPLES = 50
+RF_KW = dict(n_estimators=100, min_samples_leaf=5)
+CHUNK_TRIALS = 64
+PLANTED_STATES = ("rest", "PER out", "abdomen 2 Hz rhythm", "abdomen twitch")
 
 
 def robust_scale(x: np.ndarray) -> tuple[float, float]:
@@ -139,4 +168,285 @@ def chunk_shuffle(sig: Mapping[str, np.ndarray], chunk: int = CHUNK_FRAMES, *,
         idx = np.concatenate([np.arange(c * chunk, (c + 1) * chunk) for c in perm]) if nc else np.array([], int)
         for k, v in sig.items():
             out[k][i, :nc * chunk] = np.asarray(v)[i, idx]
+    return out
+
+
+# --------------------------------------------------------------------------
+# Task 3: sample, fit, assign
+# --------------------------------------------------------------------------
+
+def usable_mask(valid: np.ndarray, edge: int = EDGE_FRAMES) -> np.ndarray:
+    """``valid`` eroded by ``edge`` frames around every False run and both trace ends."""
+    v = np.asarray(valid, dtype=bool)
+    shape = (1,) * (v.ndim - 1) + (2 * edge + 1,)
+    return binary_erosion(v, structure=np.ones(shape, bool), border_value=0)
+
+
+def stack_features(sig: Mapping[str, np.ndarray], norm: Mapping[str, tuple[float, float]],
+                   fps: float = 40.0, *, return_valid: bool = False):
+    """``trial_features`` on every row: (feats (N, n_frames, 77), usable[, valid])."""
+    n = np.asarray(sig[INPUTS[0]]).shape[0]
+    feats = valid = None
+    for i in range(n):
+        X, v = trial_features({k: np.asarray(sig[k])[i] for k in INPUTS}, norm, fps)
+        if feats is None:
+            feats = np.empty((n,) + X.shape, np.float32)
+            valid = np.empty((n, X.shape[0]), bool)
+        feats[i] = X
+        valid[i] = v
+    if feats is None:
+        feats = np.empty((0, 0, N_FEATURES), np.float32)
+        valid = np.empty((0, 0), bool)
+    usable = usable_mask(valid) if valid.size else valid
+    return (feats, usable, valid) if return_valid else (feats, usable)
+
+
+def fly_balanced_sample(trial_fly: np.ndarray, usable: np.ndarray, n_points: int, *,
+                        rng: np.random.Generator, draws: Mapping[str, int] | None = None) -> np.ndarray:
+    """(n, 2) int64 (trial_row, frame), every fly draw getting an equal share of usable frames."""
+    trial_fly = np.asarray(trial_fly)
+    usable = np.asarray(usable, dtype=bool)
+    if draws is None:
+        draws = {f: 1 for f in dict.fromkeys(trial_fly.tolist())}
+    n_draws = int(sum(draws.values()))
+    if n_draws == 0:
+        return np.empty((0, 2), np.int64)
+    share = n_points // n_draws
+    nf = usable.shape[1]
+    parts = []
+    for fly, k in draws.items():
+        rows = np.flatnonzero(trial_fly == fly)
+        if k <= 0 or rows.size == 0:
+            continue
+        key = np.flatnonzero(usable[rows].ravel())          # flat index over (row, frame)
+        if key.size == 0:
+            continue
+        need = int(k) * share
+        take = min(need, key.size)
+        pick = rng.permutation(key.size)[:take]
+        if need > take:
+            pick = np.concatenate([pick, rng.integers(0, key.size, need - take)])
+        sel = key[pick]
+        parts.append(np.stack([rows[sel // nf], sel % nf], axis=1))
+    if not parts:
+        return np.empty((0, 2), np.int64)
+    idx = np.concatenate(parts).astype(np.int64)
+    return idx[np.lexsort((idx[:, 1], idx[:, 0]))]
+
+
+def _embed(X: np.ndarray, seed: int) -> np.ndarray:
+    import umap
+    return np.asarray(umap.UMAP(**UMAP_KW, random_state=seed).fit_transform(X), dtype=np.float32)
+
+
+def _cluster(emb: np.ndarray, *, min_cluster_size: int, min_samples: int, workers: int) -> np.ndarray:
+    import hdbscan
+    return hdbscan.HDBSCAN(min_cluster_size=min_cluster_size, min_samples=min_samples,
+                           core_dist_n_jobs=workers).fit_predict(emb)
+
+
+@dataclass
+class MotifModel:
+    rf: object
+    embedding: np.ndarray
+    cluster: np.ndarray
+    n_motifs: int
+    noise_frac: float
+    oob_acc: float
+    fit_s: float
+
+    @property
+    def degenerate(self) -> bool:
+        return self.n_motifs < 2
+
+
+def fit_motifs(X: np.ndarray, *, seed: int, workers: int = 4,
+               min_cluster_frac: float = MIN_CLUSTER_FRAC, min_samples: int = MIN_SAMPLES,
+               embedding: np.ndarray | None = None) -> MotifModel:
+    """UMAP -> HDBSCAN -> random-forest relabeller on the sampled feature rows."""
+    from sklearn.ensemble import RandomForestClassifier
+    t0 = time.time()
+    emb = _embed(X, seed) if embedding is None else np.asarray(embedding, dtype=np.float32)
+    mcs = max(10, int(round(min_cluster_frac * len(X))))
+    raw = np.asarray(_cluster(emb, min_cluster_size=mcs, min_samples=min_samples, workers=workers))
+    ids = [int(c) for c in np.unique(raw) if c >= 0]
+    sizes = {c: int((raw == c).sum()) for c in ids}
+    order = sorted(ids, key=lambda c: (-sizes[c], c))
+    cluster = np.full(len(raw), -1, np.int16)
+    for new, c in enumerate(order):
+        cluster[raw == c] = new
+    k = len(order)
+    noise = float((cluster < 0).mean()) if len(cluster) else float("nan")
+    rf, oob = None, float("nan")
+    if k >= 2:
+        keep = cluster >= 0
+        rf = RandomForestClassifier(**RF_KW, oob_score=True, n_jobs=workers, random_state=seed)
+        rf.fit(X[keep], cluster[keep])
+        oob = float(rf.oob_score_)
+    return MotifModel(rf=rf, embedding=emb, cluster=cluster, n_motifs=k, noise_frac=noise,
+                      oob_acc=oob, fit_s=time.time() - t0)
+
+
+def predict_proba(model: MotifModel, X: np.ndarray) -> np.ndarray:
+    if model.rf is None:
+        return np.zeros((len(X), 0), np.float32)
+    return model.rf.predict_proba(X).astype(np.float32)
+
+
+def min_duration(labels: np.ndarray, proba: np.ndarray, min_frames: int = MIN_RUN_FRAMES) -> np.ndarray:
+    """One trial: merge runs shorter than ``min_frames`` into the more probable touching neighbour."""
+    lab = np.asarray(labels)
+    out = lab.copy()
+    runs: list[list[int]] = []                      # [start, stop, label]
+    i, n = 0, len(lab)
+    while i < n:
+        if lab[i] < 0:
+            i += 1
+            continue
+        j = i
+        while j < n and lab[j] == lab[i]:
+            j += 1
+        runs.append([i, j, int(lab[i])])
+        i = j
+    while True:
+        short = [r for r in range(len(runs)) if runs[r][1] - runs[r][0] < min_frames]
+        if not short:
+            break
+        r = min(short, key=lambda q: (runs[q][1] - runs[q][0], q))
+        a, b, _ = runs[r]
+        cands = []
+        if r > 0 and runs[r - 1][1] == a:
+            cands.append((0, r - 1))
+        if r + 1 < len(runs) and runs[r + 1][0] == b:
+            cands.append((1, r + 1))
+        if not cands:
+            del runs[r]
+            continue
+
+        def score(c):
+            side, q = c
+            m = runs[q][2]
+            p = float(np.nanmean(proba[a:b, m])) if proba.shape[1] > m else 0.0
+            return (p, runs[q][1] - runs[q][0], -side)
+        side, q = max(cands, key=score)
+        runs[r][2] = runs[q][2]
+        # merge touching same-label runs around r
+        if r + 1 < len(runs) and runs[r + 1][0] == runs[r][1] and runs[r + 1][2] == runs[r][2]:
+            runs[r][1] = runs[r + 1][1]
+            del runs[r + 1]
+        if r > 0 and runs[r - 1][1] == runs[r][0] and runs[r - 1][2] == runs[r][2]:
+            runs[r - 1][1] = runs[r][1]
+            del runs[r]
+    out[:] = -1
+    for a, b, m in runs:
+        out[a:b] = m
+    return out
+
+
+def label_trials(model: MotifModel, feats: np.ndarray, usable: np.ndarray, *,
+                 min_frames: int = MIN_RUN_FRAMES, return_raw: bool = False, return_proba: bool = False):
+    """Label every usable frame; -1 elsewhere.  Extras: raw argmax, then proba."""
+    n, nf = usable.shape
+    labels = np.full((n, nf), -1, np.int16)
+    raw = np.full((n, nf), -1, np.int16)
+    k = model.n_motifs if not model.degenerate else 0
+    proba = np.full((n, nf, k), np.nan, np.float32)
+    if k and usable.any():
+        p = predict_proba(model, feats[usable])
+        proba[usable] = p
+        raw[usable] = p.argmax(1).astype(np.int16)
+        for i in range(n):
+            if (raw[i] >= 0).any():
+                labels[i] = min_duration(raw[i], proba[i], min_frames)
+    extras = []
+    if return_raw:
+        extras.append(raw)
+    if return_proba:
+        extras.append(proba)
+    return (labels, *extras) if extras else labels
+
+
+def run_table(labels: np.ndarray, proba: np.ndarray | None = None, *,
+              rows: np.ndarray | None = None) -> pd.DataFrame:
+    """One row per maximal run of a label >= 0."""
+    labels = np.atleast_2d(labels)
+    recs = []
+    for i in range(labels.shape[0]):
+        lab = labels[i]
+        d = np.flatnonzero(np.diff(lab)) + 1
+        starts = np.concatenate(([0], d))
+        stops = np.concatenate((d, [len(lab)]))
+        for a, b in zip(starts, stops):
+            m = int(lab[a])
+            if m < 0:
+                continue
+            mp = float(np.mean(proba[i, a:b, m])) if proba is not None else float("nan")
+            recs.append((int(rows[i]) if rows is not None else i, m, int(a), int(b),
+                         float(cd.T[a]), (b - a) / cd.FPS, mp))
+    return pd.DataFrame(recs, columns=["trial_row", "motif", "start", "stop", "onset_s", "dur_s", "mean_p"])
+
+
+def structure_metrics(model: MotifModel, labels: np.ndarray, raw: np.ndarray) -> dict:
+    r = run_table(labels)
+    a, b = raw[:, :-1], raw[:, 1:]
+    both = (a >= 0) & (b >= 0)
+    return dict(n_motifs=model.n_motifs, noise_frac=model.noise_frac, oob_acc=model.oob_acc,
+                median_run_s=float(r["dur_s"].median()) if len(r) else float("nan"),
+                persistence=float((a[both] == b[both]).mean()) if both.any() else float("nan"))
+
+
+def planted_traces(n_flies: int, n_trials: int, seed: int):
+    """Synthetic traces with four planted states; returns (sig, truth, trial_fly)."""
+    rng = np.random.default_rng(seed)
+    n = n_flies * n_trials
+    nf = 1800
+    t = np.arange(nf) / 40.0
+    sig = {s: rng.normal(0, 0.3, (n, nf)).astype(np.float32) for s in INPUTS}
+    truth = np.zeros((n, nf), int)
+    for i in range(n):
+        a, prev = 0, -1
+        while a < nf:
+            while True:
+                st = int(rng.integers(0, 4))
+                if st != prev:
+                    break
+            b = min(nf, a + int(round(rng.uniform(1.5, 3.5) * 40)))
+            sl = slice(a, b)
+            truth[i, sl] = st
+            if st == 1:
+                sig["per_eu"][i, sl] += 4
+            elif st == 2:
+                sig["abd_bend_rel"][i, sl] += np.sin(2 * np.pi * 2 * t[sl])
+                sig["tip_dv"][i, sl] += 3
+            elif st == 3:
+                sig["abd_speed"][i, sl] += 4
+                sig["abd_dist"][i, sl] += 3
+                sig["tip_ap"][i, sl] += np.sin(2 * np.pi * 6 * t[sl])
+            a, prev = b, st
+    trial_fly = np.array([f"fly{i // n_trials}" for i in range(n)])
+    return sig, truth, trial_fly
+
+
+def planted_check(*, n_flies: int = 12, n_trials: int = 3, n_points: int = 10_000, seed: int = 1,
+                  workers: int = 1, shuffle_chunks: int | None = None) -> dict:
+    """The production pipeline on planted traces; ARI of the labels against the truth."""
+    from sklearn.metrics import adjusted_rand_score
+    sig, truth, flies = planted_traces(n_flies, n_trials, seed)
+    if shuffle_chunks:
+        sh = chunk_shuffle({**sig, "truth": truth}, shuffle_chunks, rng=np.random.default_rng(seed))
+        truth = sh.pop("truth")
+        sig = sh
+    norm = fit_norm(sig)
+    feats, usable = stack_features(sig, norm)
+    idx = fly_balanced_sample(flies, usable, n_points, rng=np.random.default_rng(seed))
+    model = fit_motifs(feats[idx[:, 0], idx[:, 1]], seed=seed, workers=workers)
+    labels, raw = label_trials(model, feats, usable, return_raw=True)
+    near = np.zeros(truth.shape, bool)
+    for i in range(truth.shape[0]):
+        for c in np.flatnonzero(np.diff(truth[i]) != 0):
+            near[i, max(0, c + 1 - 20):c + 1 + 20] = True
+    scored = (labels >= 0) & ~near
+    out = dict(ari=float(adjusted_rand_score(truth[scored], labels[scored])) if scored.any() else float("nan"),
+               n_planted=len(PLANTED_STATES), n_frames_scored=int(scored.sum()))
+    out.update(structure_metrics(model, labels, raw))
     return out

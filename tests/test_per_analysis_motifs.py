@@ -1,5 +1,6 @@
 """Tests for per_analysis.motifs (P: unsupervised movement motifs)."""
 import numpy as np
+import pandas as pd
 import pytest
 
 from per_analysis import motifs
@@ -68,3 +69,122 @@ def test_fit_norm_and_trailing_partial_chunk_stays():
     assert np.array_equal(out["per_eu"][0, 1800:], np.arange(1800.0, 1805.0))
     norm = motifs.fit_norm({"per_eu": np.array([0, 0, 0, 0, 10.0, np.nan])})
     assert norm["per_eu"] == (0.0, pytest.approx(4.0))
+
+
+def _stub_fit(monkeypatch, labels_of):
+    monkeypatch.setattr(motifs, "_embed", lambda X, seed: np.ascontiguousarray(X[:, :2]))
+    monkeypatch.setattr(motifs, "_cluster", lambda emb, **kw: labels_of(emb))
+
+
+def test_usable_mask_erodes_every_invalid_run_by_the_edge():              # Review Focus 1
+    v = np.ones((2, 1800), bool); v[1, 500:600] = False                      # a 2.5 s tracking gap
+    u = motifs.usable_mask(v)
+    assert u[0, 90:1710].all() and u[0].sum() == 1620                        # trial ends count as invalid
+    assert not u[1, 410:690].any() and u[1, 90:410].all() and u[1, 690:1710].all()
+    assert u[1].sum() == 1620 - 280
+    assert motifs.usable_mask(np.ones(1800, bool)).sum() == 1620
+
+
+def test_fly_balanced_sample_gives_each_fly_an_equal_share():
+    flies = np.array(["a"] * 10 + ["b"] * 2 + ["c"])
+    idx = motifs.fly_balanced_sample(flies, np.ones((13, 1800), bool), 3000, rng=np.random.default_rng(0))
+    assert pd.Series(flies[idx[:, 0]]).value_counts().to_dict() == {"a": 1000, "b": 1000, "c": 1000}
+    key = idx[:, 0] * 1800 + idx[:, 1]
+    assert (np.diff(key) > 0).all()                                    # unique and sorted, for streaming
+
+
+def test_fly_balanced_sample_counts_bootstrap_draws_and_tops_up_small_flies():
+    flies = np.array(["a", "b", "c"]); usable = np.ones((3, 1800), bool)
+    usable[2] = False; usable[2, 100:110] = True                        # fly c: 10 usable frames
+    idx = motifs.fly_balanced_sample(flies, usable, 900, rng=np.random.default_rng(0), draws={"a": 2, "c": 1})
+    got = flies[idx[:, 0]]
+    assert (got == "a").sum() == 600 and (got == "c").sum() == 300 and (got == "b").sum() == 0
+    assert set(idx[got == "c", 1]) == set(range(100, 110))             # all 10 frames, then repeats
+    assert usable[idx[:, 0], idx[:, 1]].all()
+
+
+def test_fit_numbers_motifs_by_size_and_fits_the_relabeller(monkeypatch):
+    raw = np.array([5] * 10 + [2] * 30 + [-1] * 5 + [7] * 20)
+    X = np.random.default_rng(0).normal(size=(65, motifs.N_FEATURES)).astype(np.float32)
+    X[raw == 2, 0] += 10; X[raw == 7, 1] += 10; X[raw == 5, 2] += 10
+    _stub_fit(monkeypatch, lambda emb: raw)
+    m = motifs.fit_motifs(X, seed=0, workers=1)
+    assert m.n_motifs == 3 and not m.degenerate and m.noise_frac == pytest.approx(5 / 65)
+    assert (m.cluster[raw == 2] == 0).all() and (m.cluster[raw == 7] == 1).all() and (m.cluster[raw == 5] == 2).all()
+    assert (m.cluster[raw == -1] == -1).all() and m.embedding.shape == (65, 2)
+    p = motifs.predict_proba(m, X[raw >= 0])
+    assert p.shape == (60, 3) and (p.argmax(1) == m.cluster[raw >= 0]).mean() > 0.9
+
+
+def test_fit_with_fewer_than_two_clusters_is_degenerate(monkeypatch):
+    _stub_fit(monkeypatch, lambda emb: np.zeros(len(emb), int))
+    X = np.random.default_rng(0).normal(size=(500, motifs.N_FEATURES)).astype(np.float32)
+    m = motifs.fit_motifs(X, seed=0, workers=1)
+    assert m.degenerate and m.rf is None and m.n_motifs == 1 and np.isnan(m.oob_acc)
+    assert (motifs.label_trials(m, X.reshape(1, 500, -1), np.ones((1, 500), bool)) == -1).all()
+
+
+def test_min_duration_merges_a_short_run_into_the_more_probable_neighbour():
+    lab = np.array([0] * 20 + [1] * 3 + [2] * 20)
+    p = np.tile(np.array([0.2, 0.3, 0.5], np.float32), (43, 1))
+    assert motifs.min_duration(lab, p).tolist() == [0] * 20 + [2] * 23
+
+
+def test_min_duration_isolated_short_run_becomes_unlabelled():
+    lab = np.array([-1] * 10 + [3] * 5 + [-1] * 10)
+    assert (motifs.min_duration(lab, np.full((25, 4), 0.25, np.float32)) == -1).all()
+
+
+def test_min_duration_leaves_no_run_shorter_than_200ms():
+    rng = np.random.default_rng(0)
+    lab = rng.integers(0, 5, 1800); lab[rng.random(1800) < 0.05] = -1
+    out = motifs.min_duration(lab, rng.random((1800, 5)).astype(np.float32))
+    r = motifs.run_table(out[None, :])
+    assert len(r) and (r["stop"] - r["start"] >= motifs.MIN_RUN_FRAMES).all()
+    assert (out[lab == -1] == -1).all()
+
+
+def test_run_table_lists_maximal_runs_with_times_and_mean_probability():
+    lab = np.full((1, 1800), -1, np.int16); lab[0, 400:420] = 2; lab[0, 420:440] = 0; lab[0, 500:510] = 2
+    p = np.zeros((1, 1800, 3), np.float32); p[0, 400:420, 2] = 0.75
+    r = motifs.run_table(lab, p, rows=np.array([7]))
+    assert r[["trial_row", "motif", "start", "stop"]].values.tolist() == [[7, 2, 400, 420], [7, 0, 420, 440],
+                                                                         [7, 2, 500, 510]]
+    assert r["onset_s"].tolist() == [0.0, 0.5, 2.5] and r["dur_s"].tolist() == [0.5, 0.5, 0.25]
+    assert r["mean_p"].tolist() == [0.75, 0.0, 0.0]
+
+
+def test_assign_leaves_invalid_frames_unlabelled(monkeypatch):               # Review Focus 1
+    _stub_fit(monkeypatch, lambda emb: (emb[:, 0] > np.median(emb[:, 0])).astype(int))
+    sig, truth, flies = motifs.planted_traces(n_flies=4, n_trials=2, seed=0)
+    sig["abd_bend_rel"][0, 600:700] = np.nan                                  # 2.5 s untracked
+    feats, usable = motifs.stack_features(sig, motifs.fit_norm(sig))
+    idx = motifs.fly_balanced_sample(flies, usable, 2000, rng=np.random.default_rng(0))
+    m = motifs.fit_motifs(feats[idx[:, 0], idx[:, 1]], seed=0, workers=1)
+    lab, raw = motifs.label_trials(m, feats, usable, return_raw=True)
+    assert (lab[0, 600:700] == -1).all() and (raw[0, 600:700] == -1).all()
+    assert (lab[0, 510:790] == -1).all()                                      # 90 frames either side of the gap
+    assert (lab[:, :motifs.EDGE_FRAMES] == -1).all() and (lab[:, -motifs.EDGE_FRAMES:] == -1).all()
+    assert (lab[~usable] == -1).all() and (lab[usable] >= 0).mean() > 0.95
+
+
+def test_planted_traces_follow_their_recipe():
+    sig, truth, flies = motifs.planted_traces(n_flies=3, n_trials=2, seed=0)
+    assert set(sig) == set(motifs.INPUTS) and sig["per_eu"].shape == truth.shape == (6, 1800)
+    assert flies.tolist() == ["fly0", "fly0", "fly1", "fly1", "fly2", "fly2"]
+    assert set(np.unique(truth)) == {0, 1, 2, 3}
+    assert abs(sig["per_eu"][truth == 1].mean() - 4) < 0.1 and abs(sig["tip_dv"][truth == 2].mean() - 3) < 0.1
+    change = np.flatnonzero(np.diff(truth[0]) != 0)
+    assert (np.diff(change) >= 60).all()                                     # whole segments last >= 1.5 s
+
+
+@pytest.fixture(scope="module")
+def planted():                                                               # shared with Task 5's shuffle test
+    return motifs.planted_check()
+
+
+def test_planted_motifs_are_recovered_with_ari_at_least_0_8(planted):       # spec §13 acceptance
+    r = planted
+    print(f"planted ARI = {r['ari']:.3f}; {r['n_motifs']} motifs; {r['n_frames_scored']} frames scored")
+    assert r["n_planted"] == 4 and r["n_frames_scored"] > 25_000
+    assert r["ari"] >= 0.8
