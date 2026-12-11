@@ -141,3 +141,89 @@ def test_pubfig_check_reproduces_the_aggregates(tmp_path):
     assert len(r) == 4 and r["match"].all()                               # 2 metrics x 2 groups
     (tmp_path / "p.csv").write_text(cols + "Benzaldehyde (0.1%),False,66.6667,0,3,0.0,0,2,1,1\n")
     assert not js.pubfig_check(s, tmp_path / "m.csv", tmp_path / "p.csv", threshold=2)["match"].all()
+
+
+from _starvation_fixtures import empty_flags, july_scores_for, make_layer, write_roster  # noqa: E402
+
+
+def _oct3(**kw):
+    t = make_layer(with_3oct=True, **kw)["trials"]
+    return t[t["cohort"] == "3oct_july"].reset_index(drop=True)
+
+
+def test_check_roster_accepts_the_standard_set_and_counts_per_only_flies(tmp_path):
+    o = _oct3(oct3_per_only=True)
+    r = js.check_roster(o, roster_csv=write_roster(o, tmp_path / "roster.csv"),
+                        flagged_csv=empty_flags(tmp_path)).set_index("group")
+    cols = ["n_flies", "n_batches", "n_trials", "n_flies_abdomen", "n_batches_abdomen"]
+    assert r.loc["trained", cols].tolist() == [23, 11, 184, 21, 11]
+    assert r.loc["control", cols].tolist() == [20, 10, 160, 19, 9]
+    assert r.loc["control", "per_only_flies"] == "3Oct-Control-24-0.1/july_26_batch_1/fly1"
+    assert r.loc["trained", "per_only_flies"] == ("3Oct-Training-24-0.1/july_20_batch_1_rig_2/fly3;"
+                                                 "3Oct-Training-24-0.1/july_30_batch_1_rig_3/fly1")
+    assert "july_21" not in ";".join(r["batches"])
+
+
+def test_check_roster_names_missing_and_extra_flies_when_counts_agree(tmp_path):
+    o = _oct3()
+    roster = write_roster(o, tmp_path / "roster.csv")
+    swapped = pd.read_csv(roster)
+    hit = (swapped["batch"] == "july_26_batch_1_rig_2") & (swapped["fly_number"] == 2)
+    swapped.loc[hit, "fly_number"] = 1                                    # same counts, one fly swapped
+    swapped.to_csv(roster, index=False)
+    with pytest.raises(js.RosterError) as e:
+        js.check_roster(o, roster_csv=roster, flagged_csv=empty_flags(tmp_path))
+    first, second = str(e.value).splitlines()[:2]
+    assert "missing 3Oct-Control-24-0.1/july_26_batch_1_rig_2/fly1" in first
+    assert "extra 3Oct-Control-24-0.1/july_26_batch_1_rig_2/fly2" in first
+    assert second == "counts: trained 23 flies (roster 23), control 20 flies (roster 20)"
+    with pytest.raises(FileNotFoundError):
+        js.check_roster(o, roster_csv=tmp_path / "absent.csv", flagged_csv=empty_flags(tmp_path))
+
+
+def test_check_roster_rejects_july_21_light_flagged_and_other_phases(tmp_path):
+    o = _oct3()
+    roster, flags = write_roster(o, tmp_path / "roster.csv"), empty_flags(tmp_path)
+    moved = o[o["batch"] == "july_26_batch_1_rig_2"].copy()               # 2 control flies -> a July 21 folder
+    for col in ("batch", "fly_id", "trial_key"):
+        moved[col] = moved[col].str.replace("july_26_batch_1_rig_2", "july_21_batch_2_rig_3")
+    with pytest.raises(js.RosterError) as e:
+        js.check_roster(pd.concat([o, moved]), roster_csv=roster, flagged_csv=flags)
+    msg = str(e.value)
+    assert "extra 3Oct-Control-24-0.1/july_21_batch_2_rig_3/fly2" in msg
+    assert "control 22 flies (roster 20)" in msg and "batches matching ^july_21_: july_21_batch_2_rig_3" in msg
+    light = o.head(1).assign(odor="lightonly", odor_label="lightonly", trial_label="testing_9_lightonly",
+                             trial_num=9, trial_key=lambda d: d["fly_id"] + "/testing_9")
+    with pytest.raises(js.RosterError, match="light trials"):
+        js.check_roster(pd.concat([o, light]), roster_csv=roster, flagged_csv=flags)
+    first = o.iloc[0]
+    bad_flags = tmp_path / "f.csv"
+    bad_flags.write_text("dataset,fly,fly_number,FLY-State(1, 0, -1),comment\n"
+                         f"{first['dataset']},{first['batch']},{first['fly_number']},0,dead\n")
+    with pytest.raises(js.RosterError, match="flagged flies"):
+        js.check_roster(o, roster_csv=roster, flagged_csv=bad_flags)
+    with pytest.raises(js.RosterError, match="phases other than testing"):
+        js.check_roster(pd.concat([o, o.head(1).assign(phase="pretest")]), roster_csv=roster, flagged_csv=flags)
+
+
+def test_crosscheck_scores_agrees_trial_by_trial_and_never_overwrites():
+    o = _oct3()
+    scores, before = july_scores_for(o), o.copy()
+    x = js.crosscheck_scores(o, scores)
+    assert list(x.columns) == list(js.CROSSCHECK_COLUMNS) and len(x) == 344 and x["match"].all()
+    assert x["trial_key"].tolist() == o["trial_key"].tolist()
+    assert set(x["score_source"]) == {"production", "3oct_july_rescore"}   # the layer's sources, unchanged
+    assert (x["odor_layer"] == x["odor_t"]).all() and "isoamylacetate-1" in set(x["odor_t"])
+    pd.testing.assert_frame_equal(o, before)                              # the layer rows are never changed
+    with pytest.raises(js.CrosscheckError, match="missing from T's scores") as e:
+        js.crosscheck_scores(o, scores.iloc[1:])
+    assert len(e.value.table) == 344 and (~e.value.table["match"].astype(bool)).sum() == 1
+    bad = scores.copy()
+    bad.loc[bad.index[5], "score"] += 1
+    with pytest.raises(js.CrosscheckError, match="disagree") as e:
+        js.crosscheck_scores(o, bad)
+    assert (~e.value.table["match"].astype(bool)).sum() == 1
+    with pytest.raises(js.CrosscheckError, match="without a layer trial"):
+        js.crosscheck_scores(o, pd.concat([scores, scores.head(1).assign(fly_number="9")]))
+    with pytest.raises(ValueError, match="no finite layer score"):
+        js.crosscheck_scores(o.assign(score=o["score"].mask(o.index == 0)), scores)
