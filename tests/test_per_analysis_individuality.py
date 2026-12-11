@@ -144,3 +144,124 @@ def test_fly_means_ranks_and_t_interval():
     assert fm.loc["a", "mean"] == pytest.approx(0.5) and fm.loc["a", "rank"] == 1
     assert fm.loc["a", "ci_lo"] == pytest.approx(0.0891479, abs=1e-6)
     assert fm.loc["a", "ci_hi"] == pytest.approx(0.9108521, abs=1e-6)
+
+
+def _sets(**kw):
+    return ind.analysis_sets(_measures(**kw))[0]
+
+
+def test_repeatability_cell_continuous_finds_planted_fly_effect():
+    c = ind.repeatability_cell(_sets(seed=1)["odor10sp"], "pre_frac_moving", n_boot=50, n_perm=99, seed=0)
+    assert (c["kind"], c["stat"], c["powered"]) == ("continuous", "R_adj", True)
+    assert c["estimate"] > 0.3 and c["p_perm"] <= 0.05 and c["ci_lo"] < c["ci_hi"]
+    assert np.isfinite([c["unadj"], c["v_fly"], c["v_batch"], c["v_resid"]]).all()
+    assert c["n_flies"] >= 20 and len(c["cat_lo"]) == c["n_flies"]
+
+
+def test_repeatability_cell_binary_uses_icc1_and_overdispersion():
+    c = ind.repeatability_cell(_sets(seed=1)["sensitivity:pooled"], "responded", n_boot=50, n_perm=99, seed=0)
+    assert (c["kind"], c["stat"]) == ("binary", "ICC1") and np.isfinite(c["disp_ratio"])
+    assert np.isnan(c["v_fly"]) and np.isnan(c["unadj"])
+
+
+def test_underpowered_cell_is_not_estimated():
+    c = ind.repeatability_cell(_sets(seed=0, small_cohort="sensitivity")["sensitivity:pooled"], "pre_frac_moving",
+                               n_boot=20, n_perm=19)
+    assert not c["powered"] and np.isnan(c["estimate"]) and np.isnan(c["p_perm"])
+    assert c["n_flies"] <= 6 and c["note"] == "underpowered"
+
+
+def test_repeatability_cell_constant_measure_gives_nan_row():
+    s = _sets(seed=0)["odor10sp"].assign(pre_frac_moving=0.0)
+    c = ind.repeatability_cell(s, "pre_frac_moving", n_boot=20, n_perm=19)
+    assert c["powered"] and np.isnan(c["estimate"]) and np.isnan(c["p_perm"]) and c["note"] == "no variance"
+
+
+def test_assemble_holm_within_family_only():
+    b = dict(kind="continuous", stat="R_adj", powered=True)
+    cells = [dict(b, set="odor10sp", measure="pre_frac_moving", p_perm=0.01),
+             dict(b, set="sensitivity:pre", measure="pre_frac_moving", p_perm=0.04),
+             dict(b, set="sensitivity:post", measure="pre_frac_moving", p_perm=0.02),
+             dict(b, set="sensitivity:pooled", measure="pre_frac_moving", p_perm=0.03),
+             dict(b, set="odor10sp", measure="pre_abd_speed", p_perm=0.01),
+             dict(b, set="odor10sp", measure="pre_tip_sd", p_perm=0.02),
+             dict(b, set="sensitivity:pre", measure="pre_abd_speed", p_perm=0.03),
+             dict(b, set="sensitivity:post", measure="pre_tip_sd", p_perm=np.nan, powered=False),
+             dict(b, set="contrast:odor10sp:post:starved", measure="pre_frac_moving", p_perm=np.nan)]
+    own = ["odor10sp", "sensitivity:pre", "sensitivity:post", "sensitivity:pooled"]
+    raw = ind.assemble_repeatability(cells, own)
+    assert list(raw.columns) == list(ind.REPEATABILITY_COLUMNS)
+    t = raw.set_index(["set", "measure"])
+    assert not t.index.get_level_values(0).map(ind.is_contrast).any()
+    prim = t.xs("pre_frac_moving", level="measure")
+    assert list(prim.index) == own and (prim["family"] == "primary").all()    # the three Sensitivity sets: one family
+    assert prim["p_holm"].tolist() == pytest.approx([0.04, 0.06, 0.06, 0.06])
+    assert t.loc[("odor10sp", "pre_abd_speed"), "p_holm"] == pytest.approx(0.03)
+    assert t.loc[("odor10sp", "pre_tip_sd"), "p_holm"] == pytest.approx(0.04)
+    assert t.loc[("sensitivity:pre", "pre_abd_speed"), "p_holm"] == pytest.approx(0.04)
+    assert np.isnan(t.loc[("sensitivity:post", "pre_tip_sd"), "p_holm"])
+
+
+def test_assemble_3oct_july_is_its_own_exploratory_family():
+    b = dict(kind="continuous", stat="R_adj", powered=True)
+    cells = [dict(b, set="odor10sp", measure="pre_frac_moving", p_perm=0.01),
+             dict(b, set="sensitivity:pre", measure="pre_frac_moving", p_perm=0.02),
+             dict(b, set="3oct_july", measure="pre_frac_moving", p_perm=0.001),
+             dict(b, set="3oct_july", measure="pre_abd_speed", p_perm=0.02),
+             dict(b, set="odor10sp", measure="pre_abd_speed", p_perm=0.03)]
+    t = ind.assemble_repeatability(cells, ["odor10sp", "sensitivity:pre", "3oct_july"]).set_index(["set", "measure"])
+    assert t.loc[("3oct_july", "pre_frac_moving"), "family"] == "3oct_exploratory"
+    assert t.loc[("3oct_july", "pre_abd_speed"), "family"] == "3oct_exploratory"
+    # primary family holds only odor10sp + sensitivity: 3Oct's tiny p does not enter it
+    assert t.loc[("odor10sp", "pre_frac_moving"), "p_holm"] == pytest.approx(0.02)
+    assert t.loc[("sensitivity:pre", "pre_frac_moving"), "p_holm"] == pytest.approx(0.02)
+    # 3Oct's own Holm covers its two cells only
+    assert t.loc[("3oct_july", "pre_frac_moving"), "p_holm"] == pytest.approx(0.002)
+    assert t.loc[("3oct_july", "pre_abd_speed"), "p_holm"] == pytest.approx(0.02)
+    assert t.loc[("odor10sp", "pre_abd_speed"), "family"] == "exploratory"
+
+
+def test_starved_vs_unstarved_delta_from_independent_bootstraps():
+    ok = dict(stat="R_adj", powered=True, v_fly=0.1, v_resid=0.2, n_trials=200, n_flies=40)
+    cells = {("contrast:odor10sp:post:starved", "pre_frac_moving"): dict(ok, estimate=0.5, boot=list(np.linspace(0.4, 0.6, 101))),
+             ("contrast:odor10sp:post:unstarved", "pre_frac_moving"): dict(ok, estimate=0.3, boot=list(np.linspace(0.2, 0.4, 101))),
+             ("contrast:odor10sp:post:control", "pre_frac_moving"): dict(stat="R_adj", powered=False, estimate=np.nan,
+                                                                          boot=[], n_trials=54, n_flies=6)}
+    base = dict(unstarved="contrast:odor10sp:post:unstarved", cohort="odor10sp", which="post", shared_odors=["a", "b"])
+    pairs = [dict(base, starved="contrast:odor10sp:post:starved", starved_label="trained + control"),
+             dict(base, starved="contrast:odor10sp:post:control", starved_label="control only")]
+    t = ind.starved_vs_unstarved(cells, pairs, measures=["pre_frac_moving"]).set_index("starved_label")
+    assert t.loc["trained + control", "delta"] == pytest.approx(0.2)
+    assert t.loc["trained + control", "ci_lo"] == pytest.approx(0.2) and t.loc["trained + control", "ci_hi"] == pytest.approx(0.2)
+    assert t.loc["trained + control", "shared_odors"] == "a;b"
+    assert (t["sens_set"] == "post").all() and (t["sens_set_label"] == cd.SENSITIVITY_SET_LABELS["post"]).all()
+    assert np.isnan(t.loc["control only", "delta"]) and t.loc["control only", "note"] == "underpowered"
+
+
+def test_cohort_means_pool_trials_not_fly_means():
+    df = pd.DataFrame({"fly_id": np.repeat([f"f{i}" for i in range(8)], [4] * 4 + [12] * 4), "odor": "a",
+                       "batch_id": "d/b", "dataset": "d", "pre_frac_moving": np.r_[np.ones(16), np.zeros(48)]})
+    row = ind.cohort_means({"odor10sp": df}, measures=["pre_frac_moving"]).iloc[0]
+    assert row["odor"] == "pooled" and row["mean"] == pytest.approx(0.25)     # fly-mean average = 0.5
+    assert (row["n_trials"], row["n_flies"]) == (64, 8)
+
+
+def test_cohort_means_per_odor_rows_pool_trials_and_apply_the_floor():
+    fly = np.r_[np.repeat([f"f{i}" for i in range(4)], 4), [f"f{i}" for i in range(4, 8)],   # odor a: 20 trials, 8 flies
+                np.repeat([f"f{i}" for i in range(8)], 2)]                                   # odor b: 16 trials
+    df = pd.DataFrame({"fly_id": fly, "batch_id": "d/b", "dataset": "d", "odor": ["a"] * 20 + ["b"] * 16,
+                       "pre_frac_moving": np.r_[np.ones(16), np.zeros(4), np.full(16, 0.5)]})
+    t = ind.cohort_means({"contrast:odor10sp:post:starved": df, "odor10sp": df}, measures=["pre_frac_moving"])
+    c = t[t["set"].map(ind.is_contrast)].set_index("odor")
+    assert list(c.index) == ["a", "b", "pooled"]
+    assert c.loc["a", "mean"] == pytest.approx(0.8) and (c.loc["a", "n_trials"], c.loc["a", "n_flies"]) == (20, 8)
+    assert np.isnan(c.loc["b", "mean"]) and not c.loc["b", "powered"] and c.loc["b", "note"] == "underpowered"
+    assert c.loc["pooled", "mean"] == pytest.approx(24 / 36) and c.loc["pooled", "n_trials"] == 36
+    assert t.loc[t["set"].eq("odor10sp"), "odor"].tolist() == ["pooled"]        # own sets: the pooled row only
+
+
+def test_counts_table_reports_dropped_flies():
+    df = pd.DataFrame({"fly_id": np.repeat([f"f{i}" for i in range(9)], [4] * 8 + [3]), "batch_id": "d/b",
+                       "dataset": "d", "pre_frac_moving": 0.5})
+    row = ind.counts_table({"odor10sp": df}, measures=["pre_frac_moving"]).iloc[0]
+    assert (row["n_flies_all"], row["n_flies_used"], row["n_flies_dropped"], row["n_trials_used"]) == (9, 8, 1, 32)
