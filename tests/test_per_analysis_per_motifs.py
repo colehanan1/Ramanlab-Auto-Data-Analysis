@@ -1,0 +1,215 @@
+"""scripts/analysis/per_motifs.py: the checkpointed P CLI on a fake data layer (plan task 9)."""
+from __future__ import annotations
+
+import json
+
+import numpy as np
+import pandas as pd
+import pytest
+from sklearn.cluster import KMeans
+from sklearn.decomposition import PCA
+
+from per_analysis import coupling_data as cd
+from per_analysis import motifs
+from per_analysis import tuck_review as tr
+from scripts.analysis import per_motifs as cli
+
+QUICK = ["--workers", "1", "--points", "3000", "--n-boot", "2", "--n-perm", "200", "--n-boot-ci", "100"]
+PLANTED = dict(ari=0.9, n_planted=4, n_motifs=4, n_frames_scored=30_000, median_run_s=2.0, persistence=0.99,
+               noise_frac=0.01, oob_acc=0.99)
+ODORS10 = ("isoamylacetate-1", "hexanol-0.1", "benzaldehyde-0.1")
+
+
+def _layer(with_3oct: bool = True, seed: int = 0):
+    """A fake data layer shaped like the real one: (trials, traces)."""
+    sig, _truth, _fly = motifs.planted_traces(n_flies=26, n_trials=4, seed=seed)
+    sig = {k: np.array(v, dtype=np.float32) for k, v in sig.items()}
+    recs = []
+
+    def add(i, k, cohort, group, phase, num, odor, dur, dataset, starved, glue, exposed=None):
+        batch = f"dec_01_batch_{i}_rig_1"
+        fly_id = f"{dataset}/{batch}/fly1"
+        key = f"{fly_id}/{phase}_{num}"
+        recs.append(dict(
+            trial_key=key, cohort=cohort, dataset=dataset, batch=batch, fly_number="1", fly_id=fly_id,
+            rig="rig_1", date="2026-12-01", phase=phase, trial_num=num, trial_pos=num, odor=odor,
+            odor_label=cd.ODOR_LABELS[odor], odor_on_s=30.0, odor_off_s=30.0 + dur, odor_dur_s=float(dur),
+            fps=40.0, eye_px=100.0, start_hour=10.0, group=group, starved=starved, glue=glue,
+            exposed_odor=exposed, score=0.0, responded=False, human_score=np.nan, rest_per_px=1.0,
+            rest_per_eu=0.1, has_abdomen=True, abd_frac_finite=1.0, n_ext_pre=0, n_tucks_pre=0,
+            tuck_onset=False, tuck_odor=False, first_tuck_s=np.nan, starve_h=24.0 if starved else 0.0,
+            in_window=True, trial_label=f"{phase}_{num}", odor_raw=odor,
+            distances_path=f"/nonexistent/{key}.parquet", geometry_path=None, score_source="production",
+            abdomen_unusable=None, ventral_side=1, bend_sign=1, _row=4 * i + k))
+
+    for i in range(10):
+        trained = i % 2 == 1
+        ds = "IAA-Odor10sP-Training-24-1" if trained else "IAA-Odor10sP-Control-24-1"
+        for k in range(3):
+            add(i, k, "odor10sp", "trained" if trained else "control", "testing", k + 1,
+                ODORS10[k % 3], 10, ds, True, "new")
+    for i in range(10, 20):
+        for k, (ph, num) in enumerate((("pretest", 1), ("pretest", 2), ("testing", 1), ("testing", 2))):
+            add(i, k, "sensitivity", "unstarved", ph, num, ODORS10[k % 2], 30, "IAA-Sensitivity-1-1", False,
+                "new", exposed="isoamylacetate-1")
+    if with_3oct:
+        for i in range(20, 26):
+            trained = i % 2 == 1
+            ds = "3Oct-Training-24-0.1" if trained else "3Oct-Control-24-0.1"
+            for k in range(2):
+                add(i, k, "3oct_july", "trained" if trained else "control", "testing", k + 1,
+                    "isoamylacetate-1", 30, ds, True, "old")
+    trials = pd.DataFrame(recs)
+    rows = trials.pop("_row").to_numpy()
+    trials.loc[(trials.cohort == "sensitivity") & (trials.fly_id.str.contains("batch_10_"))
+               & (trials.phase == "pretest"), "has_abdomen"] = False
+    arr = {s: sig[s][rows].copy() for s in motifs.INPUTS}
+    is3 = (trials.cohort == "3oct_july").to_numpy()
+    for s in motifs.INPUTS:
+        arr[s][is3] += 5.0
+    gap = int(np.flatnonzero(trials.fly_id.str.contains("batch_0_") & trials.trial_key.str.endswith("testing_2"))[0])
+    arr["abd_bend_rel"][gap, 600:700] = np.nan
+    trials = trials[list(cd.TRIAL_COLUMNS)].reset_index(drop=True)
+    assert list(trials.columns) == list(cd.TRIAL_COLUMNS)
+    traces = {"keys": trials["trial_key"].to_numpy(), "t": cd.T, **arr}
+    return trials, traces
+
+
+def _subset(traces, keys, signals):
+    pos = {k: i for i, k in enumerate(traces["keys"])}
+    idx = np.arange(len(traces["keys"])) if keys is None else np.array([pos[k] for k in keys])
+    return {"keys": np.asarray(traces["keys"])[idx], "t": cd.T,
+            **{s: traces[s][idx] for s in (signals or motifs.INPUTS)}}
+
+
+def _install(mp, with_3oct=True):
+    trials, traces = _layer(with_3oct)
+    mp.setattr(cd, "load_trials", lambda cohorts=None: trials.copy())
+    mp.setattr(cd, "load_traces", lambda keys=None, signals=None: _subset(traces, keys, signals))
+    mp.setattr(motifs, "_embed", lambda X, seed: PCA(2, random_state=seed).fit_transform(X).astype(np.float32))
+    mp.setattr(motifs, "_cluster", lambda emb, **kw: KMeans(4, n_init=4, random_state=0).fit_predict(emb))
+    mp.setattr(motifs, "N_SHUFFLE_BOOT", 1)
+    mp.setattr(motifs, "planted_check", lambda **kw: dict(PLANTED))
+    mp.setattr(tr, "_video_for", lambda *a: None)
+    return trials
+
+
+def _run(root, *cmds, extra=()):
+    for c in cmds:
+        cli.main([c, *QUICK, *extra, "--out-dir", str(root / "out"), "--data-dir", str(root / "data")])
+
+
+@pytest.fixture(scope="module")
+def full_run(tmp_path_factory):
+    mp = pytest.MonkeyPatch()
+    trials = _install(mp)
+    mp.setattr(motifs, "STABLE_JACCARD", 0.0)                       # every fake motif counts as stable
+    root = tmp_path_factory.mktemp("p")
+    _run(root, "all")
+    yield root, trials
+    mp.undo()
+
+
+def test_build_writes_features_labels_and_counts(full_run):
+    root, trials = full_run
+    data = root / "data"
+    assert {"P_trials.parquet", "P_norm.json", "P_features.f32", "P_usable.npy", "P_valid.npy", "P_features.json",
+            "P_ref.npz", "P_ref_rf.joblib", "P_labels.npz", "P_runs.parquet"} <= {p.name for p in data.iterdir()}
+    pt = pd.read_parquet(data / "P_trials.parquet")
+    assert len(pt) == trials.has_abdomen.sum() and pt.has_abdomen.all()
+    lab = np.load(data / "P_labels.npz")["labels"]
+    assert lab.shape == (len(pt), 1800) and (lab[:, :motifs.EDGE_FRAMES] == -1).all() and (lab >= 0).mean() > 0.8
+
+
+def test_build_counts_frames_lost_to_gap_edges(full_run):                     # Review Focus 1
+    root, _ = full_run
+    c = pd.read_csv(root / "out" / "P_counts.csv").set_index(["cohort", "group", "phase"])
+    gap = c.loc[("odor10sp", "control", "testing")]                            # 5 flies x 3 trials, one gap
+    assert gap.frames_valid_in_range == 15 * 1620 - 100 and gap.frames_lost_gap_edge == 180
+    assert gap.frames_usable == gap.frames_valid_in_range - 180
+    assert (c.drop(index=[("odor10sp", "control", "testing")]).frames_lost_gap_edge == 0).all()
+    assert c.loc[("sensitivity", "unstarved", "pretest"), "n_trials_no_abdomen"] == 2 and c.n_trials_no_abdomen.sum() == 2
+    pt = pd.read_parquet(root / "data" / "P_trials.parquet")
+    row = int(np.flatnonzero(pt.trial_key.str.contains("dec_01_batch_0_rig_1/fly1/testing_2"))[0])
+    assert (np.load(root / "data" / "P_labels.npz")["labels"][row, 510:790] == -1).all()
+
+
+def test_run_parameters_csv_lists_every_fit_setting(full_run):
+    root, _ = full_run
+    rp = pd.read_csv(root / "out" / "P_run_parameters.csv", dtype=str, keep_default_na=False)
+    v = rp.set_index(["stage", "parameter"])["value"]
+    assert v[("build", "n_points")] == "3000" and v[("bootstrap", "n_boot")] == "2"
+    assert v[("analyze", "n_perm")] == "200" and v[("analyze", "n_boot_ci")] == "100"
+    for key in ("umap.n_neighbors", "umap.min_dist", "hdbscan.min_cluster_frac", "hdbscan.min_samples",
+                "rf.n_estimators", "rf.min_samples_leaf", "seed", "fit_s", "peak_rss_mb", "noise_frac", "oob_acc",
+                "fallback_reason", "data_sha", "version.numpy", "version.umap", "version.hdbscan", "version.sklearn"):
+        assert ("build", key) in v.index, key
+    assert v[("build", "fallback_reason")] == "" and v[("build", "data_sha")] == v[("analyze", "data_sha")]
+    assert set(rp.stage) == {"build", "bootstrap", "controls", "analyze"}
+    assert not rp.duplicated(["stage", "parameter"]).any()                     # a re-run replaces its stage's rows
+
+
+def test_fit_uses_only_fit_cohorts_and_assigns_others(full_run, tmp_path):     # Review Focus 3
+    root, _ = full_run
+    pt = pd.read_parquet(root / "data" / "P_trials.parquet")
+    sample_rows = np.unique(np.load(root / "data" / "P_ref.npz")["sample_idx"][:, 0])
+    assert set(pt.cohort.iloc[sample_rows]) == {"odor10sp", "sensitivity"}
+    july = pt.cohort.eq("3oct_july").to_numpy()
+    assert july.any() and (np.load(root / "data" / "P_labels.npz")["labels"][july] >= 0).mean() > 0.8
+    counts = pd.read_csv(root / "out" / "P_counts.csv")
+    assert not counts.loc[counts.cohort == "3oct_july", "fit"].any()
+    assert counts.loc[counts.cohort != "3oct_july", "fit"].all()
+    with pytest.MonkeyPatch.context() as mp:
+        _install(mp, with_3oct=False)
+        _run(tmp_path, "build")
+    norm = lambda r: json.loads((r / "data" / "P_norm.json").read_text())
+    assert norm(tmp_path) == norm(root)                                        # 3Oct never enters the normalisation
+
+
+def test_fit_reuses_reference_unless_fresh(tmp_path, monkeypatch):           # Review Focus 4
+    _install(monkeypatch)
+    _run(tmp_path, "build")
+    calls, real_fit = [], motifs.fit_motifs
+    monkeypatch.setattr(motifs, "fit_motifs", lambda *a, **k: calls.append(1) or real_fit(*a, **k))
+    _run(tmp_path, "build")
+    assert calls == []
+    (tmp_path / "out" / "summary.md").write_text("keep")
+    _run(tmp_path, "build", extra=["--fresh"])
+    assert calls == [1] and (tmp_path / "out" / "summary.md").read_text() == "keep"
+
+
+def test_build_refuses_a_reference_fitted_with_other_points(tmp_path, monkeypatch):   # Review Focus 4
+    _install(monkeypatch)
+    _run(tmp_path, "build")
+    args = [a for a in QUICK]
+    args[args.index("--points") + 1] = "2000"
+    with pytest.raises(motifs.CheckpointMismatch, match=r"n_points.*--fresh"):
+        cli.main(["build", *args, "--out-dir", str(tmp_path / "out"), "--data-dir", str(tmp_path / "data")])
+
+
+def test_stages_write_every_table_and_keep_3oct_separate(full_run):
+    root, _ = full_run
+    out, data = root / "out", root / "data"
+    assert set(cli.CSV_NAMES) <= {p.name for p in out.iterdir()}
+    assert sorted(p.name for p in (data / "P_boot").iterdir()) == ["refit_00.npz", "refit_01.npz"]
+    assert (pd.read_csv(out / "P_stability.csv")["n_refits"] == 2).all()
+    assert pd.read_csv(out / "P_shuffle_control.csv")["variant"].tolist() == ["real", "chunk-shuffled"]
+    prim = pd.read_csv(out / "P_primary_onset_vs_before.csv")
+    july = cd.COHORTS["3oct_july"].label
+    assert prim.loc[prim.state != july, "primary"].all() and not prim.loc[prim.state == july, "primary"].any()
+    assert prim.loc[prim.state == july, "status"].str.startswith("underpowered").all()
+    assert set(cd.SENSITIVITY_SET_LABELS.values()) <= set(prim.state)          # pre, post and pooled, side by side
+    con = pd.read_csv(out / "P_usage_contrasts.csv")
+    assert set(con.sensitivity_set.dropna()) == set(cd.SENSITIVITY_SETS)
+    assert "odor10sp_control_vs_unstarved" in set(con.comparison)
+    assert "0 of 6 exemplars found" in (out / "gallery" / "index.html").read_text()
+
+
+def test_rerun_is_idempotent_and_writes_only_p_files(full_run):
+    root, _ = full_run
+    first = pd.read_csv(root / "out" / "P_primary_onset_vs_before.csv")
+    _run(root, "bootstrap", "analyze")                                         # the module fixture's patches still hold
+    pd.testing.assert_frame_equal(first, pd.read_csv(root / "out" / "P_primary_onset_vs_before.csv"))
+    for p in root.rglob("*"):
+        rel = p.relative_to(root).parts
+        assert rel[0] in ("out", "data") and (len(rel) == 1 or rel[1].startswith("P") or rel[1] == "gallery")
