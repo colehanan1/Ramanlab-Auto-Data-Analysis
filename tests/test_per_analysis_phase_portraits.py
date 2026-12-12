@@ -18,7 +18,7 @@ def test_consumed_interface_matches_plan_0():
     from per_analysis import fig_style as st
     assert (cd.FPS, cd.ONSET_FRAME, cd.N_FRAMES) == (40.0, 400, 1800) and cd.T[400] == 0.0
     assert [cd.COHORTS[c].label for c in ("odor10sp", "sensitivity", "3oct_july")] == [
-        "Starved · Odor10sP (Dec)", "Unstarved · Sensitivity (Nov)", "Starved · 3Oct July (old glue)"]
+        "Starved · Odor10sP", "Unstarved · Sensitivity", "Starved · 3Oct July (old glue)"]
     assert cd.SENSITIVITY_SETS == {"pre": ("pretest",), "post": ("testing",), "pooled": ("pretest", "testing")}
     assert list(cd.SENSITIVITY_SET_LABELS) == ["pre", "post", "pooled"]
     assert {pp.IAA, pp.PARAFFIN} <= set(cd.ODOR_LABELS) and "acv" not in cd.ODOR_LABELS          # F1
@@ -507,3 +507,11 @@ def test_cohort_facts_come_from_the_trial_tables():          # Critic review rou
     assert s["date_first"] <= s["date_last"] and s["date_first"] in set(day["date"])
     assert re.fullmatch(r"\d\d:\d\d", s["first_trial_start_min"]) and s["first_trial_start_min"] <= s["first_trial_start_max"]
     assert "oct" not in " ".join(facts.index)
+
+
+def test_cohort_label_is_branch_0_label_verbatim_with_no_month_strip():       # open-items fix 2026-12-12 r1
+    import inspect
+    for c in cd.COHORTS:
+        assert pp.cohort_label(c) == cd.COHORTS[c].label
+        assert "(Dec)" not in pp.cohort_label(c) and "(Nov)" not in pp.cohort_label(c)
+    assert ".replace(" not in inspect.getsource(pp.cohort_label)             # the month strip was dead after the merge
