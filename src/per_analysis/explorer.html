@@ -287,7 +287,7 @@ function drawTrial(p) {
   AX.left = C.axisLeft(lanes.map(function (l) { return l.name; }), 140); AX.width = 970 - AX.left;   // long motif names must not clip
   var nominal = p.odor.nominal_s;
   var bottom = panelTop(sigs.length - 1) + PANEL_H;
-  var laneTop = bottom + 10;
+  var laneTop = bottom + (lanes.length ? 28 : 10);   // room for the lane heading
   var axisY = lanes.length ? laneTop + lanes.length * (LANE_H + 4) + 2 : bottom;
   svg.setAttribute("height", axisY + 48);
   var ys = {};
@@ -320,6 +320,8 @@ function drawTrial(p) {
       }
     });
   });
+  if (lanes.length) svg.appendChild(sv("text", {id: "motif-heading", x: AX.left, y: laneTop - 6, "font-size": 12, "font-weight": 600,
+    fill: cfg.colors.text}, "movement motifs (P, unsupervised clusters): dark bar = motif active"));
   lanes.forEach(function (ln, i) {
     var yy = laneTop + i * (LANE_H + 4);
     svg.appendChild(sv("text", {"class": "motif-label", x: AX.left - 6, y: yy + LANE_H - 1, "text-anchor": "end", "font-size": 12,
@@ -414,6 +416,10 @@ function drawTrialHead(p) {
   var os = el("span"); var osw = el("span", {"class": "sw"});
   osw.style.background = cfg.colors.odor; osw.style.height = "10px"; osw.style.border = "1px solid #ccc";
   os.appendChild(osw); os.appendChild(document.createTextNode("beige band = odor on")); lg.appendChild(os);
+  if ((p.motif_lanes || []).length) {
+    var ms = el("span"); var msw = el("span", {"class": "sw"}); msw.style.background = cfg.colors.text2; msw.style.height = "8px";
+    ms.appendChild(msw); ms.appendChild(document.createTextNode("dark bar = motif active (lane below the panels)")); lg.appendChild(ms);
+  }
 }
 
 // ---- video ---------------------------------------------------------------------------------------

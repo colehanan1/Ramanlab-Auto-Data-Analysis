@@ -70,6 +70,8 @@ def test_page_renders_in_headless_chrome_without_console_errors(tmp_path, live_s
     assert "motif overlay on: 2 segments" in dom                                  # ruling R1: the page says its overlay state
     for text in ("green strip = how long it lasts", "purple strip = how long it lasts", "beige band = odor on"):
         assert text in dom, text                                                  # §18.3: the legend explains every mark
+    assert "movement motifs (P, unsupervised clusters): dark bar = motif active" in dom   # Critic review round 2: lanes explained
+    assert "dark bar = motif active (lane below the panels)" in dom                        # ... and in the legend
     assert 'class="event-span"' in dom and "odor band:" in dom                    # spans are strips, label sits above panel
 
 def test_group_view_shows_title_rules_and_phase_split(tmp_path, live_server):     # §18.1, user decision D1
