@@ -26,7 +26,7 @@ sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import numpy as np  # noqa: E402
-from matplotlib.ticker import FuncFormatter, NullFormatter, NullLocator  # noqa: E402
+from matplotlib.ticker import FuncFormatter, MaxNLocator, NullFormatter, NullLocator  # noqa: E402
 import pandas as pd  # noqa: E402
 
 from per_analysis import coupling_data as cd  # noqa: E402
@@ -435,6 +435,7 @@ KIND_ORDER = ("full_vs_B1", "full_vs_B0", "xgboost", "lobo", "guard_window", "ab
               "unstarved", "starved", "starved_control")
 CONTRAST_KINDS = ("unstarved", "starved", "starved_control")
 CONTRAST_NOTE = "contrast rows (shared odors; per-odor cells in N8)"
+NOTE_BOX = dict(boxstyle="square,pad=0.2", fc="white", ec="none")      # backing for text a reference line crosses
 
 
 def response_label(threshold: int) -> str:
@@ -571,18 +572,24 @@ def fig_n1(dec, *, threshold):
 
 
 # ----------------------------------------------------------------------------------------------------- shared
-def _forest_rows(ax, rows, *, xlabel, count_cols, with_p):
-    """Draw forest rows. rows: list of ('header', text) or ('row', label, Series, bold)."""
+def _forest_rows(ax, rows, *, xlabel, count_cols, with_p, pad_bottom=3.2):
+    """Draw forest rows. rows: list of ('header', text), ('note', text), ('gap',) or ('row', label, Series, bold).
+
+    Headers (bold) and notes (TEXT2) sit in the label column on rows of their own, right-aligned with the row labels,
+    so they never cross the zero line, a spine or the count column. Returns the y span drawn, in row units."""
+    import matplotlib as mpl
     T, N = fig_style.TEXT, fig_style.NULL
+    label_col = ax.get_yaxis_text1_transform(mpl.rcParams["ytick.major.size"] + mpl.rcParams["ytick.major.pad"])[0]
     ys, labels, y = [], [], 0.0
     for item in rows:
         y -= 1.0
         if item[0] == "gap":
             y -= 0.35
             continue
-        if item[0] == "header":
-            ax.text(0.005, y, item[1], transform=ax.get_yaxis_transform(), ha="left", va="center", fontsize=9.5,
-                    fontweight="bold", color=T)
+        if item[0] in ("header", "note"):
+            head = item[0] == "header"
+            ax.text(0, y, item[1], transform=label_col, ha="right", va="center", fontsize=9.5 if head else 9,
+                    fontweight="bold" if head else "normal", color=T if head else fig_style.TEXT2)
             continue
         _, label, r, bold = item
         ys.append(y)
@@ -607,17 +614,20 @@ def _forest_rows(ax, rows, *, xlabel, count_cols, with_p):
                 color=fig_style.TEXT2, fontweight=fw)
     ax.set_yticks(ys)
     ax.set_yticklabels(labels, fontsize=9, color=T)
-    ax.set_ylim(y - 3.2, 0.6)
+    ax.set_ylim(y - pad_bottom, 0.6)
     ax.axvline(0, color=N, ls="--", lw=1.2, zorder=0)
     ax.set_xlabel(xlabel, fontsize=10, color=T)
     ax.yaxis.grid(False)
+    return 0.6 - (y - pad_bottom)
 
 
 def _forest_legend(ax, stat):
+    """The key sits in the count column under the last row's counts, so the zero line never runs through it."""
     from matplotlib.lines import Line2D
     h = [Line2D([], [], color=fig_style.TEXT, lw=1.6, marker="o", ms=6, label=f"{stat} with 95 % CI"),
          Line2D([], [], color=fig_style.NULL, lw=9, solid_capstyle="butt", label="permutation null, 2.5-97.5 %")]
-    ax.legend(handles=h, loc="lower right", fontsize=9, frameon=False, labelcolor=fig_style.TEXT)
+    ax.legend(handles=h, loc="lower left", bbox_to_anchor=(1.02, 0.0), borderaxespad=0.0, fontsize=9, frameon=False,
+              labelcolor=fig_style.TEXT)
 
 
 def _zero_label(ax, text):
@@ -633,14 +643,13 @@ def _frame_has(df, *cols):
 def fig_n2(metrics, primary, deltas, *, threshold):
     plt = _plt()
     T, N = fig_style.TEXT, fig_style.NULL
-    fig = _new_fig(21, 13.5, "Does the pre-odor state add to odor, trial position, cohort and the fly's own history?",
+    fig = _new_fig(21, 16, "Does the pre-odor state add to odor, trial position, cohort and the fly's own history?",
                    f"{response_label(threshold)}. Left: out-of-fold ROC AUC (fly-grouped 5-fold cross-validation, mean of the "
-                   "repeats) with 95 % flies-then-trials bootstrap bars. Right: ΔAUC = full minus baseline with the "
-                   "same bars; grey band = feature-block permutation null (2.5-97.5 %). Only the three primary rows are "
-                   "confirmatory (Holm across them); every other row is exploratory.")
+                   "repeats) with 95 % flies-then-trials bootstrap bars. Right: ΔAUC = full minus baseline, same bars; "
+                   "grey band = feature-block permutation null (2.5-97.5 %). Top right: the three confirmatory primary "
+                   "rows (Holm across them) on their own x scale; below: every exploratory row.")
     top, bot = fig._n_margins[0] - 0.03, fig._n_margins[1] + 0.02
     gs = fig.add_gridspec(3, 1, left=0.11, right=0.30, top=top, bottom=bot, hspace=0.75)
-    gsr = fig.add_gridspec(1, 1, left=0.55, right=0.72, top=top, bottom=bot)
     m = metrics
     if _frame_has(m, "target", "family", "validation", "window"):
         m = m[(m["target"] == "responded") & (m["family"] == "logistic") & (m["validation"] == "sgkf")
@@ -685,47 +694,58 @@ def fig_n2(metrics, primary, deltas, *, threshold):
         if (d["status"].astype(str) != "ok").all():
             st = d.iloc[0]
             _note(ax, f"underpowered (n = {int(st['n_trials'])} trials, {int(st['n_flies'])} flies)")
-    # right: forest of responded delta AUC rows
-    ax = fig.add_subplot(gsr[0, 0])
-    rows = []
+    # right: the three confirmatory rows in their own axes and x scale (their CIs and nulls are ~0.03 wide, the starved
+    # rows' ~0.3), then every exploratory responded row below on its own scale
+    rows_p = []
     P = primary
     if len(P):
-        rows.append(("header", KIND_LABELS["primary"]))
+        rows_p.append(("header", KIND_LABELS["primary"]))
         for w in cd.SENSITIVITY_SETS:
             r = _tab(P, "sens_set", w)
             if len(r):
-                rows.append(("row", _short_set(f"both_{w}"), r.iloc[0], True))
-        rows.append(("gap",))
+                rows_p.append(("row", _short_set(f"both_{w}"), r.iloc[0], True))
+    rows_e = []
     D = deltas[deltas["target"] == "responded"] if _frame_has(deltas, "target") else deltas
     kinds = list(dict.fromkeys(D["kind"])) if _frame_has(D, "kind") else []
     kinds.sort(key=lambda k: KIND_ORDER.index(k) if k in KIND_ORDER else KIND_ORDER.index("unstarved") + 0.5)
     for k in kinds:
         rk = D[D["kind"] == k]
-        head = KIND_LABELS.get(k, k)
+        rows_e.append(("header", KIND_LABELS.get(k, k)))
         if k in CONTRAST_KINDS:
-            head += "  —  " + CONTRAST_NOTE
-        rows.append(("header", head))
+            rows_e.append(("note", CONTRAST_NOTE))
         order = {w: i for i, w in enumerate(cd.SENSITIVITY_SETS)}
         rk = rk.assign(_o=[order.get(s, 9) for s in rk["sens_set"]]).sort_values("_o", kind="stable")
         for _, r in rk.iterrows():
-            sset = str(r["set"])
-            rows.append(("row", _short_set(sset), r, False))
-        rows.append(("gap",))
-    if not rows:
-        _style(ax, "ΔAUC of the full model over its baseline", "ΔAUC (with pre-odor state − baseline)")
-        _no_rows(ax)
-    else:
-        _style(ax, "ΔAUC of the full model over its baseline (responses)", "ΔAUC (with pre-odor state − baseline)")
-        allv = []
-        for it in rows:
-            if it[0] == "row" and str(it[2].get("status")) == "ok":
-                allv += [_num(it[2].get(c)) for c in ("delta_lo", "delta_hi", "null_lo", "null_hi")]
-        _forest_rows(ax, rows, xlabel="ΔAUC (with pre-odor state − baseline)",
-                     count_cols=[("n_trials", "trials"), ("n_flies", "flies"), ("n_events", "responses")],
-                     with_p=True)
-        ax.set_xlim(*_lims(allv, (-0.2, 0.2), include=(0.0,)))
+            rows_e.append(("row", _short_set(str(r["set"])), r, False))
+        rows_e.append(("gap",))
+    xl = "ΔAUC (with pre-odor state − baseline)"
+
+    def forest(ax, rows, title, pad_bottom):
+        _style(ax, title, xl)
+        if not any(it[0] == "row" for it in rows):
+            _no_rows(ax)
+            return 5.5
+        vals = [_num(it[2].get(c)) for it in rows if it[0] == "row" and str(it[2].get("status")) == "ok"
+                for c in ("delta_lo", "delta_hi", "null_lo", "null_hi")]
+        span = _forest_rows(ax, rows, xlabel=xl, with_p=True, pad_bottom=pad_bottom,
+                            count_cols=[("n_trials", "trials"), ("n_flies", "flies"), ("n_events", "responses")])
+        ax.set_xlim(*_lims(vals, (-0.2, 0.2), include=(0.0,)))
+        ax.xaxis.set_major_locator(MaxNLocator(nbins=6, steps=[1, 2, 5, 10]))     # room for "−0.015"-wide labels
         _zero_label(ax, "0 = no gain")
-        _forest_legend(ax, "ΔAUC")
+        return span
+
+    x0, w_ax = 0.55, 0.17
+    ax_p, ax_e = fig.add_axes([x0, 0.6, w_ax, 0.1]), fig.add_axes([x0, 0.1, w_ax, 0.4])
+    span_p = forest(ax_p, rows_p, "Confirmatory: ΔAUC of the full model over its baseline (responses)\n"
+                    "x scale fitted to these three rows", 0.9)
+    span_e = forest(ax_e, rows_e, "Exploratory: ΔAUC of the full model over its baseline (responses)\n"
+                    "x scale fitted to these rows, not the confirmatory ones", 3.2)
+    if any(it[0] == "row" for it in rows_e):
+        _forest_legend(ax_e, "ΔAUC")
+    # both axes get the same height per row; 1.2 in between holds the top axes' x label and the lower title
+    unit = (top - bot - 1.2 / fig.get_size_inches()[1]) / (span_p + span_e)
+    ax_p.set_position([x0, top - unit * span_p, w_ax, unit * span_p])
+    ax_e.set_position([x0, bot, w_ax, unit * span_e])
     _foot(fig, "B0 = odor, trial position, cohort/group; B1 = B0 + previous outcome; B2 = B1 + the fly's response rate on "
                "its other trials; full = B2 + the pre-odor state. Primary and exploratory rows fit Odor10sP's test plus "
                "the Sensitivity rows of one set; contrast rows are restricted to the odors the starved and unstarved "
@@ -1003,9 +1023,9 @@ def fig_n6(deltas, r2):
         _forest_rows(ax, rows, xlabel=xl, count_cols=cc, with_p=False)
         ax.set_xlim(*_lims(vals, (-0.2, 0.2), include=(0.0,)))
         _zero_label(ax, "0 = no gain")
-        if kind == "tuck":
-            ax.text(0.0, 0.02, "tuck detector validated on Odor10sP only", transform=ax.transAxes, ha="left",
-                    va="bottom", fontsize=9, color=fig_style.TEXT2)
+        if kind == "tuck":      # white backing above the zero line; inset so the box leaves the left spine whole
+            ax.text(0.015, 0.02, "tuck detector validated on Odor10sP only", transform=ax.transAxes, ha="left",
+                    va="bottom", fontsize=9, color=fig_style.TEXT2, bbox=NOTE_BOX, zorder=5)
     _foot(fig, "Rows fit Odor10sP's test plus the Sensitivity rows of one set (cohort as a feature); the starved row is "
                "Odor10sP's test alone.")
     return fig
@@ -1058,9 +1078,10 @@ def fig_n8(by_odor, *, threshold):
                 bold = lv == "all shared odors"
                 ax.plot([r["delta_lo"], r["delta_hi"]], [i, i], color=T, lw=2.2 if bold else 1.4)
                 ax.plot([r["delta"]], [i], marker="o", color=T, ms=8 if bold else 6, ls="none")
-            else:
+            else:      # white backing above the zero line, which would otherwise run through the label
                 ax.text(0.03, i, f"underpowered (n = {int(r['n_trials'])} trials, {int(r['n_events'])} responses)",
-                        transform=ax.get_yaxis_transform(), ha="left", va="center", fontsize=9, color=fig_style.TEXT2)
+                        transform=ax.get_yaxis_transform(), ha="left", va="center", fontsize=9, color=fig_style.TEXT2,
+                        bbox=NOTE_BOX, zorder=5)
     _foot(fig, "Starved row: Odor10sP's test trials. Unstarved rows: the Sensitivity rows of one set. Both are restricted to "
                "the odors the two groups share; 'all shared odors' pools them.")
     return fig

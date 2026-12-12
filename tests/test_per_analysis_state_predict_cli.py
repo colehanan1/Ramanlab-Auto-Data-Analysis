@@ -373,3 +373,168 @@ def test_n5_x_axis_has_plain_decimal_ticks_and_the_epv_note_fits_its_axes():
             if "EPV" in t.get_text():
                 assert t.get_window_extent(r).width <= a.get_window_extent(r).width, a.get_title()
     plt.close(fig)
+
+
+# ---- Analyses review round 3
+def _prod_rc():
+    """The plot command draws with matplotlib's default font; conftest's envelope_visuals import switches the session to
+    Arial at 300 dpi, which is narrower. Overlap checks run under the production font."""
+    d = matplotlib.rcParamsDefault
+    return matplotlib.rc_context({"font.family": d["font.family"], "font.sans-serif": d["font.sans-serif"],
+                                  "figure.dpi": 100.0})
+
+
+def _struck_through(fig):
+    """Texts a dashed zero line runs through inside its axes without an opaque white backing above the line."""
+    fig.canvas.draw()
+    r = fig.canvas.get_renderer()
+    bad = []
+    for ax in fig.axes:
+        zeros = [ln for ln in ax.lines if ln.get_linestyle() == "--" and list(ln.get_xdata()) == [0, 0]]
+        if not zeros:
+            continue
+        ab, zx = ax.get_window_extent(r), ax.transData.transform((0.0, 0.0))[0]
+        z = max(ln.get_zorder() for ln in zeros)
+        leg = ax.get_legend()
+        backed = [(t, t.get_bbox_patch(), t.get_zorder()) for t in ax.texts]
+        if leg is not None:       # a legend's texts are backed by its frame, drawn at the legend's zorder
+            backed += [(t, leg.get_frame() if leg.get_frame_on() else None, leg.get_zorder()) for t in leg.get_texts()]
+        for t, patch, zorder in backed:
+            bb = t.get_window_extent(r)
+            if not t.get_text().strip() or not (bb.x0 < zx - 1 < zx + 1 < bb.x1 and bb.y0 < ab.y1 and bb.y1 > ab.y0):
+                continue
+            opaque = patch is not None and matplotlib.colors.to_rgba(patch.get_facecolor()) == (1.0, 1.0, 1.0, 1.0)
+            if not (opaque and zorder > z):
+                bad.append(t.get_text())
+    return bad
+
+
+def _crowded_ticks(fig):
+    """Axes whose x tick labels (inside the view) touch or overlap their neighbour."""
+    fig.canvas.draw()
+    r = fig.canvas.get_renderer()
+    bad = []
+    for ax in fig.axes:
+        lo, hi = ax.get_xlim()
+        boxes = sorted((lab.get_window_extent(r) for loc, lab in zip(ax.get_xticks(), ax.get_xticklabels())
+                        if lo <= loc <= hi and lab.get_text()), key=lambda b: b.x0)
+        if any(a.x1 + 2 > b.x0 for a, b in zip(boxes, boxes[1:])):
+            bad.append(ax.get_title())
+    return bad
+
+
+def _n2_frames():
+    """Shaped like the 2026-12-11 real N_primary.csv / N_delta_auc.csv: tiny primary rows, wide starved rows."""
+    prim = pd.DataFrame([
+        dict(sens_set="pre", delta=0.0038, delta_lo=-0.0113, delta_hi=0.0188, null_lo=-0.0149, null_hi=0.0015,
+             p_perm=0.014, p_holm=0.028, n_trials=1955, n_events=445),
+        dict(sens_set="post", delta=-0.0017, delta_lo=-0.0117, delta_hi=0.0081, null_lo=-0.0122, null_hi=0.0005,
+             p_perm=0.413, p_holm=0.413, n_trials=1956, n_events=488),
+        dict(sens_set="pooled", delta=0.0075, delta_lo=-0.0024, delta_hi=0.0173, null_lo=-0.0072, null_hi=0.0002,
+             p_perm=0.001, p_holm=0.003, n_trials=3497, n_events=888)]).assign(status="ok", n_flies=252,
+                                                                                target="responded")
+    rows = []
+    for k in cli.KIND_ORDER:
+        if k in ("starved", "starved_control"):
+            sets = [(k, np.nan)]
+        else:
+            sets = [(("unstarved_" if k == "unstarved" else "both_") + w, w) for w in cd.SENSITIVITY_SETS]
+        tested = k not in ("full_vs_B1", "full_vs_B0")
+        for s, w in sets:
+            rows.append(dict(kind=k, set=s, sens_set=w, target="responded", status="ok", n_trials=1541, n_flies=206,
+                             n_events=400, delta=0.006, delta_lo=-0.013, delta_hi=0.025,
+                             null_lo=-0.018 if tested else np.nan, null_hi=0.003 if tested else np.nan,
+                             p_perm=0.03 if tested else np.nan, p_holm=0.3 if tested else np.nan))
+    d = pd.DataFrame(rows)
+    d.loc[d.kind == "starved", ["delta", "delta_lo", "delta_hi", "null_lo", "null_hi"]] = [-0.057, -0.169, 0.035,
+                                                                                         -0.105, 0.013]
+    d.loc[d.kind == "starved_control", ["delta", "delta_lo", "delta_hi", "null_lo", "null_hi"]] = [-0.041, -0.206,
+                                                                                                 0.095, -0.155,
+                                                                                                 0.054]
+    return prim, d
+
+
+def test_n2_forest_headers_stay_clear_of_the_zero_line_and_the_spines():
+    with _prod_rc():
+        prim, d = _n2_frames()
+        fig = cli.fig_n2(pd.DataFrame(columns=["set"]), prim, d, threshold=2)
+        fig.canvas.draw()
+        r = fig.canvas.get_renderer()
+        heads = tuple(cli.KIND_LABELS.values()) + (cli.CONTRAST_NOTE,)
+        found = [(ax, t) for ax in fig.axes for t in ax.texts if t.get_text().startswith(heads)]
+        assert len(found) >= len(cli.KIND_ORDER) + 1, [t.get_text() for _, t in found]       # every kind + primary
+        for ax, t in found:
+            bb, ab = t.get_window_extent(r), ax.get_window_extent(r)
+            assert bb.x1 <= ab.x1, f"{t.get_text()!r} runs past the axes' right edge"
+            if bb.y0 < ab.y1 and bb.y1 > ab.y0:
+                for name, x in (("left spine", ab.x0), ("zero line", ax.transData.transform((0.0, 0.0))[0]),
+                                ("right spine", ab.x1)):
+                    assert not (bb.x0 < x - 1 and bb.x1 > x + 1), f"{t.get_text()!r} crosses the {name}"
+        assert _struck_through(fig) == []
+        plt.close(fig)
+
+
+def test_n2_primary_rows_have_their_own_axes_so_each_point_clears_its_null_band():
+    with _prod_rc():
+        prim, d = _n2_frames()
+        fig = cli.fig_n2(pd.DataFrame(columns=["set"]), prim, d, threshold=2)
+        fig.canvas.draw()
+
+        def marker(x):
+            hits = [(ax, ln) for ax in fig.axes for ln in ax.lines
+                    if ln.get_marker() == "o" and len(ln.get_xdata()) == 1 and np.isclose(ln.get_xdata()[0], x)]
+            assert len(hits) == 1, x
+            return hits[0]
+
+        starved_ax = marker(-0.041)[0]
+        for _, row in prim.iterrows():
+            ax, ln = marker(row["delta"])
+            assert ax is not starved_ax, "the primary rows share an x scale with the starved rows"
+            assert any(list(z.get_xdata()) == [0, 0] for z in ax.lines), "the primary axes needs its own zero line"
+            lo, hi = row["null_lo"], row["null_hi"]
+            edge = min((lo, hi), key=lambda e: abs(e - row["delta"]))
+            y = ln.get_ydata()[0]
+            gap = abs(ax.transData.transform((row["delta"], y))[0] - ax.transData.transform((edge, y))[0])
+            radius = ln.get_markersize() / 2 * fig.dpi / 72
+            assert gap > radius + 3, (f"{row['sens_set']}: point sits {gap:.1f} px from its null band's edge, "
+                                      f"marker radius {radius:.1f} px")
+        assert _crowded_ticks(fig) == []
+        plt.close(fig)
+
+
+def test_n8_underpowered_labels_are_not_struck_through_by_the_zero_line():
+    with _prod_rc():
+        rows = []
+        for rid in ["starved"] + [f"unstarved_{w}" for w in cd.SENSITIVITY_SETS]:
+            for lv in ODORS + ["all shared odors"]:
+                weak = rid == "starved" and lv != "all shared odors"
+                rows.append(dict(row_id=rid, level=lv, n_trials=46 if weak else 205, n_flies=46 if weak else 205,
+                                 n_events=3 if weak else 30, status="underpowered" if weak else "ok",
+                                 delta=np.nan if weak else 0.01, delta_lo=np.nan if weak else -0.03,
+                                 delta_hi=np.nan if weak else 0.05))
+        d = pd.DataFrame(rows)
+        d.loc[(d.row_id == "starved") & (d.level == "all shared odors"),
+              ["delta", "delta_lo", "delta_hi", "n_trials", "n_flies", "n_events"]] = \
+            [-0.057, -0.169, 0.035, 414, 46, 45]
+        d.loc[(d.row_id == "unstarved_pre") & (d.level == "paraffinoil-100"), ["delta", "delta_lo", "delta_hi"]] = \
+            [0.064, 0.003, 0.131]
+        fig = cli.fig_n8(d, threshold=2)
+        assert sum(t.get_text().startswith("underpowered (n = ") for t in fig.findobj(Text)) == 8
+        assert _struck_through(fig) == []
+        plt.close(fig)
+
+
+def test_n6_tuck_note_is_not_struck_through_by_the_zero_line():
+    with _prod_rc():
+        tuck = pd.DataFrame([dict(row_id=f"tuck_{w}", status="ok", n_trials=1955, n_flies=252, n_events=191,
+                                  delta=0.037, delta_lo=0.005, delta_hi=0.065, null_lo=-0.027, null_hi=-0.0004)
+                             for w in cd.SENSITIVITY_SETS]
+                            + [dict(row_id="tuck_starved", status="ok", n_trials=414, n_flies=46, n_events=37,
+                                    delta=0.023, delta_lo=-0.082, delta_hi=0.100, null_lo=-0.112, null_hi=0.033)])
+        r2 = pd.DataFrame([dict(row_id=f"peak_{w}", status="ok", n_trials=1954, n_flies=251, delta=0.051,
+                                delta_lo=0.001, delta_hi=0.104, null_lo=-0.013, null_hi=0.0)
+                           for w in cd.SENSITIVITY_SETS])
+        fig = cli.fig_n6(tuck, r2)
+        assert "tuck detector validated on Odor10sP only" in _texts(fig)
+        assert _struck_through(fig) == []
+        plt.close(fig)
