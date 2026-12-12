@@ -772,10 +772,10 @@ def render_animation(inputs: dict, cell_ids: list[str], out_path, *, window=pp.W
     col_w, gap, left = 4.4, 1.7, 1.1
     fig_w = left + n * col_w + (n - 1) * gap + 1.2
     fig, gs, _, _ = _make_figure(
-        fig_w, [4.2, 2.3], ncols=n, col_w=col_w, gap=gap, left=left,
+        fig_w, [4.2, 1.1, 2.3], ncols=n, col_w=col_w, gap=gap, left=left,
         footer="abdomen: median across trials; PER: mean across trials; no smoothing. Each path draws itself from "
                "the start of the window; the dot marks the current time.",
-        with_key=False, title="Abdomen–PER trajectories over time",
+        with_key=True, title="Abdomen–PER trajectories over time",   # key margin: room under the companion's label
         subtitle="Each column is one cohort cell; its title gives the PER deflection and n. Same axes in every "
                  "column.")
     xl, yl = _extent(inputs, cell_ids, win)
@@ -797,7 +797,7 @@ def render_animation(inputs: dict, cell_ids: list[str], out_path, *, window=pp.W
         dt_, = ax.plot([], [], color=color, ls="none", marker="o", ms=7, zorder=4)
         paths_.append((ln, z["x_median"][i][w], z["y_mean"][i][w]))
         dots.append(dt_)
-        cx = fig.add_subplot(gs[1, k])
+        cx = fig.add_subplot(gs[2, k])
         draw_companion(cx, inputs, cid, win)
         cursors.append(cx.axvline(win[0], color=st.TEXT, lw=1.2, zorder=6))
     frames = list(range(0, len(t), max(int(step), 1)))
