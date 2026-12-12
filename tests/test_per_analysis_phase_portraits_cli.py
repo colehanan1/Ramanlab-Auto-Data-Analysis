@@ -674,11 +674,20 @@ def test_compared_companion_and_correlogram_panels_share_y_limits(roots, fig_id)
         plt.close(fig)
 
 
-def test_r2_explains_its_markers_and_names_the_guarded_rows_in_the_zoom(roots):   # Critic review round 2, item 2
+def _marker_half(ln) -> float:
+    """Half the drawn height of a Line2D's marker, in points (edge included)."""
+    from matplotlib.markers import MarkerStyle
+    m = MarkerStyle(ln.get_marker())
+    ext = m.get_path().transformed(m.get_transform()).get_extents()
+    return ext.y1 * ln.get_markersize() + ln.get_markeredgewidth() / 2
+
+
+def test_r2_explains_its_markers_and_names_the_guarded_rows_in_the_zoom(roots):   # Critic r2 item 2; fix 2026-12-12
     inputs = figs.plot_inputs(roots["plain"])
     cells = inputs["cells"].copy()
     pick = cells[cells["split"].isin(figs.ZOOM_SPLITS) & cells["powered"].astype(bool)].index[0]
     cells.loc[pick, "sense"] = figs._GUARDED[0]
+    cells["lead_area_delay"] = cells["lead_area"]     # worst case: every pure-delay diamond sits on its estimate
     inputs["cells"] = cells
     fig = figs.draw("R2", inputs)
     try:
@@ -686,6 +695,15 @@ def test_r2_explains_its_markers_and_names_the_guarded_rows_in_the_zoom(roots): 
         joined = " | ".join(legs)
         for must in ("filled circle", "open circle", "open diamond", "grey band"):
             assert must in joined
+        # open-items fix 2026-12-12, item 1: a filled circle is every unguarded cell, CI-through-0 rows included
+        assert "a lead is read" not in joined
+        filled = [s for s in legs if s.startswith("filled circle")]
+        assert len(filled) == 1
+        for must in ("lead rule applies", "read the CI", "through 0 = no consistent lead", "left of 0 = PER leads",
+                     "right of 0 = abdomen leads"):
+            assert must in filled[0]
+        diamond = [s for s in legs if s.startswith("open diamond")]
+        assert len(diamond) == 1 and "just below" in diamond[0]
         zoom = [a for a in fig.axes if a.get_gid() == "zoom"][0]
         cells = inputs["cells"]
         guarded = cells[cells["split"].isin(figs.ZOOM_SPLITS) & cells["powered"].astype(bool)
@@ -693,6 +711,30 @@ def test_r2_explains_its_markers_and_names_the_guarded_rows_in_the_zoom(roots): 
         notes = {t.get_text() for t in zoom.texts}
         assert len(guarded) > 0
         assert set(guarded["sense"]) <= notes
+        # open-items fix 2026-12-12, item 0: no estimate circle is hidden by a pure-delay diamond, in any row
+        pt = fig.dpi / 72.0
+
+        def at(ln):                                   # where the marker is drawn, in display pixels (y up)
+            return ln.get_transform().transform((ln.get_xdata()[0], ln.get_ydata()[0]))
+
+        n_diamonds = 0
+        for ax in fig.axes:
+            lines = [ln for ln in ax.get_lines() if ln.get_gid() == "forest"]
+            circles = [ln for ln in lines if ln.get_marker() == "o"]
+            row = abs(ax.transData.transform((0, 1))[1] - ax.transData.transform((0, 0))[1])   # one row unit
+            for d in (ln for ln in lines if ln.get_marker() == "D"):
+                n_diamonds += 1
+                dx, dy = at(d)
+                above = []
+                for c in circles:
+                    assert c.get_zorder() > d.get_zorder()                    # the estimate is drawn on top
+                    cx, cy = at(c)
+                    reach = (_marker_half(c) + _marker_half(d)) * pt
+                    assert abs(dx - cx) >= reach or abs(dy - cy) >= reach       # and the two marks do not touch
+                    above.append(cy - dy)
+                own = min(above, key=abs)                                       # just below its own row's bar
+                assert 0 < own < 0.5 * row
+        assert n_diamonds > 0
     finally:
         plt.close(fig)
 

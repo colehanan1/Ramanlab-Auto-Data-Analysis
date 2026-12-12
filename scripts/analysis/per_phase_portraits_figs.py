@@ -50,6 +50,7 @@ LEVEL_TAG = {"trained": "trained", "control": "control", "responder": "resp.", "
 
 # split -> (R2 group header, group order)
 ZOOM_SPLITS = ("cohort", "check")          # R2: the primary question's rows get their own x-scale
+R2_DELAY_DROP_PT = 7.5                     # R2: pure-delay diamond sits this far below its row (clears the circle)
 R2_GROUPS = {"cohort": "cohort", "check": "checks", "training": "training", "responded": "PER response",
              "tuck": "onset tuck", "odor": "by odor"}
 R_TEST_ID = {"R3": "odor10sp_trained_vs_control", "R3b": "3oct_july_trained_vs_control"}
@@ -623,7 +624,7 @@ SUB_PATH = ("abdomen: median across trials; PER: mean across trials; no smoothin
             "sign: > 0 abdomen leads, < 0 PER leads. n is given per panel.")
 SUB_FOREST = ("abdomen: median across trials; PER: mean across trials; no smoothing. Lead = loop area over 0–10 s "
               "× PER deflection sign: > 0 abdomen leads, < 0 PER leads. Bars are 95 % fly-bootstrap CIs, open "
-              "diamonds the pure-delay loop; n is in each row label.")
+              "diamonds (just below a bar) the pure-delay loop; n is in each row label.")
 CORR_NOTE = ("correlogram: PER × deflection sign vs abdomen; a trough means the raw signals move in the same "
              "direction.")
 
@@ -849,11 +850,12 @@ def _r2_key(fig, y_frac: float) -> None:
     k = st.TEXT
     handles = [Line2D([0], [0], color=k, lw=1.8, marker="o", ms=6, mfc=k, mec=k),
                Line2D([0], [0], color=k, lw=1.8, marker="o", ms=6, mfc="white", mec=k),
-               Line2D([0], [0], color=st.TEXT2, lw=0, marker="D", ms=5, mfc="white", mec=st.TEXT2),
+               Line2D([0], [0], color=st.TEXT2, lw=0, marker="D", ms=4, mfc="white", mec=st.TEXT2),
                Patch(fc=st.GRID, ec="none")]
-    labels = ["filled circle: a lead is read (bar = 95 % fly-bootstrap CI)",
+    labels = ["filled circle: lead rule applies; read the CI (bar = 95 % fly-bootstrap CI): "
+              "through 0 = no consistent lead, left of 0 = PER leads, right of 0 = abdomen leads",
               "open circle: guarded, no lead is read (the sense is written beside it)",
-              "open diamond: the pure-delay loop (filter-only control)",
+              "open diamond, just below its row's bar: the pure-delay loop (filter-only control)",
               "grey band: underpowered, not estimated"]
     fig.legend(handles, labels, loc="lower left", bbox_to_anchor=(0.01, y_frac), ncol=2, frameon=False,
                fontsize=st.FONT_MIN)
@@ -904,6 +906,7 @@ def _draw_r2(inputs: dict):
              "lead area (eye widths²), scale shared by every row"),
             ("lead_narea", "lead_narea_lo", "lead_narea_hi", None, "lead shape (normalized lead area)"))):
         vals = []
+        below = matplotlib.transforms.offset_copy(ax.transData, fig=fig, y=-R2_DELAY_DROP_PT, units="points")
         for cid in (primary_rows if ax is axz else cids):
             c = cells.loc[cid]
             yy = ys[cid]
@@ -914,11 +917,11 @@ def _draw_r2(inputs: dict):
             col = color_of(c)
             ax.plot([c[lo], c[hi]], [yy, yy], color=col, lw=1.8, gid="forest", zorder=3)
             ax.plot([c[est]], [yy], marker="o", ms=6, mfc="white" if guarded else col, mec=col, ls="none",
-                    gid="forest", zorder=4)
+                    gid="forest", zorder=5)                        # the estimate is never under the delay mark
             vals += [c[lo], c[hi], c[est]]
             if dl and np.isfinite(c[dl]):
-                ax.plot([c[dl]], [yy], marker="D", ms=5, mfc="white", mec=st.TEXT2, ls="none", gid="forest",
-                        zorder=4)
+                ax.plot([c[dl]], [yy], marker="D", ms=4, mfc="white", mec=st.TEXT2, ls="none", gid="forest",
+                        zorder=4, transform=below)                 # just below the row's bar, clear of its circle
                 vals.append(c[dl])
             if guarded and ax in (axz, axl):
                 ax.annotate(c["sense"], (c[hi], yy), xytext=(8, 0), textcoords="offset points", va="center",
