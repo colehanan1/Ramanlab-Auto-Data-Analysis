@@ -373,8 +373,8 @@ def test_plan_cells_is_arm_driven():
     assert "odor|3oct_july|all|paraffinoil-100" not in ids3
     lab = {c.cell_id: c.label for c in cells3}
     assert lab["cohort|sensitivity_pre|all|pooled"] == \
-        "Unstarved · Sensitivity (Nov) · Pre-exposure (naive) · real odors pooled"
-    assert lab["responded|odor10sp|responder|pooled"] == "Starved · Odor10sP (Dec) · PER response · real odors pooled"
+        "Unstarved · Sensitivity · Pre-exposure (naive) · real odors pooled"
+    assert lab["responded|odor10sp|responder|pooled"] == "Starved · Odor10sP · PER response · real odors pooled"
     assert lab["odor|3oct_july|all|isoamylacetate-1"] == "Starved · 3Oct July (old glue) · IAA"
 
 def test_plan_contrasts_kinds_units_and_tables():

@@ -601,8 +601,14 @@ class Cell:
     label: str
 
 
+# Branch 0's cohort labels carry "(Dec)" / "(Nov)", which is false (Odor10sP: 2026-11-24 to 12-08; Sensitivity:
+# 2026-10-09 to 11-12). R names its panels without a month; the recording dates are in the footer and summary.
+def cohort_label(cohort: str) -> str:
+    return cd.COHORTS[cohort].label.replace(" (Dec)", "").replace(" (Nov)", "")
+
+
 def cell_label(arm: str, level: str, odors: str) -> str:
-    parts = [cd.COHORTS[arm_cohort(arm)].label]
+    parts = [cohort_label(arm_cohort(arm))]
     if arm_set(arm):
         parts.append(SET_WORDS[arm_set(arm)])
     if level != "all":

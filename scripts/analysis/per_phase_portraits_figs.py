@@ -607,11 +607,13 @@ def footer_text(fig_id: str, inputs: dict, *, correlogram: bool = True) -> str:
     parts = ["Starved = IAA-Odor10sP trained + control, testing (no pre-test, so the pre-odor state is post-training); "
              "unstarved = Sensitivity three ways (pre-test, post-exposure test, both pooled). Pre-exposure (naive) "
              "panels compare starved, after training vs unstarved, naive."]
-    notes = [f"{cd.COHORTS[c].label}: {n}" for c, n in inputs["odor_notes"].items() if c in _cohorts_shown(inputs)]
+    notes = [f"{pp.cohort_label(c)}: {n}" for c, n in inputs["odor_notes"].items() if c in _cohorts_shown(inputs)]
     odor = ("Real odors both share, paraffin excluded (paraffin only in R6)" if fig_id != "R6"
             else "R6: one column per odor, in the fixed odor order, paraffin included")
-    parts.append(f"{odor}{'; ' + '; '.join(notes) if notes else ''}. All starved flies are from December, all "
-                 "unstarved flies from November. Odor order is fixed (IAA is Odor10sP trials 1 and 9; paraffin is the "
+    parts.append(f"{odor}{'; ' + '; '.join(notes) if notes else ''}. Odor10sP flies were recorded 2026-11-24 to "
+                 "2026-12-08 and Sensitivity flies 2026-10-09 to 2026-11-12, so date, starvation and rig are confounded. "
+                 "Sensitivity is day-window only (first pre-test 09:40-16:20; 206 of 247 flies); Odor10sP flies span "
+                 "11:53-16:08. Odor order is fixed (IAA is Odor10sP trials 1 and 9; paraffin is the "
                  "first Sensitivity pre-test and the last post-test).")
     if fig_id in ("R4", "R5"):
         parts.append("PER response and onset tuck are defined from the PER itself; the test uses the lead shape "

@@ -626,3 +626,13 @@ def test_r2_draws_the_primary_rows_on_their_own_zoomed_scale(roots):
         assert (hi - lo) <= (shared[0].get_xlim()[1] - shared[0].get_xlim()[0]) + 1e-9
     finally:
         plt.close(fig)
+
+
+def test_cell_labels_and_footer_carry_no_false_month_claims(roots):      # Critic review round 1, items 1 and 2
+    inputs = figs.plot_inputs(roots["plain"])
+    for lab in inputs["cells"]["label"]:
+        assert "(Dec)" not in lab and "(Nov)" not in lab
+    txt = figs.footer_text("R1", inputs)
+    assert "from December" not in txt and "from November" not in txt
+    assert "2026-11-24" in txt and "2026-12-08" in txt and "2026-10-09" in txt and "2026-11-12" in txt
+    assert "day-window" in txt and "206 of 247" in txt and "11:53" in txt and "16:08" in txt
