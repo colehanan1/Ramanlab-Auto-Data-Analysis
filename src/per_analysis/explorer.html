@@ -284,6 +284,7 @@ function drawTrial(p) {
   var svg = $("plot"); svg.textContent = "";
   var m = p.meta, tm = p.time, sigs = cfg.signals;
   var lanes = p.motif_lanes || [];
+  AX.left = C.axisLeft(lanes.map(function (l) { return l.name; }), 140); AX.width = 970 - AX.left;   // long motif names must not clip
   var nominal = p.odor.nominal_s;
   var bottom = panelTop(sigs.length - 1) + PANEL_H;
   var laneTop = bottom + 10;

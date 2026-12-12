@@ -54,6 +54,11 @@
     return out;
   }
 
-  return {videoTime: videoTime, trialTime: trialTime, cropTransform: cropTransform, timeToX: timeToX,
+  // left plot margin wide enough for right-aligned lane labels (12 px font, ~6.5 px a character)
+  function axisLeft(names, min) {
+    var n = 0; (names || []).forEach(function (x) { n = Math.max(n, String(x).length); });
+    return Math.max(min, Math.ceil(n * 6.5 + 12));
+  }
+  return {axisLeft: axisLeft, videoTime: videoTime, trialTime: trialTime, cropTransform: cropTransform, timeToX: timeToX,
           xToTime: xToTime, nearestSample: nearestSample, segments: segments, niceTicks: niceTicks};
 }));

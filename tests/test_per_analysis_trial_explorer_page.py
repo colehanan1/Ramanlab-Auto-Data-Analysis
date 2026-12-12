@@ -79,3 +79,9 @@ def test_group_view_shows_title_rules_and_phase_split(tmp_path, live_server):   
                  "testing: 33 trials, 13 flies", cd.SENSITIVITY_SET_LABELS["pooled"], te.CAVEAT_PRE_NAIVE,
                  "descriptive only"):
         assert text in head, text
+
+def test_core_axis_left_widens_for_long_motif_names():                            # Critic review round 1: real P names were clipped
+    long = "proboscis at rest · abdomen curled up (b)"                             # 41 characters, the longest real P name
+    left = _node(f"C.axisLeft([{json.dumps(long)}, 'x'], 140)")
+    assert left >= len(long) * 6.5 + 12                                          # 12 px font ~6.5 px a character, plus margin
+    assert _node("C.axisLeft([], 140)") == 140 and _node("C.axisLeft(['ab'], 140)") == 140
