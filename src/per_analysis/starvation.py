@@ -201,18 +201,34 @@ def level_counts(series: pd.DataFrame) -> pd.DataFrame:
                                        "n_rig_folders", "n_sessions", "n_dates", "dates", "powered"])
 
 
+WINDOW_STATES = ("all", "part", "none")
+
+
+def window_state(in_window) -> str:
+    """How much of a session lies inside the day window: ``"all"``, ``"part"`` or ``"none"`` of its rows.
+
+    ``in_window`` is per fly (its first pre-test start), and a session's rig folders start minutes apart, so a
+    session can straddle a window edge (the real Oct 8 and Oct 10 18 h sessions began 09:36 and 09:28, their other
+    rig folders 09:43-10:12): such a session is ``"part"``, never all-in or all-out."""
+    w = pd.Series(in_window).astype(bool)
+    return "all" if w.all() else ("none" if not w.any() else "part")
+
+
 def unit_table(series: pd.DataFrame) -> pd.DataFrame:
-    """One row per unit (dataset x session): level, date, earliest first pre-test, window flag, flies."""
+    """One row per unit (dataset x session): level, date, earliest first pre-test, ``window_state`` (all / part /
+    none of its flies inside the day window), its flies and its flies inside the day window (``n_flies_day``)."""
     rows = []
     for unit, g in series.groupby("unit", sort=True):
         first = pd.Timestamp(g["first_pretest"].min())
+        inw = g["in_window"].astype(bool)
         rows.append(dict(
             unit=unit, dataset=g["dataset"].iloc[0], session=g["session"].iloc[0],
             rig_folders=";".join(sorted(g["batch"].unique())), level=int(g["level"].iloc[0]),
             date=pd.to_datetime(g["date"]).iloc[0].strftime("%Y-%m-%d"), first_pretest=first.strftime("%H:%M"),
-            in_window=bool(g["in_window"].astype(bool).all()), n_flies=int(g["fly_id"].nunique())))
+            window_state=window_state(inw), n_flies=int(g["fly_id"].nunique()),
+            n_flies_day=int(g.loc[inw, "fly_id"].nunique())))
     return pd.DataFrame(rows, columns=["unit", "dataset", "session", "rig_folders", "level", "date",
-                                       "first_pretest", "in_window", "n_flies"])
+                                       "first_pretest", "window_state", "n_flies", "n_flies_day"])
 
 
 def _count(events: pd.DataFrame, kind: str, lo: float, hi: float, keys: pd.Series) -> np.ndarray:
@@ -293,16 +309,19 @@ def level_table(df: pd.DataFrame, measure: str, *, n_boot: int = 2000, seed: int
 
 
 def session_table(df: pd.DataFrame, measure: str) -> pd.DataFrame:
-    """One display row per unit (thin ticks on the figures; never an input to a mean or a test)."""
+    """One display row per unit (thin ticks on the figures; never an input to a mean or a test). ``window_state``
+    and ``n_flies_day`` describe the rows given: in the day-window view every unit is ``"all"``, in the all-hours
+    view a session whose rig folders straddle a window edge is ``"part"``."""
     d = df[np.isfinite(pd.to_numeric(df[measure], errors="coerce"))]
     rows = []
     for unit, g in d.groupby("unit", sort=True):
+        inw = g["in_window"].astype(bool)
         rows.append(dict(unit=unit, dataset=g["dataset"].iloc[0], session=g["session"].iloc[0],
-                         level=int(g["level"].iloc[0]), date=g["date"].iloc[0],
-                         in_window=bool(g["in_window"].astype(bool).all()), n_trials=len(g),
-                         n_flies=int(g["fly_id"].nunique()), mean=float(g[measure].mean())))
-    return pd.DataFrame(rows, columns=["unit", "dataset", "session", "level", "date", "in_window", "n_trials",
-                                       "n_flies", "mean"])
+                         level=int(g["level"].iloc[0]), date=g["date"].iloc[0], window_state=window_state(inw),
+                         n_trials=len(g), n_flies=int(g["fly_id"].nunique()),
+                         n_flies_day=int(g.loc[inw, "fly_id"].nunique()), mean=float(g[measure].mean())))
+    return pd.DataFrame(rows, columns=["unit", "dataset", "session", "level", "date", "window_state", "n_trials",
+                                       "n_flies", "n_flies_day", "mean"])
 
 
 # ------------------------------------------------------------------------------- the date-stratified trend test

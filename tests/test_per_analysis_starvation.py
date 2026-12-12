@@ -137,7 +137,7 @@ def test_level_counts_and_unit_table_tabulate_the_design():
     assert ("day_window", "pre", 6) not in c.index
     u = sv.unit_table(s).set_index("unit")
     assert len(u) == 14 and u.loc["IAA-Sensitivity-1-1|october_12_batch_2", "first_pretest"] == "17:26"
-    assert not u.loc["IAA-Sensitivity-1-1|october_12_batch_2", "in_window"]
+    assert u.loc["IAA-Sensitivity-1-1|october_12_batch_2", "window_state"] == "none"      # Analyses r3: 3 states
 
 
 from per_analysis import coupling_data as cd
@@ -960,14 +960,28 @@ def test_exploratory_p_is_never_printed_as_zero_and_pooled_p_is_flagged_anticons
     plt.close(fig)
 
 
+def _zero_line(ax):
+    return [ln for ln in ax.lines if ln.get_color() == st.NULL and list(ln.get_ydata()) == [0, 0]]
+
+
+def _null_entries(fig):
+    """(text, handle) of every figure-legend entry that names the zero line."""
+    return [(t.get_text(), h) for leg in fig.legends for t, h in zip(leg.get_texts(), leg.legend_handles)
+            if "no change" in t.get_text()]
+
+
 def test_null_and_zero_lines_are_drawn_and_labelled(tmp_path):
+    # Analyses r3: the zero line is named by a legend entry drawn like the line, never by text on the data near 0.
     r = _analyzed(tmp_path)
     views = {"day_window": True, "all_hours": True}
     fig = ps.fig_measure(r["T1_levels"], r["T1_sessions"], r["T1_trend_tests"], "evoked_abd_change", views, note=NOTE)
-    assert all("no change" in _ax_texts(a) for a in fig.axes[:6])
+    assert all(_zero_line(a) for a in fig.axes[:6])
+    [(text, handle)] = _null_entries(fig)
+    assert text == "no change (0 deg/s)" and handle.get_color() == st.NULL
+    assert not any("no change" in s for a in fig.axes for s in _ax_texts(a))
     plt.close(fig)
     fig = ps.fig_measure(r["T1_levels"], r["T1_sessions"], r["T1_trend_tests"], "pre_frac_moving", views, note=NOTE)
-    assert not any("no change" in _ax_texts(a) for a in fig.axes)
+    assert not any(_zero_line(a) for a in fig.axes) and not _null_entries(fig)
     plt.close(fig)
     counts = pd.read_csv(tmp_path / "out" / "T1_level_counts.csv")
     fig = ps.fig_summary(r["T1_trend_tests"], counts, views, note=NOTE)
@@ -975,10 +989,13 @@ def test_null_and_zero_lines_are_drawn_and_labelled(tmp_path):
     plt.close(fig)
     f = ps.fig_placement(r["T3_placement"], r["T3_odor_set"], note=NOTE)
     ev = [a for a in f.axes if a.get_title(loc="left") == sv.MEASURE_INFO["evoked_abd_change"].label]
-    assert len(ev) == 1 and "no change" in _ax_texts(ev[0])
+    assert len(ev) == 1 and _zero_line(ev[0]) and len(_null_entries(f)) == 1
+    assert not any(_zero_line(a) for a in f.axes if a.get_visible() and a is not ev[0])
+    assert not any("no change" in s for a in f.axes for s in _ax_texts(a))
     plt.close(f)
     f = ps.fig_placement_by_odor(r["T3_placement"], "evoked_abd_change", note=NOTE)
-    assert all("no change" in _ax_texts(a) for a in f.axes if a.get_visible())
+    assert all(_zero_line(a) for a in f.axes if a.get_visible()) and len(_null_entries(f)) == 1
+    assert not any("no change" in s for a in f.axes for s in _ax_texts(a))
     plt.close(f)
 
 
@@ -1001,3 +1018,168 @@ def test_every_t1_measure_figure_quotes_the_null_false_positive_rate_from_the_cs
            ("T1_design.png", "T1_summary.png")}
     assert got and all(f"false positives {100 * null:.1f} % under the null" in s for s in got.values())
     plt.close("all")
+
+
+# ------------------------------------------------------------------------------ Analyses review round 3
+from matplotlib.collections import LineCollection  # noqa: E402
+from matplotlib.transforms import Bbox  # noqa: E402
+
+STRADDLE_UNIT = "IAA-Sensitivity-18-1|october_08_batch_1"
+STRADDLE_EARLY = ("1", "2", "3")          # of its 8 flies: one rig folder that started before 09:40
+
+
+def _straddle(trials, roster):
+    """The fixture with october_08_batch_1 (18 h, 8 flies, 10:20) split across the 09:40 window start, as the real
+    Oct 8 and Oct 10 18 h sessions are (rig folders 09:36 / 09:58 / 10:12 and 09:28 / 09:43 / 10:00): flies 1-3
+    started their pre-test at 09:30, flies 4-8 at 10:20. The layer's in_window and the roster agree."""
+    t, r = trials.copy(), roster.copy()
+    r.loc[(r["batch"] == "october_08_batch_1") & r["fly_number"].isin(STRADDLE_EARLY),
+          "first_pretest"] = pd.Timestamp("2026-10-08 09:30")
+    t.loc[(t["batch"] == "october_08_batch_1") & t["fly_number"].isin(STRADDLE_EARLY), "in_window"] = False
+    return t, r
+
+
+def _built_straddle(tmp_path):
+    lay = make_layer()
+    trials, roster = _straddle(lay["trials"], make_roster())
+    r = ps.build(trials, lay["events"], roster, lay["traces"], out_dir=tmp_path / "out", data_dir=tmp_path / "data",
+                 flagged_csv=empty_flags(tmp_path), roster_csv=write_roster(trials, tmp_path / "roster.csv"))
+    assert r["status"] == 0
+    return lay
+
+
+def _analyzed_straddle(tmp_path):
+    lay = _built_straddle(tmp_path)
+    meas = pd.read_parquet(tmp_path / "data" / "T_trial_measures.parquet")
+    return ps.analyze(meas, lay["traces"], out_dir=tmp_path / "out", cache_dir=tmp_path / "cells", params=FAST,
+                      workers=1)
+
+
+def test_a_session_straddling_the_window_start_is_partly_inside_with_its_inside_flies():
+    trials, roster = _straddle(make_layer()["trials"], make_roster())
+    s = sv.attach_window(sv.series_set(trials), roster)
+    u = sv.unit_table(s).set_index("unit")
+    assert u.loc[STRADDLE_UNIT, ["window_state", "n_flies", "n_flies_day", "first_pretest"]].tolist() == [
+        "part", 8, 5, "09:30"]
+    assert u.loc["IAA-Sensitivity-12-1|october_06_batch_1", ["window_state", "n_flies_day"]].tolist() == ["all", 8]
+    assert u.loc["IAA-Sensitivity-1-1|october_12_batch_2", ["window_state", "n_flies_day"]].tolist() == ["none", 0]
+    assert set(u["window_state"]) == {"all", "part", "none"} and "in_window" not in u.columns   # no 2-state flag
+    rm = sv.day_window_removal(roster).set_index("level")
+    assert u.groupby("level")["n_flies_day"].sum().to_dict() == rm["n_flies_day"].to_dict()   # agrees with the table
+    x = s.assign(x=1.0)
+    every = sv.session_table(x, "x").set_index("unit")
+    assert every.loc[STRADDLE_UNIT, ["window_state", "n_flies", "n_flies_day"]].tolist() == ["part", 8, 5]
+    day = sv.session_table(x[x["in_window"]], "x").set_index("unit")
+    assert day.loc[STRADDLE_UNIT, ["window_state", "n_flies", "n_flies_day"]].tolist() == ["all", 5, 5]
+    assert "in_window" not in every.columns
+
+
+def test_design_figure_half_fills_a_partly_inside_session_and_counts_its_inside_flies(tmp_path):
+    _built_straddle(tmp_path)
+    units = pd.read_csv(tmp_path / "out" / "T1_units.csv")
+    removal = pd.read_csv(tmp_path / "out" / "T1_day_window_removal.csv")
+    fig = ps.fig_design(units, removal)
+    ax = fig.axes[0]
+    notes = {t.get_text(): t for t in ax.texts}
+    part = [s for s in notes if "in window" in s]
+    assert part == ["18 h · 8 flies\n(5 in window)"]                     # the label names the flies inside
+    x, y = notes[part[0]].xy
+    marks = [ln for ln in ax.lines if ln.get_marker() == "o"]
+    assert [ln.get_fillstyle() for ln in marks if (ln.get_xdata()[0], ln.get_ydata()[0]) == (x, y)] == ["left"]
+    assert sum(ln.get_fillstyle() == "left" for ln in marks) == 1        # only this session is half-filled
+    inside = int(units["n_flies_day"].sum())
+    assert inside == int(removal["n_flies_day"].sum())
+    sub = fig.t_header[1]
+    assert "half-filled" in sub and f"({inside} inside the day window)" in sub
+    assert any("partly inside" in t.get_text() for t in ax.get_legend().get_texts())
+    plt.close(fig)
+
+
+def _ticks(ax):
+    """(x centre, line style) of every session tick (one horizontal hlines segment, 1.6 h long) in ``ax``."""
+    out = []
+    for c in ax.collections:
+        if not isinstance(c, LineCollection):
+            continue
+        for seg in c.get_segments():
+            (x0, y0), (x1, y1) = seg[0], seg[-1]
+            if y0 == y1 and abs((x1 - x0) - 1.6) < 1e-9:
+                out.append((round((x0 + x1) / 2, 6), _dash(c.get_linestyle()[0])))
+    return out
+
+
+def _dash(style):
+    offset, seq = style
+    return (float(offset), None if seq is None else tuple(float(v) for v in seq))
+
+
+def _ls(style):
+    return _dash(LineCollection([], linestyles=style, linewidths=1.0).get_linestyle()[0])
+
+
+def test_measure_figure_draws_partly_inside_sessions_in_their_own_style_and_never_says_evening(tmp_path):
+    r = _analyzed_straddle(tmp_path)
+    s = r["T1_sessions"]
+    assert set(s.loc[s["view"] == "day_window", "window_state"]) == {"all"}
+    assert set(s.loc[s["view"] == "all_hours", "window_state"]) == {"all", "part", "none"}
+    fig = ps.fig_measure(r["T1_levels"], r["T1_sessions"], r["T1_trend_tests"], "pre_frac_moving",
+                         {"day_window": True, "all_hours": True}, note=NOTE)
+    part, out = _ls(ps.TICK_LS["part"]), _ls(ps.TICK_LS["none"])
+    assert len({_ls(v) for v in ps.TICK_LS.values()}) == 3                # three states, three styles
+    for ax in fig.axes:
+        ticks = _ticks(ax)
+        day = ax.get_title(loc="left").splitlines()[0].endswith("day window")
+        assert [x for x, ls in ticks if ls == part] == ([] if day else [18.0]), ax.get_title(loc="left")
+        assert (not day) or not [x for x, ls in ticks if ls == out]
+    assert not any("evening" in t for t in _texts(fig))                   # the styles say what they encode
+    assert any("partly inside" in t.get_text() for t in fig.legends[0].get_texts())
+    plt.close(fig)
+
+
+def test_bumping_a_cell_kind_version_recomputes_only_that_kind_with_the_same_numbers(tmp_path, monkeypatch):
+    first = _analyzed(tmp_path)
+    kinds, real = [], ps._compute
+
+    def spy(spec, params, seed):
+        kinds.append(spec["kind"])
+        return real(spec, params, seed)
+    monkeypatch.setattr(ps, "_compute", spy)
+    monkeypatch.setitem(ps.CELL_VERSION, "levels", ps.CELL_VERSION.get("levels", 1) + 1)   # its records changed
+    meas = pd.read_parquet(tmp_path / "data" / "T_trial_measures.parquet")
+    second = ps.analyze(meas, make_layer()["traces"], out_dir=tmp_path / "out", cache_dir=tmp_path / "cells",
+                        params=FAST, workers=1)
+    assert kinds == ["levels"] * (len(sv.VIEWS) * len(sv.SETS) * len(sv.MEASURES))
+    for name in ("T1_levels", "T1_sessions", "T1_trend_tests", "T3_placement"):
+        pd.testing.assert_frame_equal(first[name], second[name])          # same seed: same numbers
+
+
+def _data_boxes(ax):
+    """Display boxes of every marker (points, error-bar caps) and every error-bar line in ``ax``."""
+    boxes, px = [], ax.figure.dpi / 72.0
+    for ln in ax.lines:
+        if not ln.get_visible() or ln.get_marker() in (None, "None", "", " "):
+            continue
+        r = ln.get_markersize() * px / 2
+        xy = ln.get_transform().transform(np.column_stack([ln.get_xdata(), ln.get_ydata()]).astype(float))
+        boxes += [Bbox.from_extents(a - r, b - r, a + r, b + r) for a, b in xy if np.isfinite(a) and np.isfinite(b)]
+    for c in ax.collections:
+        if isinstance(c, LineCollection) and c.get_visible():
+            for seg in c.get_segments():
+                p = c.get_transform().transform(np.asarray(seg, dtype=float))
+                boxes.append(Bbox.from_extents(p[:, 0].min(), p[:, 1].min(), p[:, 0].max(), p[:, 1].max()))
+    return boxes
+
+
+def test_no_change_label_sits_on_no_marker_or_error_bar_in_the_per_odor_figure(tmp_path):
+    pl = _analyzed(tmp_path)["T3_placement"]
+    f = ps.fig_placement_by_odor(pl, "evoked_abd_change", note=NOTE)
+    f.canvas.draw()
+    rend = f.canvas.get_renderer()
+    labels = [t for t in f.findobj(matplotlib.text.Text) if t.get_visible() and "no change" in t.get_text()]
+    assert labels                                                         # the zero line is still named (s18.6)
+    data = [b for a in f.axes if a.get_visible() for b in _data_boxes(a)]
+    assert data
+    for t in labels:
+        bb = t.get_window_extent(rend)
+        assert not [b for b in data if bb.overlaps(b)], t.get_text()
+    plt.close(f)

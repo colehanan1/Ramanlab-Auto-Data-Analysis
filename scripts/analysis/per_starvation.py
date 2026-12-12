@@ -412,10 +412,22 @@ def _compute(spec: dict, params: Params, seed: int) -> dict:
     raise ValueError(f"unknown cell kind {kind!r}")
 
 
+# When a kind's records change shape or meaning, bump its version: its cached cells are recomputed on the next
+# analyze and the other kinds' are reused. The seed comes from the cell id alone, so unchanged numbers come back
+# unchanged. levels 2 (Analyses r3): session rows carry window_state and n_flies_day, not a 2-state in_window.
+CELL_VERSION: dict[str, int] = {"levels": 2}
+
+
+def _cell_path(cache_dir: Path, spec: dict) -> Path:
+    v = CELL_VERSION.get(spec["kind"], 1)
+    key = spec["cell_id"] if v == 1 else f"{spec['cell_id']}|v{v}"
+    return Path(cache_dir) / f"{hashlib.sha1(key.encode()).hexdigest()[:16]}.json"
+
+
 def run_cell(spec: dict, *, cache_dir: Path, params: Params) -> dict:
-    """The cell's records: from ``cache_dir/<sha1(cell_id)[:16]>.json`` when present, else computed and saved
-    atomically. Always returned as read back from the file, so a fresh and a cached cell are identical."""
-    path = Path(cache_dir) / f"{hashlib.sha1(spec['cell_id'].encode()).hexdigest()[:16]}.json"
+    """The cell's records: from ``_cell_path(cache_dir, spec)`` when present, else computed and saved atomically.
+    Always returned as read back from the file, so a fresh and a cached cell are identical."""
+    path = _cell_path(cache_dir, spec)
     if not path.exists():
         res = _compute(spec, params, _cell_seed(spec["cell_id"], params))
         tmp = path.with_suffix(".tmp")
@@ -608,6 +620,16 @@ SIGNAL_LABEL = {"abd_speed": "abdomen speed (deg/s)", "abd_dist": "abdomen tip d
                 "per_eu": "proboscis distance (eye widths)"}
 FONT = st.FONT_MIN
 _N_FORMAT = "n = {t} trials, {f} flies"
+# How much of a session lies inside the day window (sv.window_state): all, part (its rig folders started on both
+# sides of a window edge) or none of its flies. One style per state on T1_design and on the T1 session ticks.
+DESIGN_MARK = {"all": dict(mfc=st.TEXT), "part": dict(mfc=st.TEXT, mfcalt="white", fillstyle="left"),
+               "none": dict(mfc="white")}
+DESIGN_LABEL = {"all": "session inside the day window", "part": "session partly inside (label: flies in window)",
+                "none": "session outside the day window"}
+TICK_LS = {"all": "-", "part": "--", "none": ":"}
+TICK_LABEL = {"all": "session mean, its flies all inside the day window",
+              "part": "session mean, its flies partly inside the day window",
+              "none": "session mean, its flies all outside the day window"}
 
 
 def group_color(name: str) -> str:
@@ -716,13 +738,22 @@ def fmt_p(p: float, *, p_min: float) -> str:
     return f"{p:.2f}" if p >= 0.1 else f"{p:.2g}"
 
 
+NULL_MEASURES = ("evoked_abd_change",)       # the signed differences: their reading is above vs below 0
+
+
+def _null_label(measure: str) -> str:
+    return f"no change (0 {sv.MEASURE_INFO[measure].unit})"
+
+
+def _null_handle() -> Line2D:
+    return Line2D([], [], color=st.NULL, lw=1.0)
+
+
 def _null_line(ax, measure: str) -> None:
-    """A labelled zero line for the one signed-difference measure (its reading is above vs below 0)."""
-    if measure != "evoked_abd_change":
-        return
-    ax.axhline(0, color=st.NULL, lw=1.0, zorder=1)
-    ax.annotate("no change", xy=(0.01, 0), xycoords=("axes fraction", "data"), xytext=(0, 2),
-                textcoords="offset points", ha="left", va="bottom", fontsize=FONT, color=st.TEXT2)
+    """The zero line of a signed-difference measure. Its name is a figure-legend entry (``_null_handle`` +
+    ``_null_label``), never text inside the axes: there it sat on the markers and error bars near 0 (Analyses r3)."""
+    if measure in NULL_MEASURES:
+        ax.axhline(0, color=st.NULL, lw=1.0, zorder=1)
 
 
 def _label_hours(ax, bottom: bool) -> None:
@@ -767,22 +798,24 @@ def fig_design(units: pd.DataFrame, removal: pd.DataFrame):
     hh = lambda s: int(s[:2]) + int(s[3:]) / 60  # noqa: E731
     ax.axhspan(hh(start), hh(end), color=st.ODOR_SHADE, lw=0, zorder=0)
     for i, r in enumerate(u.itertuples(index=False)):
-        inside = bool(r.in_window)
-        ax.plot([i], [r.h], marker="o", ms=8, color=st.TEXT, mfc=st.TEXT if inside else "white", ls="none", zorder=3)
-        ax.annotate(f"{int(r.level)} h \u00b7 {int(r.n_flies)} flies", (i, r.h), xytext=(0, 8),
-                    textcoords="offset points", rotation=90, ha="center", va="bottom", fontsize=FONT, color=st.TEXT)
+        ax.plot([i], [r.h], marker="o", ms=8, color=st.TEXT, ls="none", zorder=3, **DESIGN_MARK[r.window_state])
+        label = f"{int(r.level)} h \u00b7 {int(r.n_flies)} flies"
+        if r.window_state == "part":                       # rig folders on both sides of a window edge
+            label += f"\n({int(r.n_flies_day)} in window)"
+        ax.annotate(label, (i, r.h), xytext=(0, 8), textcoords="offset points", rotation=90, ha="center",
+                    va="bottom", fontsize=FONT, color=st.TEXT)
     ax.set_xlim(-0.7, len(u) - 0.3)
     ax.set_ylim(21.5, 5.5)
     ax.set_xticks(range(len(u)))
     ax.set_xticklabels([f"{d.strftime('%b')} {d.day}" for d in u["d"]], rotation=90, fontsize=FONT)
-    ax.set_ylabel("first pre-test start (clock time, h)", fontsize=FONT)
+    ax.set_ylabel("first pre-test start, earliest rig folder (clock time, h)", fontsize=FONT)
     ax.set_xlabel("recording date (one slot per session, in recording order)", fontsize=FONT)
     st.style_axes(ax)
-    ax.legend([Line2D([], [], marker="o", color=st.TEXT, ls="none"),
-               Line2D([], [], marker="o", color=st.TEXT, mfc="white", ls="none"),
-               matplotlib.patches.Patch(color=st.ODOR_SHADE)],
-              ["session inside the day window", "session outside the day window", f"day window {start}\u2013{end}"],
-              loc="lower left", bbox_to_anchor=(0.0, 1.0), ncol=3, frameon=False, fontsize=FONT)
+    states = [k for k in sv.WINDOW_STATES if (u["window_state"] == k).any()]
+    ax.legend([Line2D([], [], marker="o", color=st.TEXT, ls="none", **DESIGN_MARK[k]) for k in states]
+              + [matplotlib.patches.Patch(color=st.ODOR_SHADE)],
+              [DESIGN_LABEL[k] for k in states] + [f"day window {start}\u2013{end}"],
+              loc="lower left", bbox_to_anchor=(0.0, 1.0), ncol=2, frameon=False, fontsize=FONT)
     tab = fig.add_subplot(gs[1])
     tab.axis("off")
     rm = removal.sort_values("level")
@@ -794,12 +827,14 @@ def fig_design(units: pd.DataFrame, removal: pd.DataFrame):
     t.set_fontsize(FONT)
     t.scale(1.0, 1.9)
     tab.set_title("flies per level: all hours vs the day window", loc="left", fontsize=FONT)
-    dwin = u[u["in_window"].astype(bool)].groupby("date")["level"].nunique()
+    dwin = u[u["window_state"] != "none"].groupby("date")["level"].nunique()    # sessions with flies inside
     mixed = [pd.Timestamp(d).strftime("%b ") + str(pd.Timestamp(d).day) for d in dwin[dwin > 1].index]
     mix = (f"only {_join_and(mixed)} mix{'es' if len(mixed) == 1 else ''} levels inside the day window"
            if mixed else "no date mixes levels inside the day window")
-    sub = (f"each marker is one session; filled = inside the day window ({start}\u2013{end}), hollow = outside; "
-           f"{note + '; ' if note else ''}{mix}; n = {int(u['n_flies'].sum())} flies, {len(u)} sessions")
+    sub = (f"each marker is one session, at its earliest first pre-test; filled = all its flies inside the day "
+           f"window ({start}\u2013{end}), half-filled = some (count in brackets), hollow = none; "
+           f"{note + '; ' if note else ''}{mix}; n = {int(u['n_flies'].sum())} flies "
+           f"({int(u['n_flies_day'].sum())} inside the day window), {len(u)} sessions")
     _header(fig, "When was each starvation level recorded?", sub)
     return fig
 
@@ -837,8 +872,8 @@ def fig_measure(levels, sessions, tests, measure, views, *, note, calibration=No
                         va="center", fontsize=FONT, color=st.TEXT2)
                 continue
             for r in ss[(ss["view"] == v) & (ss["set"] == s)].itertuples(index=False):
-                ax.hlines(r.mean, r.level - 0.8, r.level + 0.8, color=st.TEXT2, lw=1.0,
-                          ls="-" if r.in_window else ":", zorder=2)
+                ax.hlines(r.mean, r.level - 0.8, r.level + 0.8, color=st.TEXT2, lw=1.0, ls=TICK_LS[r.window_state],
+                          zorder=2)
             d = lv[(lv["view"] == v) & (lv["set"] == s)].sort_values("level")
             weak = []
             for r in d.itertuples(index=False):
@@ -861,16 +896,21 @@ def fig_measure(levels, sessions, tests, measure, views, *, note, calibration=No
             ax.set_title("\n".join(lines), loc="left", fontsize=FONT)
     for ax in axes[:, 0]:
         ax.set_ylabel(_wrap(f"{info.label} ({info.unit})", 34), fontsize=FONT)
-    fig.subplots_adjust(top=0.855, bottom=0.075, left=0.08, right=0.99, hspace=0.7, wspace=0.06)
-    fig.legend([Line2D([], [], marker="o", color=st.TEXT), Line2D([], [], color=st.TEXT2, lw=1.0),
-                Line2D([], [], color=st.TEXT2, lw=1.0, ls=":"), Line2D([], [], marker="o", color=st.TEXT2, ls="none")],
-               ["pooled level mean, 95 % CI (flies resampled)", "session mean, day window",
-                "session mean, evening", "underpowered level (no CI)"],
-               loc="lower center", ncol=4, frameon=False, fontsize=FONT, bbox_to_anchor=(0.5, 0.0))
+    fig.subplots_adjust(top=0.855, bottom=0.09, left=0.08, right=0.99, hspace=0.7, wspace=0.06)
+    states = [k for k in sv.WINDOW_STATES if (ss["window_state"] == k).any()]
+    handles = ([Line2D([], [], marker="o", color=st.TEXT)]
+               + [Line2D([], [], color=st.TEXT2, lw=1.0, ls=TICK_LS[k]) for k in states]
+               + [Line2D([], [], marker="o", color=st.TEXT2, ls="none")])
+    labels = (["pooled level mean, 95 % CI (flies resampled)"] + [TICK_LABEL[k] for k in states]
+              + ["underpowered level (no CI)"])
+    if measure in NULL_MEASURES:
+        handles.append(_null_handle())
+        labels.append(_null_label(measure))
+    fig.legend(handles, labels, loc="lower center", ncol=3, frameon=False, fontsize=FONT, bbox_to_anchor=(0.5, 0.0))
     view, pooled = _pooled_n(levels, measure, views)
-    sub = ("points = pooled trial means, fly-bootstrap 95 % CI; ticks = session means (solid day, dotted "
-           "evening); greyed = underpowered; descriptive, no confirmatory test (every p exploratory); Pre-/Post-exposure = "
-           "before/after 6 IAA exposures; "
+    sub = ("points = pooled trial means, fly-bootstrap 95 % CI; ticks = session means, styled by how many of the "
+           "session's flies are inside the day window; greyed = underpowered; descriptive, no confirmatory test "
+           "(every p exploratory); Pre-/Post-exposure = before/after 6 IAA exposures; "
            + _calibration_text(calibration)
            + (f"{note}; " if note else "")
            + f"{view.replace('_', ' ')} pooled {pooled}")
@@ -958,7 +998,8 @@ def _legend_top(fig) -> float:
     return 0.945 - 0.6 / fig.get_figheight()
 
 
-def _placement_legend(fig, pl: pd.DataFrame, *, with_n: bool, top: float) -> int:
+def _placement_legend(fig, pl: pd.DataFrame, *, with_n: bool, top: float, null: str = "") -> int:
+    """The groups, and ``null`` (the zero line's name) when given; returns the number of entries."""
     a = pl[(pl["odor"] == "all") & (pl["measure"] == sv.PRIMARY_MEASURE)]
     handles = [Line2D([], [], marker="o", color=st.TEXT, ms=6, lw=0.8)]
     labels = ["October series, 1–30 h (post-test, shared odors)"]
@@ -972,6 +1013,9 @@ def _placement_legend(fig, pl: pd.DataFrame, *, with_n: bool, top: float) -> int
                               else c, ms=7, ls="none"))
         labels.append(f"{r['label']} · {r['composition']}"
                       + (f" · {st.n_text(int(r['n_trials']), int(r['n_flies']))}" if with_n else ""))
+    if null:
+        handles.append(_null_handle())
+        labels.append(null)
     fig.legend(handles, labels, loc="upper left", bbox_to_anchor=(0.01, top), ncol=1, frameon=False, fontsize=FONT)
     return len(labels)
 
@@ -1018,7 +1062,9 @@ def fig_placement(placement, odor_table, *, note):
     for ax in axes.ravel()[len(ms):]:
         ax.set_visible(False)
     top = _legend_top(fig)
-    n_leg = _placement_legend(fig, placement, with_n=True, top=top)
+    nulls = [m for m in ms if m in NULL_MEASURES]
+    null = "; ".join(f"{_null_label(m)}, {sv.MEASURE_INFO[m].label.split(',')[0]} panel" for m in nulls)
+    n_leg = _placement_legend(fig, placement, with_n=True, top=top, null=null)
     fig.subplots_adjust(top=top - (0.19 * n_leg + 0.25) / fig.get_figheight(), bottom=0.07, left=0.06, right=0.99,
                         hspace=0.5, wspace=0.12)
     _header(fig, _t3_title(placement, False), _t3_sub(placement, note, by_odor=False))
@@ -1048,7 +1094,8 @@ def fig_placement_by_odor(placement, measure, *, note):
     for ax in axes.ravel()[len(panels):]:
         ax.set_visible(False)
     top = _legend_top(fig)
-    n_leg = _placement_legend(fig, placement[placement["measure"] == sv.PRIMARY_MEASURE], with_n=False, top=top)
+    n_leg = _placement_legend(fig, placement[placement["measure"] == sv.PRIMARY_MEASURE], with_n=False, top=top,
+                              null=_null_label(measure) if measure in NULL_MEASURES else "")
     fig.subplots_adjust(top=top - (0.19 * n_leg + 0.25) / fig.get_figheight(), bottom=0.05, left=0.05, right=0.99,
                         hspace=0.75, wspace=0.08)
     _header(fig, _t3_title(placement, True, measure), _t3_sub(placement, note, by_odor=True))
