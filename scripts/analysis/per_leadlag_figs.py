@@ -119,7 +119,7 @@ def fig_examples(inputs: dict) -> plt.Figure:
     top = _header(fig, "Does the change-point fit put the onsets where the traces start to move?",
                   f"{len(ex)} examples drawn at random among kept pairs (one per fly). Top: PER distance (eye widths); "
                   f"bottom: abdomen bend (deg). Dashed = fitted flat-then-linear hinge; coloured vertical line = refined "
-                  f"onset; dotted grey = PER detector onset (t = 0). n = {len(ex)} events, {ex['trial_key'].nunique()} "
+                  f"onset; dotted grey = PER detector onset (t = 0). ΔBIC = hinge vs flat-line fit; kept when ≥ 6. n = {len(ex)} events, {ex['trial_key'].nunique()} "
                   f"flies; lag = abdomen − PER, negative = abdomen first.", 11.5)
     gs = GridSpec(4, 3, figure=fig, top=top - 0.02, bottom=0.07, left=0.07, right=0.985, hspace=0.35, wspace=0.22,
                   height_ratios=[1, 1, 1, 1])
@@ -148,7 +148,7 @@ def fig_examples(inputs: dict) -> plt.Figure:
                 ax.axvline(0.0, color=fst.TEXT2, lw=0.9, ls=":")
                 ax.set_xlim(-1, 1)
                 _style(ax)
-            a_per.set_title(f"{kind} · lag {r.lag_ms:+.0f} ms · ΔBIC {r.dbic_per:.0f} / {r.dbic_abd:.0f}", fontsize=10)
+            a_per.set_title(f"{kind} · lag {r.lag_ms:+.0f} ms · ΔBIC PER {r.dbic_per:.0f} / abdomen {r.dbic_abd:.0f}", fontsize=10)
             plt.setp(a_per.get_xticklabels(), visible=False)
             a_per.set_ylabel("PER distance (eye widths)", fontsize=10)
             a_abd.set_ylabel("abdomen bend (deg)", fontsize=10)
@@ -701,15 +701,15 @@ def fig_vs_c3_g2(inputs: dict) -> plt.Figure:
     groups = _panel_groups(vs)
     rows_a = ["Odor10sP Trained", "Odor10sP Control", "Unstarved (reference)", *groups[2:]]
     ng = len(groups)
-    h = 17.0
+    h = 21.0
     fig = plt.figure(figsize=(4.4 * max(ng, 5) + 1.2, h))
     top = _header(fig, "Does the 40 fps lead-lag analysis agree with the earlier C3 and G2 results?",
-                  "(a) Median onset lag: C3 (curl onsets) vs M detector vs M refined onsets (95 % CI, flies resampled); C's "
+                  "(a) Median onset lag: C3 (curl onsets) vs M detector (M det) vs M refined (M ref) onsets (95 % CI, flies resampled); C's "
                   "unstarved group includes Pair, so the sets differ; M shows the three Sensitivity sets (D1). (b) G2 10 Hz "
                   "raw (dashed) vs M 40 Hz raw (solid). (c) M prewhitened coupling. n: events and flies of M and C3 beside "
                   "each row in (a); trials and flies of M, and G2 trials, under each panel in (b), (c).", h)
     gs = GridSpec(3, max(ng, 5), figure=fig, top=top - 0.05, bottom=0.1, left=0.2, right=0.99, hspace=0.62, wspace=0.12,
-                  height_ratios=[1.15, 1, 1])
+                  height_ratios=[1.9, 1, 1])
     n_col = max(ng, 5)
     half = max(n_col // 2, 1)
     axa = []
@@ -740,12 +740,13 @@ def fig_vs_c3_g2(inputs: dict) -> plt.Figure:
             parts = []
             for kk in KINDS:
                 bits = []
-                for tag, src, key in (("M", "M refined", "comparison"), ("C3", "C3", "comparison")):
+                for tag, src, key in (("M det", "M detector", "comparison"), ("M ref", "M refined", "comparison"),
+                                       ("C3", "C3", "comparison")):
                     r = vs[(vs["kind"] == kk) & vs["source"].str.startswith(src) & (vs[key] == g)]
                     if len(r):
                         bits.append(f"{tag} {int(r.iloc[0]['n'])} events / {int(r.iloc[0]['n_flies'])} flies")
                 if bits:
-                    parts.append(f"{kk}: " + "; ".join(bits))
+                    parts.append(f"{kk}: " + "; ".join(bits[:2]) + ("\n    " + "; ".join(bits[2:]) if bits[2:] else ""))
             n_txt.append(_wrap(g, 30) + ("\n" + "\n".join(parts) if parts else ""))
         ax.set_yticklabels(n_txt, fontsize=FS)
         if c:

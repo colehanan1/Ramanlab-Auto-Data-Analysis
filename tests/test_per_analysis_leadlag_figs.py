@@ -414,3 +414,33 @@ def test_m2_right_hand_text_clears_the_next_panel_and_the_figure_edge(analyzed):
             for upper, lower in zip(boxes, boxes[1:]):
                 assert upper.y0 - lower.y1 >= 0.1 * fig.dpi, f"{ax.get_title()}: row texts touch"
         plt.close(fig)
+
+
+# ------------------------------------------------------------------ Critic review round 2
+def test_m6_row_labels_give_each_plotted_marker_its_own_n(analyzed):              # Critic r2 item 1, §4.1 / §18.8
+    inputs = pl.plot_inputs(pl.paths(analyzed), ["M6"])
+    vs = inputs["vs"]
+    fig = figs.make("M6", inputs)
+    fig.draw_without_rendering()
+    ticks = " | ".join(t.get_text() for ax in fig.axes for t in ax.get_yticklabels())
+    plotted = vs[np.isfinite(vs["median_ms"].astype(float))]
+    seen = set()
+    for src, tag in (("M detector", "M det"), ("M refined", "M ref"), ("C3", "C3")):
+        for r in plotted[plotted.source.str.startswith(src)].itertuples():
+            assert f"{tag} {int(r.n)} events / {int(r.n_flies)} flies" in ticks, (src, r)
+            seen.add(src)
+    assert seen == {"M detector", "M refined", "C3"}
+    plt.close(fig)
+
+
+def test_m0_titles_name_both_fits_and_the_subtitle_defines_dbic(analyzed):       # Critic r2 item 2, §18.8
+    inputs = pl.plot_inputs(pl.paths(analyzed), ["M0"])
+    fig = figs.make("M0", inputs)
+    fig.draw_without_rendering()
+    titles = [ax.get_title() for ax in fig.axes if ax.get_title()]
+    assert titles
+    for t in titles:
+        assert "ΔBIC PER " in t and " / abdomen " in t, t
+    head = " ".join(t.get_text() for t in fig.texts)
+    assert "ΔBIC = hinge vs flat-line fit; kept when ≥ 6" in head
+    plt.close(fig)
