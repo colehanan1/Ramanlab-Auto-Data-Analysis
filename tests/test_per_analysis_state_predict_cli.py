@@ -427,11 +427,12 @@ def _n2_frames():
     """Shaped like the 2026-12-11 real N_primary.csv / N_delta_auc.csv: tiny primary rows, wide starved rows."""
     prim = pd.DataFrame([
         dict(sens_set="pre", delta=0.0038, delta_lo=-0.0113, delta_hi=0.0188, null_lo=-0.0149, null_hi=0.0015,
-             p_perm=0.014, p_holm=0.028, n_trials=1955, n_events=445),
+             perm_observed=0.0025, p_perm=0.014, p_holm=0.028, n_trials=1955, n_events=445),
         dict(sens_set="post", delta=-0.0017, delta_lo=-0.0117, delta_hi=0.0081, null_lo=-0.0122, null_hi=0.0005,
-             p_perm=0.413, p_holm=0.413, n_trials=1956, n_events=488),
+             perm_observed=-0.0051, p_perm=0.413, p_holm=0.413, n_trials=1956, n_events=488),
         dict(sens_set="pooled", delta=0.0075, delta_lo=-0.0024, delta_hi=0.0173, null_lo=-0.0072, null_hi=0.0002,
-             p_perm=0.001, p_holm=0.003, n_trials=3497, n_events=888)]).assign(status="ok", n_flies=252,
+             perm_observed=0.0062, p_perm=0.001, p_holm=0.003, n_trials=3497, n_events=888)]).assign(status="ok",
+                                                                                                     n_flies=252,
                                                                                 target="responded")
     rows = []
     for k in cli.KIND_ORDER:
@@ -444,13 +445,13 @@ def _n2_frames():
             rows.append(dict(kind=k, set=s, sens_set=w, target="responded", status="ok", n_trials=1541, n_flies=206,
                              n_events=400, delta=0.006, delta_lo=-0.013, delta_hi=0.025,
                              null_lo=-0.018 if tested else np.nan, null_hi=0.003 if tested else np.nan,
+                             perm_observed=0.004 if tested else np.nan,
                              p_perm=0.03 if tested else np.nan, p_holm=0.3 if tested else np.nan))
     d = pd.DataFrame(rows)
-    d.loc[d.kind == "starved", ["delta", "delta_lo", "delta_hi", "null_lo", "null_hi"]] = [-0.057, -0.169, 0.035,
-                                                                                         -0.105, 0.013]
-    d.loc[d.kind == "starved_control", ["delta", "delta_lo", "delta_hi", "null_lo", "null_hi"]] = [-0.041, -0.206,
-                                                                                                 0.095, -0.155,
-                                                                                                 0.054]
+    d.loc[d.kind == "starved", ["delta", "delta_lo", "delta_hi", "null_lo", "null_hi", "perm_observed"]] = \
+        [-0.057, -0.169, 0.035, -0.105, 0.013, -0.052]
+    d.loc[d.kind == "starved_control", ["delta", "delta_lo", "delta_hi", "null_lo", "null_hi", "perm_observed"]] = \
+        [-0.041, -0.206, 0.095, -0.155, 0.054, -0.048]
     return prim, d
 
 
@@ -550,3 +551,135 @@ def test_n_starved_label_carries_no_month():
     assert lab in cd.COHORTS["odor10sp"].label
     for name in cli.sp.SET_NAMES:
         assert not re.search(r"\b(Nov|Dec)\b", cli.set_label(name)), name
+
+
+# ---- open-items fix 2026-12-12 r1: the mark on each permutation band is the statistic the test uses
+PERM_KEY = "permutation-test statistic (first CV repeat)"
+
+
+def _band_marks(fig):
+    """For every grey permutation band drawn in fig: ((lo, hi), y, axes, [(marker, x) of every single-point mark at the
+    band's y whose x lies on the band])."""
+    out = []
+    for ax in fig.axes:
+        for b in ax.lines:
+            if not (b.get_linewidth() >= 8 and matplotlib.colors.same_color(b.get_color(), fig_style.NULL)):
+                continue
+            lo, hi = sorted(float(v) for v in b.get_xdata())
+            y = float(b.get_ydata()[0])
+            marks = [(ln.get_marker(), float(ln.get_xdata()[0])) for ln in ax.lines
+                     if len(ln.get_xdata()) == 1 and ln.get_marker() not in (None, "None", "", " ")
+                     and np.isclose(float(ln.get_ydata()[0]), y) and lo <= float(ln.get_xdata()[0]) <= hi]
+            out.append(((lo, hi), y, ax, marks))
+    return out
+
+
+def _marks_at(ax, y, marker):
+    return [float(ln.get_xdata()[0]) for ln in ax.lines if len(ln.get_xdata()) == 1 and ln.get_marker() == marker
+            and np.isclose(float(ln.get_ydata()[0]), y)]
+
+
+def _key_clear_of_counts(fig):
+    """The forest key names the open diamond and its box overlaps no count text."""
+    fig.canvas.draw()
+    r = fig.canvas.get_renderer()
+    legs = [ax.get_legend() for ax in fig.axes if ax.get_legend() is not None
+            and any(t.get_text() == PERM_KEY for t in ax.get_legend().get_texts())]
+    assert len(legs) == 1, "exactly one forest key names the permutation-test statistic"
+    leg = legs[0]
+    h = [hd for hd, t in zip(leg.legend_handles, leg.get_texts()) if t.get_text() == PERM_KEY][0]
+    assert h.get_marker() == "D" and str(h.get_markerfacecolor()).lower() == "none"
+    lb = leg.get_window_extent(r)
+    hits = [t.get_text() for ax in fig.axes for t in ax.texts
+            if t.get_text().strip() and lb.overlaps(t.get_window_extent(r))]
+    assert hits == [], hits
+
+
+def test_n2_band_mark_is_the_permutation_statistic_not_the_bootstrap_estimate():
+    """Items N2/N6 (2026-12-12): p_perm compares perm_observed (repeat-0 model minus repeat-0 base) with the null band,
+    so the mark drawn on the band must sit at perm_observed; delta with its CI stays as the bootstrap estimate."""
+    with _prod_rc():
+        prim, d = _n2_frames()
+        sel = (d.kind == "abdomen_block") & (d.sens_set == "pre")      # real 2026-12-11 row: delta right of the band,
+        d.loc[sel, ["delta", "delta_lo", "delta_hi", "null_lo", "null_hi", "perm_observed"]] = \
+            [0.0023, -0.0087, 0.0126, -0.0098, 0.0022, 0.0017]          # the tested statistic inside it (p 0.037)
+        fig = cli.fig_n2(pd.DataFrame(columns=["set"]), prim, d, threshold=2)
+        bands = _band_marks(fig)
+        tested = pd.concat([prim, d[d["null_lo"].notna()]], ignore_index=True)
+        assert len(bands) == len(tested)
+        for (lo, hi), y, ax, marks in bands:
+            row = tested[np.isclose(tested.null_lo, lo) & np.isclose(tested.null_hi, hi)]
+            assert len(row), (lo, hi)
+            row = row.iloc[0]
+            assert _marks_at(ax, y, "D") == pytest.approx([row.perm_observed]), "open diamond at perm_observed"
+            d_ln = [ln for ln in ax.lines if ln.get_marker() == "D" and np.isclose(ln.get_ydata()[0], y)][0]
+            o_ln = [ln for ln in ax.lines if ln.get_marker() == "o" and np.isclose(ln.get_ydata()[0], y)][0]
+            assert str(d_ln.get_markerfacecolor()).lower() == "none" and d_ln.get_zorder() > o_ln.get_zorder(), \
+                "a hollow diamond above the point, so neither hides the other when they coincide"
+            assert _marks_at(ax, y, "o") == pytest.approx([row.delta]), "filled point stays the bootstrap estimate"
+        hit = [m for (lo, hi), y, ax, m in bands if np.isclose(lo, -0.0098) and np.isclose(hi, 0.0022)]
+        assert hit == [[("D", pytest.approx(0.0017))]], "the only mark on that band is the tested statistic"
+        fig.canvas.draw()
+        for _, row in prim.iterrows():     # confirmatory rows: a diamond off its band must visibly clear the band
+            if row.null_lo <= row.perm_observed <= row.null_hi:
+                continue
+            (lo, hi), y, ax, _m = [b for b in bands if np.isclose(b[0][0], row.null_lo)][0]
+            d_ln = [ln for ln in ax.lines if ln.get_marker() == "D" and np.isclose(ln.get_ydata()[0], y)][0]
+            edge = min((lo, hi), key=lambda e: abs(e - row.perm_observed))
+            gap = abs(ax.transData.transform((row.perm_observed, y))[0] - ax.transData.transform((edge, y))[0])
+            half = d_ln.get_markersize() / 2 * np.sqrt(2) * fig.dpi / 72       # a 'D' is a square on its corner
+            assert gap > half + 3, f"{row.sens_set}: diamond {gap:.1f} px from its band edge, half-width {half:.1f}"
+        txt = " ".join(_texts(fig).split())
+        assert "compares the open diamond" in txt and "not the filled point" in txt
+        assert "one split, so its diamond sits on the filled point" in txt      # leave-one-batch-out rows
+        _key_clear_of_counts(fig)
+        plt.close(fig)
+
+
+def test_n6_band_mark_is_the_permutation_statistic_not_the_bootstrap_estimate():
+    with _prod_rc():
+        tuck = pd.DataFrame([dict(row_id=f"tuck_{w}", status="ok", n_trials=1955, n_flies=252, n_events=191,
+                                  delta=0.037, delta_lo=0.005, delta_hi=0.065, null_lo=-0.027, null_hi=-0.0004,
+                                  perm_observed=0.030) for w in cd.SENSITIVITY_SETS]
+                            + [dict(row_id="tuck_starved", status="ok", n_trials=414, n_flies=46, n_events=37,
+                                    delta=0.040, delta_lo=-0.082, delta_hi=0.100, null_lo=-0.112, null_hi=0.033,
+                                    perm_observed=0.0088)])
+        r2 = pd.DataFrame([dict(row_id=f"peak_{w}", status="ok", n_trials=1954, n_flies=251, delta=0.051,
+                                delta_lo=0.001, delta_hi=0.104, null_lo=-0.013, null_hi=0.0003, perm_observed=0.047)
+                           for w in cd.SENSITIVITY_SETS])
+        r2.loc[r2.row_id == "peak_post", ["delta", "null_hi", "perm_observed"]] = [0.002, 0.0015, 0.0005]
+        fig = cli.fig_n6(tuck, r2)
+        bands = _band_marks(fig)
+        assert len(bands) == len(tuck) + len(r2)
+        both = pd.concat([tuck, r2], ignore_index=True)
+        for (lo, hi), y, ax, marks in bands:
+            row = both[np.isclose(both.null_lo, lo) & np.isclose(both.null_hi, hi)
+                       & np.isclose(both.delta, _marks_at(ax, y, "o")[0])].iloc[0]
+            assert _marks_at(ax, y, "D") == pytest.approx([row.perm_observed])
+        for lo, hi, x in ((-0.112, 0.033, 0.0088), (-0.013, 0.0015, 0.0005)):     # delta off the band, statistic on it
+            hit = [m for (l, h), y, ax, m in bands if np.isclose(l, lo) and np.isclose(h, hi)]
+            assert hit == [[("D", pytest.approx(x))]], (lo, hi)
+        txt = " ".join(_texts(fig).split())
+        assert "compares the open diamond" in txt and "not the filled point" in txt
+        assert "proboscis tuck (retraction below rest) starting 0-3 s after odor onset" in txt
+        _key_clear_of_counts(fig)
+        assert _struck_through(fig) == []
+        plt.close(fig)
+
+
+def test_cli_plot_draws_perm_observed_on_every_band(quick_out):
+    """Through the plot command's own CSVs: one open diamond per drawn band, at that row's perm_observed."""
+    k = _thr(quick_out)
+    r = lambda n: pd.read_csv(quick_out / n)      # noqa: E731
+    ok = lambda f: f[(f["status"].astype(str) == "ok") & f["delta"].notna() & f["null_lo"].notna()  # noqa: E731
+                     & f["null_hi"].notna()]
+    dl = r("N_delta_auc.csv")
+    cases = ((cli.fig_n2(r("N_model_metrics.csv"), r("N_primary.csv"), dl, threshold=k),
+              pd.concat([ok(r("N_primary.csv")), ok(dl[dl["target"] == "responded"])])),
+             (cli.fig_n6(dl, r("N_peak_r2.csv")),
+              pd.concat([ok(dl[dl["row_id"].astype(str).str.startswith("tuck_")]), ok(r("N_peak_r2.csv"))])))
+    for fig, rows in cases:
+        assert len(rows)
+        drawn = sorted(x for _, y, ax, _m in _band_marks(fig) for x in _marks_at(ax, y, "D"))
+        assert drawn == pytest.approx(sorted(rows["perm_observed"].astype(float)))
+        plt.close(fig)

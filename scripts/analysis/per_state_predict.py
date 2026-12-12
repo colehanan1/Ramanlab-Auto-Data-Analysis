@@ -438,6 +438,10 @@ KIND_ORDER = ("full_vs_B1", "full_vs_B0", "xgboost", "lobo", "guard_window", "ab
 CONTRAST_KINDS = ("unstarved", "starved", "starved_control")
 CONTRAST_NOTE = "contrast rows (shared odors; per-odor cells in N8)"
 NOTE_BOX = dict(boxstyle="square,pad=0.2", fc="white", ec="none")      # backing for text a reference line crosses
+PERM_KEY = "permutation-test statistic (first CV repeat)"               # the open diamond on each null band
+PERM_MS = {False: 6.5, True: 7.5}      # its size on a plain / bold row; a 'D' spans 1.41 x its size, a circle 1 x
+BAND_NOTE = ("grey band = feature-block permutation null (2.5-97.5 %) on the first cross-validation repeat; the "
+             "permutation test compares the open diamond ({stat} on that same repeat) with it, not the filled point")
 
 
 def response_label(threshold: int) -> str:
@@ -463,10 +467,10 @@ def _wrap(text: str, width: int = 40) -> str:
     return text.replace(" + Sensitivity", " +\nSensitivity").replace(", shared odors", ",\nshared odors")
 
 
-def _new_fig(w, h, title, subtitle, *, top_in=1.55, bottom_in=0.9):
+def _new_fig(w, h, title, subtitle, *, top_in=1.55, bottom_in=0.9, sub_width=150):
     plt = _plt()
     fig = plt.figure(figsize=(w, h))
-    fig_style.figure_header(fig, title, subtitle)
+    fig_style.figure_header(fig, title, subtitle, width=sub_width)
     fig._n_margins = (1 - top_in / h, bottom_in / h)
     return fig
 
@@ -606,6 +610,11 @@ def _forest_rows(ax, rows, *, xlabel, count_cols, with_p, pad_bottom=3.2):
             continue
         if np.isfinite(_num(r.get("null_lo"))) and np.isfinite(_num(r.get("null_hi"))):
             ax.plot([r["null_lo"], r["null_hi"]], [y, y], color=N, lw=9, solid_capstyle="butt", zorder=1)
+            if np.isfinite(_num(r.get("perm_observed"))):
+                # the statistic p_perm compares with this band (first CV repeat), not the bootstrap estimate: a hollow
+                # diamond above the filled point, so neither hides the other when they coincide (leave-one-batch-out)
+                ax.plot([r["perm_observed"]], [y], marker="D", ms=PERM_MS[bold], mfc="none", mec=T, mew=1.3,
+                        color=T, ls="none", zorder=4.5)
         ax.plot([r["delta_lo"], r["delta_hi"]], [y, y], color=T, lw=2.4 if bold else 1.4, zorder=3)
         ax.plot([r["delta"]], [y], marker="o", color=T, ms=8 if bold else 6, ls="none", zorder=4)
         counts = " · ".join(f"{int(_num(r.get(c)))} {nm}" for c, nm in count_cols)
@@ -626,10 +635,19 @@ def _forest_rows(ax, rows, *, xlabel, count_cols, with_p, pad_bottom=3.2):
 def _forest_legend(ax, stat):
     """The key sits in the count column under the last row's counts, so the zero line never runs through it."""
     from matplotlib.lines import Line2D
-    h = [Line2D([], [], color=fig_style.TEXT, lw=1.6, marker="o", ms=6, label=f"{stat} with 95 % CI"),
-         Line2D([], [], color=fig_style.NULL, lw=9, solid_capstyle="butt", label="permutation null, 2.5-97.5 %")]
+    T = fig_style.TEXT
+    h = [Line2D([], [], color=T, lw=1.6, marker="o", ms=6, label=f"{stat}, mean of the repeats, with 95 % CI"),
+         Line2D([], [], color=fig_style.NULL, lw=9, solid_capstyle="butt", label="permutation null, 2.5-97.5 %"),
+         Line2D([], [], color=T, ls="none", marker="D", ms=PERM_MS[False], mfc="none", mec=T, mew=1.3,
+                label=PERM_KEY)]
     ax.legend(handles=h, loc="lower left", bbox_to_anchor=(1.02, 0.0), borderaxespad=0.0, fontsize=9, frameon=False,
               labelcolor=fig_style.TEXT)
+
+
+def _forest_vals(rows):
+    """x values a forest axes must show: every drawn row's CI, null band and permutation-test statistic."""
+    return [_num(it[2].get(c)) for it in rows if it[0] == "row" and str(it[2].get("status")) == "ok"
+            for c in ("delta_lo", "delta_hi", "null_lo", "null_hi", "perm_observed")]
 
 
 def _zero_label(ax, text):
@@ -647,9 +665,10 @@ def fig_n2(metrics, primary, deltas, *, threshold):
     T, N = fig_style.TEXT, fig_style.NULL
     fig = _new_fig(21, 16, "Does the pre-odor state add to odor, trial position, cohort and the fly's own history?",
                    f"{response_label(threshold)}. Left: out-of-fold ROC AUC (fly-grouped 5-fold cross-validation, mean of the "
-                   "repeats) with 95 % flies-then-trials bootstrap bars. Right: ΔAUC = full minus baseline, same bars; "
-                   "grey band = feature-block permutation null (2.5-97.5 %). Top right: the three confirmatory primary "
-                   "rows (Holm across them) on their own x scale; below: every exploratory row.")
+                   "repeats) with 95 % flies-then-trials bootstrap bars. Right: ΔAUC = full minus baseline; filled point "
+                   "and bar = that bootstrap estimate and its 95 % CI; " + BAND_NOTE.format(stat="ΔAUC") + ". Top "
+                   "right: the three confirmatory primary rows (Holm across them) on their own x scale; below: every "
+                   "exploratory row.", sub_width=200)
     top, bot = fig._n_margins[0] - 0.03, fig._n_margins[1] + 0.02
     gs = fig.add_gridspec(3, 1, left=0.11, right=0.30, top=top, bottom=bot, hspace=0.75)
     m = metrics
@@ -727,8 +746,7 @@ def fig_n2(metrics, primary, deltas, *, threshold):
         if not any(it[0] == "row" for it in rows):
             _no_rows(ax)
             return 5.5
-        vals = [_num(it[2].get(c)) for it in rows if it[0] == "row" and str(it[2].get("status")) == "ok"
-                for c in ("delta_lo", "delta_hi", "null_lo", "null_hi")]
+        vals = _forest_vals(rows)
         span = _forest_rows(ax, rows, xlabel=xl, with_p=True, pad_bottom=pad_bottom,
                             count_cols=[("n_trials", "trials"), ("n_flies", "flies"), ("n_events", "responses")])
         ax.set_xlim(*_lims(vals, (-0.2, 0.2), include=(0.0,)))
@@ -736,12 +754,12 @@ def fig_n2(metrics, primary, deltas, *, threshold):
         _zero_label(ax, "0 = no gain")
         return span
 
-    x0, w_ax = 0.55, 0.17
+    x0, w_ax = 0.51, 0.21          # wide enough that a diamond 0.001 off its band visibly clears it
     ax_p, ax_e = fig.add_axes([x0, 0.6, w_ax, 0.1]), fig.add_axes([x0, 0.1, w_ax, 0.4])
     span_p = forest(ax_p, rows_p, "Confirmatory: ΔAUC of the full model over its baseline (responses)\n"
                     "x scale fitted to these three rows", 0.9)
     span_e = forest(ax_e, rows_e, "Exploratory: ΔAUC of the full model over its baseline (responses)\n"
-                    "x scale fitted to these rows, not the confirmatory ones", 3.2)
+                    "x scale fitted to these rows, not the confirmatory ones", 4.2)
     if any(it[0] == "row" for it in rows_e):
         _forest_legend(ax_e, "ΔAUC")
     # both axes get the same height per row; 1.2 in between holds the top axes' x label and the lower title
@@ -751,7 +769,8 @@ def fig_n2(metrics, primary, deltas, *, threshold):
     _foot(fig, "B0 = odor, trial position, cohort/group; B1 = B0 + previous outcome; B2 = B1 + the fly's response rate on "
                "its other trials; full = B2 + the pre-odor state. Primary and exploratory rows fit Odor10sP's test plus "
                "the Sensitivity rows of one set; contrast rows are restricted to the odors the starved and unstarved "
-               "flies share.")
+               "flies share. Leave-one-batch-out validation has one split, so its diamond sits on the filled point (the "
+               "two statistics are the same number there).")
     return fig
 
 
@@ -993,9 +1012,10 @@ def fig_n6(deltas, r2):
     fig = _new_fig(21, 7.5, "Do the pre-odor features also predict onset tucks or the size of the proboscis response?",
                    "Secondary targets, exploratory. Left: ΔAUC (full minus B2) for a proboscis tuck (retraction below rest) "
                    "starting 0-3 s after odor onset; right: "
-                   "ΔR² (full minus B2) for the peak proboscis extension in the first 10 s of odor. Bars are 95 % "
-                   "flies-then-trials bootstrap intervals; grey bands are the feature-block permutation null (2.5-97.5 %). "
-                   "Each Sensitivity set is shown separately.", top_in=1.45)
+                   "ΔR² (full minus B2) for the peak proboscis extension in the first 10 s of odor. Filled point and bar "
+                   "= bootstrap estimate (mean of the repeats) and its 95 % flies-then-trials interval; "
+                   + BAND_NOTE.format(stat="ΔAUC or ΔR²") + ". Each Sensitivity set is shown separately.",
+                   top_in=1.45, sub_width=200)
     gs = fig.add_gridspec(1, 2, left=0.20, right=0.84, top=fig._n_margins[0] - 0.08, bottom=fig._n_margins[1] + 0.08,
                           wspace=1.15, width_ratios=[1, 1])
     specs = [("tuck", "tuck_starved", deltas, "ΔAUC, onset tuck (with pre-odor state − B2)", "n_events", "tucks",
@@ -1018,12 +1038,10 @@ def fig_n6(deltas, r2):
             _no_rows(ax)
             continue
         cc = [("n_trials", "trials"), ("n_flies", "flies")] + ([(ecol, ename)] if ecol else [])
-        vals = []
-        for it in rows:
-            if str(it[2].get("status")) == "ok":
-                vals += [_num(it[2].get(c)) for c in ("delta_lo", "delta_hi", "null_lo", "null_hi")]
         _forest_rows(ax, rows, xlabel=xl, count_cols=cc, with_p=False)
-        ax.set_xlim(*_lims(vals, (-0.2, 0.2), include=(0.0,)))
+        ax.set_xlim(*_lims(_forest_vals(rows), (-0.2, 0.2), include=(0.0,)))
+        if kind == "tuck":      # the key sits in the count column between the panels, under the tuck counts
+            _forest_legend(ax, "ΔAUC or ΔR²")
         _zero_label(ax, "0 = no gain")
         if kind == "tuck":      # white backing above the zero line; inset so the box leaves the left spine whole
             ax.text(0.015, 0.02, "tuck detector validated on Odor10sP only", transform=ax.transAxes, ha="left",
