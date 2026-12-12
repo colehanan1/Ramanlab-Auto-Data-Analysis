@@ -921,6 +921,10 @@ def cmd_all(args) -> int:
     rc = cmd_build(args)
     if rc:
         return rc
+    rc = cmd_simulate(SimpleNamespace(**{**vars(args), "b_abd_speed": "stored"}))   # sensitivity row first
+    if rc:
+        return rc
+    args.b_abd_speed = "matched"
     rc = cmd_simulate(args)
     if rc == 3:
         args.only = "M1"

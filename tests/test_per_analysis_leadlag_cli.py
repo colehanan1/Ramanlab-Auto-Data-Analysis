@@ -281,3 +281,18 @@ def test_comparison_tables_read_c3_and_g2(built):
             "G2 (10 Hz, raw, whole trial)", "M (40 Hz, raw, whole trial)"} <= set(vs.source)
     cur = pd.read_csv(root / "M_lead_lag" / "M_vs_G2_curves.csv")
     assert cur.lag_ms.abs().max() <= 1000 and set(cur.source) >= {"G2 (10 Hz, raw, whole trial)"}
+
+
+def test_all_runs_the_stored_speed_sensitivity_before_the_gate(tmp_path, monkeypatch):
+    """``all`` keeps the coordinator's sensitivity row: the stored-abd_speed gate runs first, so the gate that
+    ``plot`` reads carries it (a re-run from scratch must not silently drop it)."""
+    fx.install(monkeypatch, pl, fx.make_layer())
+    monkeypatch.setattr(sim, "SHIFTS", (0.0, 1.0))
+    seen, real = [], pl.cmd_simulate
+    monkeypatch.setattr(pl, "cmd_simulate", lambda a: seen.append(a.b_abd_speed) or real(a))
+    monkeypatch.setattr(pl, "cmd_analyze", lambda a: 0)
+    monkeypatch.setattr(pl, "cmd_plot", lambda a: 0)
+    pl.main(["all", "--root", str(tmp_path), "--workers", "1", "--reps", "2", "--n-flies", "8"])
+    assert seen == ["stored", "matched"]
+    gate = json.loads((tmp_path / "M_lead_lag" / "M_sim_gate.json").read_text())
+    assert gate["b_abd_speed"] == "matched" and gate["sensitivity_stored_abd_speed"] is not None
