@@ -220,3 +220,96 @@ def test_m6_key_explains_the_band_and_missing_markers(analyzed):
     text = _text(fig)
     assert "simultaneous within resolution" in text and "no marker = underpowered" in text
     plt.close(fig)
+
+
+# ------------------------------------------------------------------ Analyses review round 2
+def _reference_lines(ax):
+    """Vertical/horizontal straight reference lines and the +-50 ms band of one axes, as pixel boxes."""
+    boxes = []
+    for ln in ax.lines:
+        x, y = (np.asarray(v, float) for v in ln.get_data())
+        if len(x) == 2 and (x[0] == x[1] or y[0] == y[1]):
+            boxes.append(ln.get_window_extent())
+    for pa in ax.patches:
+        if hasattr(pa, "get_width") and abs(pa.get_width() - 2 * figs.RES_MS) < 1e-9:
+            boxes.append(pa.get_window_extent())
+    return boxes
+
+
+def _crossing_texts(fig):
+    """Texts drawn inside an axes that touch a reference line or the +-50 ms band and are not boxed labels."""
+    fig.draw_without_rendering()
+    rend = fig.canvas.get_renderer()
+    bad = []
+    for ax in fig.axes:
+        refs = _reference_lines(ax)
+        for t in ax.texts:
+            if not (t.get_visible() and t.get_text().strip()):
+                continue
+            bb = t.get_window_extent(rend)
+            if bb.x1 < ax.bbox.x0 or bb.x0 > ax.bbox.x1:
+                continue                                                      # beside the axes, not over it
+            if t.get_gid() == figs.UNDER_GID and t.get_bbox_patch() is not None:
+                continue                                                      # boxed label on a no-data cell
+            if any(bb.x0 < r.x1 and bb.x1 > r.x0 and bb.y0 < r.y1 and bb.y1 > r.y0 for r in refs):
+                bad.append(" ".join(t.get_text().split()))
+    return bad
+
+
+@pytest.mark.parametrize("fig_id", ["M2", "M3", "M4", "M5"])
+def test_no_text_sits_on_a_reference_line_or_the_band(analyzed, fig_id):          # §18.5, round 2 item 6
+    fig = figs.make(fig_id, pl.plot_inputs(pl.paths(analyzed), [fig_id]))
+    assert not _crossing_texts(fig)
+    plt.close(fig)
+
+
+def test_underpowered_labels_carry_a_white_box(analyzed):
+    for fig_id in ("M2", "M3", "M4", "M5"):
+        fig = figs.make(fig_id, pl.plot_inputs(pl.paths(analyzed), [fig_id]))
+        fig.draw_without_rendering()
+        labels = [t for ax in fig.axes for t in ax.texts if t.get_text().startswith("underpowered")
+                  and ax.bbox.x0 <= t.get_window_extent().x0 <= ax.bbox.x1]          # not the verdict beside a row
+        assert labels and all(t.get_gid() == figs.UNDER_GID and t.get_bbox_patch() is not None for t in labels), fig_id
+        plt.close(fig)
+
+
+def test_m2_sets_each_median_beside_its_jitter_null_and_names_the_tests(analyzed):   # round 2 items 1, 7
+    inputs = pl.plot_inputs(pl.paths(analyzed), ["M2"])
+    fig = figs.make("M2", inputs)
+    text = _text(fig)
+    jit = inputs["jitter"].query("tested")
+    for r in jit.itertuples():
+        assert f"[{r.null_median_lo_ms:+.0f}, {r.null_median_hi_ms:+.0f}] ms" in text
+    assert "the median is inside" in text or "the median is outside" in text
+    n_gt, n_j = len(inputs["group_tests"]), len(inputs["jitter"])
+    assert f"p (Holm) across the {n_gt} rows of M_group_tests.csv" in text
+    assert f"across the {n_j} rows of M_jitter_null.csv" in text
+    assert "label permutation on ranks" in text and "odor-adjusted" in text
+    assert "interval-jitter null" in text and "Does the abdomen start moving" not in text
+    plt.close(fig)
+
+
+def test_m4_legend_explains_the_peak_triangle_and_the_cluster_bar(analyzed):
+    fig = figs.make("M4", pl.plot_inputs(pl.paths(analyzed), ["M4"]))
+    leg = fig.legends[0]
+    labels = " | ".join(t.get_text() for t in leg.get_texts())
+    assert "triangle" in labels and "95 % CI" in labels and "cluster" in labels
+    assert any(h.get_marker() == "^" for h in leg.legend_handles)
+    plt.close(fig)
+
+
+def test_m6_states_n_in_every_panel(analyzed):                                   # §4.1 / §18.1, round 2 item 5
+    inputs = pl.plot_inputs(pl.paths(analyzed), ["M6"])
+    vs = inputs["vs"]
+    fig = figs.make("M6", inputs)
+    fig.draw_without_rendering()
+    labels = [ax.get_xlabel() for ax in fig.axes if ax.get_xlabel() and ax.get_xlabel().startswith("lag (ms)")]
+    assert len(labels) == 2 * len(figs._panel_groups(vs))
+    for lab in labels:
+        assert "trials" in lab and "flies" in lab and lab.count("M:") == 1
+    assert sum("G2:" in lab for lab in labels) == len(labels) // 2             # the (b) row only
+    c3 = vs[vs.source.str.startswith("C3")]
+    ticks = " | ".join(t.get_text() for ax in fig.axes for t in ax.get_yticklabels())
+    for r in c3.itertuples():
+        assert f"C3 {int(r.n)} events / {int(r.n_flies)} flies" in ticks, r
+    plt.close(fig)

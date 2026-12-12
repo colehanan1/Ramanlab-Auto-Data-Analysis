@@ -296,3 +296,58 @@ def test_all_runs_the_stored_speed_sensitivity_before_the_gate(tmp_path, monkeyp
     assert seen == ["stored", "matched"]
     gate = json.loads((tmp_path / "M_lead_lag" / "M_sim_gate.json").read_text())
     assert gate["b_abd_speed"] == "matched" and gate["sensitivity_stored_abd_speed"] is not None
+
+
+def test_training_group_test_uses_the_whole_trial_like_the_condition_table(built):   # Analyses r2 item 4
+    root, _ = built
+    out = root / "M_lead_lag"
+    g = pd.read_csv(out / "M_group_tests.csv").query("contrast == 'training' and estimator == 'A'")
+    cond = pd.read_csv(out / "M_lags_by_condition.csv").query("split == 'training'")
+    assert len(g) == 2
+    for r in g.itertuples():
+        for lvl, n, nf in (("trained", r.n_a, r.n_flies_a), ("control", r.n_b, r.n_flies_b)):
+            c = cond[(cond.level == lvl) & (cond.kind == r.kind)].iloc[0]
+            assert (n, nf) == (c.n, c.n_flies), (r.kind, lvl)
+
+
+def test_training_pairs_outside_the_span_reach_the_group_test():                    # Analyses r2 item 4, direct
+    lay = fx.make_layer(n_flies=10)
+    b = pl.build_data(lay["trials"], lay["events"], lay["traces"], workers=1)
+    pairs, trials = b["pairs"].copy(), b["trials"]
+    kept = pairs[pairs.kept & (pairs.kind == "tuck")]
+    tr_keys = set(trials.loc[trials.cohort == "odor10sp", "trial_key"])
+    pairs.loc[kept[kept.trial_key.isin(tr_keys)].index[:6], "per_onset_s"] = 20.0         # outside -10..+10 s
+    tp = pl._trial_peaks({"lags": np.arange(-40, 41), "keys": trials.trial_key.to_numpy(),
+                          **{f"obs_{s}": np.full((len(trials), 81), np.nan) for s in ll.SEGMENTS}})
+    g = pl.group_tests_table(pairs, tp, trials, n_boot=20, n_perm=20).query(
+        "contrast == 'training' and estimator == 'A' and kind == 'tuck'").iloc[0]
+    sets = pl.analysis_sets(trials)
+    want = [len(pl._pair_rows(pairs, trials, sets["odor10sp"] & (trials.group == lvl), kind="tuck", span=False)
+                .lag_s.dropna()) for lvl in ("trained", "control")]
+    assert [g.n_a, g.n_b] == want
+
+
+@pytest.fixture(scope="module")
+def built_powered_3oct(tmp_path_factory):
+    root = tmp_path_factory.mktemp("m_root_3oct")
+    with pytest.MonkeyPatch.context() as mp:            # 3Oct: 20 flies, over the 8-fly floor
+        lay = fx.build_and_analyze(root, mp, with_3oct=True, extra_odor=True, lag_frames=-4.0, n_flies_3oct=10)
+    return root, lay
+
+
+def test_3oct_july_is_its_own_holm_family_in_every_table(built_powered_3oct):        # Analyses r2 item 3 (R5)
+    root, _ = built_powered_3oct
+    for name, p in (("M_window_tests.csv", "p_signflip"), ("M_jitter_null.csv", "p_sync"),
+                    ("M_xcorr_clusters.csv", "p"), ("M_group_tests.csv", "p_perm")):
+        df = pd.read_csv(root / "M_lead_lag" / name)
+        is3 = df["set"].eq("3oct_july") if "set" in df else pd.Series(False, index=df.index)
+        for part in (df[is3], df[~is3]):
+            if len(part):
+                np.testing.assert_allclose(part.p_holm, fs.holm(part[p]), equal_nan=True, err_msg=name)
+        if name != "M_group_tests.csv":
+            assert is3.any() and df.loc[is3, p].notna().any(), f"{name}: 3Oct must be powered in this fixture"
+    j = pd.read_csv(root / "M_lead_lag" / "M_jitter_null.csv")
+    j3 = j[j.set == "3oct_july"]
+    assert len(j3) == 2 and j3.tested.all()
+    assert not np.allclose(j3.p_holm, fs.holm(j.p_sync)[j.set.eq("3oct_july").to_numpy()], equal_nan=True) \
+        or len(j) == 2                                  # a joint family would give different adjusted p values

@@ -484,13 +484,13 @@ def group_tests_table(pairs: pd.DataFrame, trial_peaks: pd.DataFrame, trials: pd
     in_contrast = trials["cohort"].isin(["odor10sp", "sensitivity"])
     recs = []
 
-    def run(contrast, w, mask, order, *, adjust):
+    def run(contrast, w, mask, order, *, adjust, span=True):
         tmask = mask & trials["odor"].isin(shared) if adjust else mask
         sub = trials[tmask]
         lab_of = dict(zip(sub["trial_key"], sub["cohort"]))
         rename = {"odor10sp": order[0], "sensitivity": order[1]}
         for kind in KINDS:
-            rows = _pair_rows(pairs, trials, tmask, kind=kind, odors=shared if adjust else None)
+            rows = _pair_rows(pairs, trials, tmask, kind=kind, odors=shared if adjust else None, span=span)
             labels = (rows["trial_key"].map(lab_of).map(rename) if adjust
                       else rows["trial_key"].map(dict(zip(sub["trial_key"], sub["group"]))))
             res = ll.group_test(rows["lag_s"].to_numpy(float), rows["fly_id"].to_numpy(), labels.to_numpy(),
@@ -512,10 +512,23 @@ def group_tests_table(pairs: pd.DataFrame, trial_peaks: pd.DataFrame, trials: pd
         m &= ~((trials["cohort"] == "odor10sp") & (trials["group"] != "control"))
         run("starvation_control_only", w, m, (set_label("odor10sp_control"), cd.SENSITIVITY_SET_LABELS[w]),
             adjust=True)
-    run("training", "", sets["odor10sp"], ("trained", "control"), adjust=False)
+    run("training", "", sets["odor10sp"], ("trained", "control"), adjust=False, span=False)
     out = _frame(recs, GROUP_COLUMNS[:-1])
     out["p_holm"] = fs.holm(out["p_perm"])
     return out[GROUP_COLUMNS]
+
+
+EXPLORATORY_SET = "3oct_july"
+
+
+def _holm_families(df: pd.DataFrame, pcol: str) -> pd.Series:
+    """Holm-adjusted ``pcol``: the primary rows are one family, the 3Oct July rows their own exploratory one (R5)."""
+    out = pd.Series(np.nan, index=df.index, dtype=float)
+    expl = (df["set"] == EXPLORATORY_SET).to_numpy()
+    for part in (~expl, expl):
+        if part.any():
+            out[part] = fs.holm(df.loc[part, pcol])
+    return out
 
 
 def window_tests_table(pairs: pd.DataFrame, trials: pd.DataFrame, *, n_boot: int, n_perm: int) -> pd.DataFrame:
@@ -529,7 +542,7 @@ def window_tests_table(pairs: pd.DataFrame, trials: pd.DataFrame, *, n_boot: int
                                  rows["window"].to_numpy(), n_boot=n_boot, n_perm=n_perm)
             recs.append(dict(set=s, label=set_label(s), kind=kind, **res))
     out = _frame(recs, WINDOW_COLUMNS[:-1])
-    out["p_holm"] = fs.holm(out["p_signflip"])
+    out["p_holm"] = _holm_families(out, "p_signflip")
     return out[WINDOW_COLUMNS]
 
 
@@ -550,7 +563,7 @@ def jitter_table(refined: pd.DataFrame, trials: pd.DataFrame, *, n_jitter: int) 
             per["odor"] = per["trial_key"].map(odor)
             recs.append(dict(set=s, label=set_label(s), kind=kind, **ll.jitter_null(per, moves, n_jitter=n_jitter)))
     out = _frame(recs, JITTER_COLUMNS[:-1])
-    out["p_holm"] = fs.holm(out["p_sync"])
+    out["p_holm"] = _holm_families(out, "p_sync")
     return out[JITTER_COLUMNS]
 
 
@@ -660,7 +673,7 @@ def xcorr_tables(xc: dict, trials: pd.DataFrame, *, n_boot: int, n_perm: int):
     pooled = pd.concat(pooled_parts, ignore_index=True)[POOLED_COLUMNS] if pooled_parts else _frame([], POOLED_COLUMNS)
     peaks = _frame(peak_recs, PEAK_COLUMNS)
     clusters = _frame(cluster_recs, CLUSTER_COLUMNS[:-1])
-    clusters["p_holm"] = fs.holm(clusters["p"]) if len(clusters) else pd.Series(dtype=float)
+    clusters["p_holm"] = _holm_families(clusters, "p") if len(clusters) else pd.Series(dtype=float)
     return pooled, peaks, clusters[CLUSTER_COLUMNS], trial_peaks
 
 

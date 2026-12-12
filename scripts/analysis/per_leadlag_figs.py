@@ -100,8 +100,12 @@ def _grey_row(ax, y, half=0.5):
     ax.axhspan(y - half, y + half, color=fst.NULL, alpha=0.18, lw=0, zorder=0)
 
 
+UNDER_GID = "label_on_reference"                       # a label that may sit on a reference line (it has a white box)
+
+
 def _under_text(ax, x, y, text, **kw):
-    ax.text(x, y, text, ha="center", va="center", fontsize=FS, color=fst.TEXT2, zorder=5, **kw)
+    ax.text(x, y, text, ha="center", va="center", fontsize=FS, color=fst.TEXT2, zorder=5, gid=UNDER_GID,
+            bbox=dict(fc="white", ec="none", alpha=0.92, pad=1.5), **kw)
 
 
 # --------------------------------------------------------------------------------------------- M0
@@ -243,11 +247,23 @@ def _sensitivity_note(sens: dict) -> str:
 
 
 # --------------------------------------------------------------------------------------------- M2
-def _m2_text(row, kind, sens_set, gt) -> str:
+def _jitter_text(jrow) -> list[str]:
+    """The observed median beside the interval-jitter null's 95 % range of the median, and the share test."""
+    if jrow is None or not bool(jrow["tested"]):
+        return ["interval-jitter null: not tested"]
+    med, lo, hi = jrow["obs_median_ms"], jrow["null_median_lo_ms"], jrow["null_median_hi_ms"]
+    where = ("inside" if lo <= med <= hi else
+             f"outside by {min(abs(med - lo), abs(med - hi)):.1f} ms")
+    return [_wrap(f"jitter null: 95 % range of the median [{lo:+.0f}, {hi:+.0f}] ms; the median is {where}", 44),
+            _wrap(f"pairs within 100 ms: {100 * jrow['obs_sync']:.0f} % vs null {100 * jrow['null_sync_mean']:.0f} %, "
+                  f"p (Holm) {jrow['p_holm']:.2g}", 44)]
+
+
+def _m2_text(row, kind, sens_set, gt, jrow=None) -> str:
     if bool(row["underpowered"]):
         return str(row["verdict"])
     lines = [_ci_text(row["median_ms"], row["ci_lo_ms"], row["ci_hi_ms"]), str(row["verdict"]),
-             f"{int(row['n'])} events, {int(row['n_flies'])} flies"]
+             f"{int(row['n'])} events, {int(row['n_flies'])} flies", *_jitter_text(jrow)]
     if sens_set is not None:
         g = gt[(gt["contrast"] == "starvation") & (gt["sensitivity_set"] == sens_set) & (gt["estimator"] == "A")
                & (gt["kind"] == kind)]
@@ -264,14 +280,14 @@ def fig_primary(inputs: dict) -> plt.Figure:
     prim, dots, jit, gt = inputs["primary"], inputs["pairs"], inputs["jitter"], inputs["group_tests"]
     sets = [s for s in PRIMARY_SETS if (prim["set"] == s).any()]
     n = len(sets)
-    h = 1.15 * n + 3.3
+    h = 1.5 * n + 4.4
     fig = plt.figure(figsize=(19, h))
-    top = _header(fig, "Does the abdomen start moving before the proboscis? Onset lag in milliseconds, per set",
-                  "Estimator A: per-event lag (abdomen onset − PER onset), onsets refined by a change-point fit; PER events "
-                  "−10..+10 s around odor onset, odors shared by all sets. diamond = median with 95 % CI (flies resampled, then "
-                  "events); dots = single events (axis clipped at ±1000 ms, estimates use all). Fly is the unit; the table "
-                  "holds estimates, the contrast text is from M_group_tests.csv.", h)
-    gs = GridSpec(1, 2, figure=fig, top=top - 0.02, bottom=1.8 / h, left=0.17, right=0.83, wspace=0.62)
+    top = _header(fig, "Onset lag per set, each median beside what unrelated movements give (interval-jitter null)",
+                  "Estimator A: per-event lag (abdomen onset − PER onset), change-point refined; PER events −10..+10 s around "
+                  "odor onset, odors shared by all sets. Diamond = median, 95 % CI (flies resampled, then events); dots = "
+                  "events (axis clipped at ±1000 ms). Grey box = 95 % range of the median under the interval-jitter null "
+                  "(PER onsets jittered within 1 s bins): a median inside it is what coarse timing alone gives.", h)
+    gs = GridSpec(1, 2, figure=fig, top=top - 0.02, bottom=2.6 / h, left=0.17, right=0.83, wspace=0.62)
     rng = np.random.default_rng(0)
     axes = []
     for c, kind in enumerate(KINDS):
@@ -302,7 +318,8 @@ def fig_primary(inputs: dict) -> plt.Figure:
                 ax.plot(row["median_ms"], i, marker="D", ms=9, color=col, mfc="white" if hollow else col, mew=1.8,
                         zorder=5)
             sens = s if s in SENS_SETS else None
-            ax.text(1.03, i, _m2_text(row, kind, sens.split("_", 1)[1] if sens else None, gt),
+            jr = j.iloc[0] if len(j := jit[(jit["set"] == s) & (jit["kind"] == kind)]) else None
+            ax.text(1.03, i, _m2_text(row, kind, sens.split("_", 1)[1] if sens else None, gt, jr),
                     transform=ax.get_yaxis_transform(), va="center", ha="left", fontsize=FS, color=fst.TEXT)
         ax.set_xlim(-1000, 1000)
         ax.set_ylim(n - 0.5, -0.5)
@@ -321,11 +338,16 @@ def fig_primary(inputs: dict) -> plt.Figure:
     axes[0].set_yticklabels(ticks, fontsize=FS)
     axes[0].set_ylabel("analysis set", fontsize=10)
     plt.setp(axes[1].get_yticklabels(), visible=False)
+    fig.text(0.01, 1.15 / h, "\n".join(textwrap.wrap(
+        f"Right-hand text. Jitter null: the share of pairs within 100 ms against the same null, p (Holm) across the "
+        f"{len(jit)} rows of M_jitter_null.csv. Odor10sP − this set: odor-adjusted median difference [95 % CI], "
+        f"fly-level label permutation on ranks, p (Holm) across the {len(gt)} rows of M_group_tests.csv.", 200)),
+        ha="left", va="bottom", fontsize=FS, color=fst.TEXT)
     _footer(fig, h, 0.65)
     _legend(fig, [Line2D([], [], marker="o", ls="", color=fst.TEXT2, alpha=0.5, ms=5, label="single events"),
                   Line2D([], [], marker="D", ls="-", color=fst.TEXT2, ms=8, lw=2.6,
                          label="median (diamond) and 95 % CI (control-only row: hollow)"),
-                  Patch(color=fst.NULL, alpha=0.45, label="interval-jitter null: 95 % range of the median"),
+                  Patch(color=fst.NULL, alpha=0.45, label="interval-jitter null: 95 % range of the median (grey box)"),
                   Patch(color=fst.NULL, alpha=0.18, label=BAND_LABEL),
                   Patch(color=fst.NULL, alpha=0.18, label="grey row = underpowered (< 8 flies or < 20 events)")],
             ncol=3, y=0.005)
@@ -458,9 +480,10 @@ def fig_xcorr(inputs: dict) -> plt.Figure:
                 p = pk.iloc[0]
                 a1.plot([p["ci_lo_ms"], p["ci_hi_ms"]], [0.04, 0.04], transform=a1.get_xaxis_transform(), color=col, lw=2.4)
                 a1.plot(p["lag_ms"], 0.04, marker="^", ms=8, color=col, transform=a1.get_xaxis_transform())
-                a1.text(0.03, 0.97, f"peak {_ci_text(p['lag_ms'], p['ci_lo_ms'], p['ci_hi_ms'])}\n{p['verdict']}",
+                a1.text(0.02, 0.97, f"peak {p['lag_ms']:+.0f} ms\n[{p['ci_lo_ms']:+.0f}, {p['ci_hi_ms']:+.0f}]\n"
+                                    f"{_wrap(p['verdict'], 16)}",
                         transform=a1.transAxes, ha="left", va="top", fontsize=FS, color=fst.TEXT,
-                        bbox=dict(fc="white", ec="none", alpha=0.85, pad=1.5))
+                        bbox=dict(fc="white", ec="none", alpha=0.85, pad=1.5))      # left of x = 0, clear of the peak
             cl = clusters[(clusters["segment"] == "span") & (clusters["set"] == s) & (clusters["p_holm"] < 0.05)]
             for r in cl.itertuples(index=False):
                 a1.plot([r.start_ms - 12.5, r.stop_ms + 12.5], [0.11, 0.11], transform=a1.get_xaxis_transform(), color=col,
@@ -495,6 +518,10 @@ def fig_xcorr(inputs: dict) -> plt.Figure:
                   Line2D([], [], color=fst.NULL, lw=1.8, label="matched-shuffle null (grey, band = 95 % of draws)"),
                   Line2D([], [], color=fst.TEXT, lw=1.8, ls="--", label="before odor"),
                   Line2D([], [], color=fst.TEXT, lw=1.8, label="first 10 s of odor"),
+                  Line2D([], [], marker="^", ls="-", color=fst.TEXT, lw=2.4, ms=8,
+                         label="coupling-peak lag (triangle) with 95 % CI (bar), row 2"),
+                  Line2D([], [], color=fst.TEXT, lw=5, solid_capstyle="butt",
+                         label="cluster with p (Holm) < 0.05 (thick bar), row 2"),
                   Patch(color=fst.NULL, alpha=0.15, label=BAND_LABEL)], ncol=3, y=0.0)
     _footer(fig, h, 0.75)
     return fig
@@ -563,19 +590,31 @@ def _group_color(g: str) -> str:
     return set_color("odor10sp") if g.startswith("Odor10sP") else set_color("sensitivity_pre")
 
 
+def _n_line(vs: pd.DataFrame, g: str, ref_g: str, *, with_g2: bool) -> str:
+    """n trials and flies of M's (b)/(c) curve (and G2's trials) for one group, from M_vs_C3_G2.csv."""
+    m = vs[(vs["group"] == g) & vs["source"].str.startswith("M (40 Hz")]
+    out = ["M: n/a"]
+    if len(m):
+        out = [f"M: {int(m.iloc[0]['n'])} trials, {int(m.iloc[0]['n_flies'])} flies"]
+    if with_g2:
+        g2 = vs[(vs["group"] == ref_g) & vs["source"].str.startswith("G2")]
+        out.append(f"G2: {int(g2.iloc[0]['n'])} trials, flies not in its csv" if len(g2) else "G2: n/a")
+    return "\n".join(out)
+
+
 def fig_vs_c3_g2(inputs: dict) -> plt.Figure:
     vs, curves = inputs["vs"], inputs["curves"]
     groups = _panel_groups(vs)
     rows_a = ["Odor10sP Trained", "Odor10sP Control", "Unstarved (reference)", *groups[2:]]
     ng = len(groups)
-    h = 15.5
+    h = 17.0
     fig = plt.figure(figsize=(4.4 * max(ng, 5) + 1.2, h))
     top = _header(fig, "Does the 40 fps lead-lag analysis agree with the earlier C3 and G2 results?",
-                  "(a) Median onset lag by kind: C3 (curl onsets, detector frames) vs M detector onsets vs M refined onsets "
-                  "(95 % CI, flies resampled). C's unstarved group includes Pair and C used curl onsets, so the sets differ; M "
-                  "shows the three Sensitivity sets (D1). (b) G2 10 Hz raw (dashed) vs M 40 Hz raw (solid) correlogram. (c) M "
-                  "prewhitened coupling. n events or trials and flies in the csv.", h)
-    gs = GridSpec(3, max(ng, 5), figure=fig, top=top - 0.05, bottom=0.1, left=0.2, right=0.99, hspace=0.42, wspace=0.12,
+                  "(a) Median onset lag: C3 (curl onsets) vs M detector vs M refined onsets (95 % CI, flies resampled); C's "
+                  "unstarved group includes Pair, so the sets differ; M shows the three Sensitivity sets (D1). (b) G2 10 Hz "
+                  "raw (dashed) vs M 40 Hz raw (solid). (c) M prewhitened coupling. n: events and flies of M and C3 beside "
+                  "each row in (a); trials and flies of M, and G2 trials, under each panel in (b), (c).", h)
+    gs = GridSpec(3, max(ng, 5), figure=fig, top=top - 0.05, bottom=0.1, left=0.2, right=0.99, hspace=0.62, wspace=0.12,
                   height_ratios=[1.15, 1, 1])
     n_col = max(ng, 5)
     half = max(n_col // 2, 1)
@@ -606,9 +645,13 @@ def fig_vs_c3_g2(inputs: dict) -> plt.Figure:
         for g in rows_a:
             parts = []
             for kk in KINDS:
-                r = vs[(vs["kind"] == kk) & vs["source"].str.startswith("M refined") & (vs["group"] == g)]
-                if len(r):
-                    parts.append(f"{kk} {int(r.iloc[0]['n'])} events, {int(r.iloc[0]['n_flies'])} flies")
+                bits = []
+                for tag, src, key in (("M", "M refined", "comparison"), ("C3", "C3", "comparison")):
+                    r = vs[(vs["kind"] == kk) & vs["source"].str.startswith(src) & (vs[key] == g)]
+                    if len(r):
+                        bits.append(f"{tag} {int(r.iloc[0]['n'])} events / {int(r.iloc[0]['n_flies'])} flies")
+                if bits:
+                    parts.append(f"{kk}: " + "; ".join(bits))
             n_txt.append(_wrap(g, 30) + ("\n" + "\n".join(parts) if parts else ""))
         ax.set_yticklabels(n_txt, fontsize=FS)
         if c:
@@ -649,7 +692,7 @@ def fig_vs_c3_g2(inputs: dict) -> plt.Figure:
             ax.axvspan(-RES_MS, RES_MS, color=fst.NULL, alpha=0.15, lw=0, zorder=0)
             ax.set_xlim(-1000, 1000)
             ax.set_title(_wrap(g, 30), fontsize=10)
-            ax.set_xlabel(CORR_LABEL, fontsize=10)
+            ax.set_xlabel(CORR_LABEL + "\n" + _n_line(vs, g, ref_g, with_g2=row == 1), fontsize=10)
             ax.set_ylabel(ylab, fontsize=10)
             _style(ax)
             if i:
