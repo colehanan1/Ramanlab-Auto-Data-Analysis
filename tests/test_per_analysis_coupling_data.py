@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import re
 
 import numpy as np
 import pandas as pd
@@ -38,11 +39,11 @@ def test_cohort_registry_matches_spec():
     o = c["odor10sp"]
     assert (o.datasets, o.phases, o.day_window, o.starved, o.glue, o.odor_s, o.include_frozen, o.batch_regex, o.label) == (
         ("IAA-Odor10sP-Training-24-1", "IAA-Odor10sP-Control-24-1"), ("testing",), False, True, "new", 10.0, False,
-        None, "Starved · Odor10sP (Dec)")
+        None, "Starved · Odor10sP")
     s = c["sensitivity"]
     assert (s.datasets, s.phases, s.day_window, s.starved, s.glue, s.odor_s, s.label) == (
         ("IAA-Sensitivity-1-1", "Hex-Sensitivity-1-0.1", "3Oct-Sensitivity-1-0.1", "Paraffin-Sensitivity-1-100"),
-        ("pretest", "testing"), True, False, "new", 30.0, "Unstarved · Sensitivity (Nov)")
+        ("pretest", "testing"), True, False, "new", 30.0, "Unstarved · Sensitivity")
     j = c["3oct_july"]
     assert (j.datasets, j.phases, j.day_window, j.starved, j.glue, j.odor_s, j.include_frozen, j.batch_regex, j.label) == (
         ("3Oct-Training-24-0.1", "3Oct-Control-24-0.1"), ("testing",), False, True, "old", 30.0, True, r"^july_",
@@ -51,10 +52,52 @@ def test_cohort_registry_matches_spec():
     assert r.datasets == tuple(f"IAA-Sensitivity-{h}-1" for h in (6, 12, 18, 24, 30))
     assert (r.phases, r.day_window, r.starved, r.glue, r.odor_s, r.batch_regex, r.label) == (
         ("pretest", "testing"), True, True, "new", 30.0, r"^october_(0[6-9]|[12]\d|3[01])_",
-        "IAA-Sensitivity starvation series (Oct)")
+        "IAA-Sensitivity starvation series")
     assert cd.GEOMETRY_REQUIRED == frozenset({"iaa_starve_series"})
     assert cd.EXCLUDED_BATCHES == {"3oct_july": r"^july_21_"}
     assert cd.DEFAULT_COHORTS == ("odor10sp", "sensitivity")
+
+
+# Whole words only: "3Oct" (3-octanol) is not a month, "Oct" or "(Oct)" is.
+_MONTH_WORD = re.compile(r"\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|"
+                         r"sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b", re.IGNORECASE)
+
+
+def test_cohort_labels_carry_no_month_tag():
+    """Fix1212: a label never dates a cohort. "(Dec)" / "(Nov)" were false: Odor10sP ran 2026-11-24 to 12-08 and
+    day-window Sensitivity 2026-10-09 to 11-12, so dates come from the data (``date_range_text``). The only month
+    word left is the spec's cohort name "3Oct July" (§7), true by construction: its batch_regex keeps july_ batches."""
+    for old in ("Starved · Odor10sP (Dec)", "Unstarved · Sensitivity (Nov)", "IAA-Sensitivity starvation series (Oct)",
+                "Starved · 3Oct July (old glue)", "tested Sept 3", "December", "OCTOBER"):
+        assert _MONTH_WORD.search(old), old                            # the check itself sees every form
+    assert not _MONTH_WORD.search("3Oct-Sensitivity-1-0.1 · Odor10sP · Hex · mayfly · Decoding")
+    for name, c in cd.COHORTS.items():
+        text = c.label
+        if name == "3oct_july":
+            assert c.batch_regex == r"^july_" and "3Oct July" in text
+            text = text.replace("3Oct July", "3Oct")
+        assert not _MONTH_WORD.search(text), (name, c.label)
+
+
+def test_test_date_range_and_its_text_come_from_the_given_trial_table():
+    """Fix1212: first and last ISO test date of one cohort's rows, so no branch types a date in."""
+    tr = pd.DataFrame({"cohort": ["odor10sp"] * 3 + ["sensitivity"] * 3,
+                       "date": ["2026-12-08", "2026-11-24", "2026-12-01", "2026-11-12", "2026-10-09", "2026-10-20"]})
+    before = tr.copy()
+    assert cd.test_date_range(tr, "odor10sp") == ("2026-11-24", "2026-12-08")
+    assert cd.test_date_range(tr, "sensitivity") == ("2026-10-09", "2026-11-12")
+    assert cd.date_range_text(tr, "odor10sp") == "2026-11-24 to 2026-12-08"
+    assert cd.date_range_text(tr, "sensitivity") == "2026-10-09 to 2026-11-12"
+    pd.testing.assert_frame_equal(tr, before)                          # pure: the input is not touched
+    assert cd.test_date_range(tr.iloc[[3]], "sensitivity") == ("2026-11-12", "2026-11-12")
+    ts = tr.assign(date=pd.to_datetime(tr["date"]))                    # datetime64 dates give the same ISO text
+    assert cd.date_range_text(ts, "odor10sp") == "2026-11-24 to 2026-12-08"
+    assert all(isinstance(d, str) for d in cd.test_date_range(ts, "sensitivity"))
+    with pytest.raises(ValueError, match="3oct_july"):                # a cohort with no rows has no range
+        cd.test_date_range(tr, "3oct_july")
+    with pytest.raises(ValueError, match="date"):                     # a missing date is never silently skipped
+        cd.date_range_text(tr.assign(date=[None, *tr["date"][1:]]), "odor10sp")
+    assert cd.test_date_range.__test__ is False                       # pytest never collects the helper itself
 
 
 def test_window_of_boundaries():

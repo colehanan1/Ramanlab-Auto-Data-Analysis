@@ -86,19 +86,21 @@ class Cohort:
     label: str
 
 
+# Labels never carry a month tag (Fix1212: "(Dec)" / "(Nov)" were false); state test dates with date_range_text.
+# "3Oct July" is the cohort's name (spec §7), kept true by its batch_regex.
 COHORTS = {
     "odor10sp": Cohort("odor10sp", ("IAA-Odor10sP-Training-24-1", "IAA-Odor10sP-Control-24-1"), ("testing",),
-                       False, True, "new", 10.0, False, None, "Starved · Odor10sP (Dec)"),
+                       False, True, "new", 10.0, False, None, "Starved · Odor10sP"),
     "sensitivity": Cohort("sensitivity", ("IAA-Sensitivity-1-1", "Hex-Sensitivity-1-0.1",
                                           "3Oct-Sensitivity-1-0.1", "Paraffin-Sensitivity-1-100"),
                           ("pretest", "testing"), True, False, "new", 30.0, False, None,
-                          "Unstarved · Sensitivity (Nov)"),
+                          "Unstarved · Sensitivity"),
     "3oct_july": Cohort("3oct_july", ("3Oct-Training-24-0.1", "3Oct-Control-24-0.1"), ("testing",),
                         False, True, "old", 30.0, True, r"^july_", "Starved · 3Oct July (old glue)"),
     # batches dated >= Oct 6 (spec §8); the 1 h level is IAA-Sensitivity-1-1 in "sensitivity", never duplicated.
     "iaa_starve_series": Cohort("iaa_starve_series", tuple(f"IAA-Sensitivity-{h}-1" for h in (6, 12, 18, 24, 30)),
                                 ("pretest", "testing"), True, True, "new", 30.0, False,
-                                r"^october_(0[6-9]|[12]\d|3[01])_", "IAA-Sensitivity starvation series (Oct)"),
+                                r"^october_(0[6-9]|[12]\d|3[01])_", "IAA-Sensitivity starvation series"),
 }
 DEFAULT_COHORTS = ("odor10sp", "sensitivity")
 GEOMETRY_REQUIRED = frozenset({"iaa_starve_series"})
@@ -141,6 +143,31 @@ def window_of(t_s: float, odor_s: float) -> str:
     if t_s < odor_s:
         return "during"
     return "after"
+
+
+# --- Test dates (Fix1212) ------------------------------------------------------------------------------
+def test_date_range(trials: pd.DataFrame, cohort: str) -> tuple[str, str]:
+    """First and last ISO test date (``date``) of ``cohort``'s rows in ``trials``; pure.
+
+    Pass the table the figure or table shows (e.g. ``load_trials()`` for the day window). Raises ValueError when
+    the cohort has no rows or a row has no date (never silently narrowed).
+    """
+    rows = trials.loc[trials["cohort"] == cohort, "date"]
+    if rows.empty:
+        raise ValueError(f"no rows of cohort {cohort!r} in this trial table, so no test date range")
+    if rows.isna().any():
+        raise ValueError(f"{int(rows.isna().sum())} rows of cohort {cohort!r} have no test date")
+    days = rows if pd.api.types.is_datetime64_any_dtype(rows) else pd.to_datetime(rows, format="ISO8601")
+    return days.min().strftime("%Y-%m-%d"), days.max().strftime("%Y-%m-%d")
+
+
+test_date_range.__test__ = False                                     # a helper, not a pytest test
+
+
+def date_range_text(trials: pd.DataFrame, cohort: str) -> str:
+    """``"<first> to <last>"`` from ``test_date_range``, e.g. ``"2026-11-24 to 2026-12-08"``."""
+    first, last = test_date_range(trials, cohort)
+    return f"{first} to {last}"
 
 
 # --- Sensitivity sets (user decision D1) ------------------------------------------------------------
