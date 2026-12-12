@@ -628,11 +628,92 @@ def test_r2_draws_the_primary_rows_on_their_own_zoomed_scale(roots):
         plt.close(fig)
 
 
-def test_cell_labels_and_footer_carry_no_false_month_claims(roots):      # Critic review round 1, items 1 and 2
+def test_cell_labels_and_footer_carry_no_false_month_claims(roots):      # Critic review rounds 1 and 2
     inputs = figs.plot_inputs(roots["plain"])
     for lab in inputs["cells"]["label"]:
         assert "(Dec)" not in lab and "(Nov)" not in lab
     txt = figs.footer_text("R1", inputs)
     assert "from December" not in txt and "from November" not in txt
-    assert "2026-11-24" in txt and "2026-12-08" in txt and "2026-10-09" in txt and "2026-11-12" in txt
-    assert "day-window" in txt and "206 of 247" in txt and "11:53" in txt and "16:08" in txt
+    assert "day-window" in txt.lower() or "day window" in txt.lower()
+    # provenance numbers come from the fixture's own trial table (R_cohort_facts.csv), not from literals
+    facts = read(roots["plain"] / "R_phase_portraits" / "R_cohort_facts.csv").set_index("cohort")
+    trials, _ = make_layer()
+    for cohort in ("odor10sp", "sensitivity"):
+        g = trials[trials["cohort"] == cohort]
+        f = facts.loc[cohort]
+        assert f["date_first"] == g["date"].min() and f["date_last"] == g["date"].max()
+        assert f["n_flies_in_window"] == g["fly_id"].nunique()
+        assert f["date_first"] in txt and f["date_last"] in txt
+        assert f"{f['first_trial_start_min']}-{f['first_trial_start_max']}" in txt
+    s = facts.loc["sensitivity"]
+    assert s["n_flies_all_hours"] == s["n_flies_in_window"] + 1
+    assert f"{int(s['n_flies_in_window'])} of {int(s['n_flies_all_hours'])} flies" in txt
+    for stale in ("206 of 247", "2026-11-24", "11:53", "16:08"):
+        assert stale not in txt
+
+
+@pytest.mark.parametrize("fig_id", ["R1", "R3", "R3b", "R4", "R5", "R6"])
+def test_compared_companion_and_correlogram_panels_share_y_limits(roots, fig_id):   # Critic review round 2, item 1
+    inputs = figs.plot_inputs(roots["with3" if fig_id == "R3b" else "plain"])
+    # make the cells differ ten-fold so an autoscaled panel could not match by accident
+    z = inputs["z"]
+    z["x_median"] = np.array(z["x_median"], dtype=float)
+    z["x_median"][0] = z["x_median"][0] * 10
+    fig = figs.draw(fig_id, inputs)
+    try:
+        comp = [a for a in fig.axes if a.get_gid() == "companion"]
+        assert comp
+        for key in ("abdomen", "PER"):
+            lims = {tuple(np.round(a.get_ylim(), 9)) for a in comp if a.get_ylabel().startswith(key)}
+            assert len(lims) == 1, (key, lims)
+        xc = [a for a in fig.axes if a.get_gid() == "correlogram"]
+        if fig_id != "R6":
+            assert xc
+        assert len({tuple(np.round(a.get_ylim(), 9)) for a in xc}) <= 1
+    finally:
+        plt.close(fig)
+
+
+def test_r2_explains_its_markers_and_names_the_guarded_rows_in_the_zoom(roots):   # Critic review round 2, item 2
+    inputs = figs.plot_inputs(roots["plain"])
+    cells = inputs["cells"].copy()
+    pick = cells[cells["split"].isin(figs.ZOOM_SPLITS) & cells["powered"].astype(bool)].index[0]
+    cells.loc[pick, "sense"] = figs._GUARDED[0]
+    inputs["cells"] = cells
+    fig = figs.draw("R2", inputs)
+    try:
+        legs = [t.get_text() for lg in fig.legends for t in lg.get_texts()]
+        joined = " | ".join(legs)
+        for must in ("filled circle", "open circle", "open diamond", "grey band"):
+            assert must in joined
+        zoom = [a for a in fig.axes if a.get_gid() == "zoom"][0]
+        cells = inputs["cells"]
+        guarded = cells[cells["split"].isin(figs.ZOOM_SPLITS) & cells["powered"].astype(bool)
+                        & cells["sense"].isin(figs._GUARDED)]
+        notes = {t.get_text() for t in zoom.texts}
+        assert len(guarded) > 0
+        assert set(guarded["sense"]) <= notes
+    finally:
+        plt.close(fig)
+
+
+def test_git_commit_is_marked_dirty_when_the_tree_is_not_clean(tmp_path, monkeypatch):   # Critic review round 2, item 4
+    import subprocess
+    def git(*a):
+        subprocess.run(["git", "-C", str(tmp_path), "-c", "user.name=t", "-c", "user.email=t@t", *a],
+                       check=True, capture_output=True)
+    git("init", "-q")
+    (tmp_path / "f.txt").write_text("a")
+    git("add", "f.txt")
+    git("commit", "-q", "-m", "x")
+    monkeypatch.setattr(cli, "ROOT", tmp_path)
+    clean = cli._git_commit()
+    assert re.fullmatch(r"[0-9a-f]{40}", clean)
+    (tmp_path / "f.txt").write_text("b")
+    assert cli._git_commit() == clean + "-dirty"
+
+
+@pytest.mark.parametrize("fig_id", ["R2", "R4", "R5"])
+def test_within_fly_figures_say_the_ci_and_the_p_come_from_different_procedures(roots, fig_id):   # Critic r2, item 3
+    txt = figs.footer_text(fig_id, figs.plot_inputs(roots["plain"]))
+    assert "sign fixed" in txt and "recomputes" in txt and "can disagree" in txt and "Holm p is the test" in txt

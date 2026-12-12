@@ -162,7 +162,7 @@ def plot_inputs(root: Path) -> dict:
     labels = r.drop_duplicates("odor").set_index("odor")["odor_label"].to_dict()
     order = [o for o in cd.ODOR_LABELS if o in labels] + sorted(o for o in labels if o not in cd.ODOR_LABELS)
     return dict(cells=cells, primary=_read(out / "R_primary.csv"), tests=_read(out / "R_area_tests.csv"),
-                by_odor=_read(out / "R_area_by_odor.csv"), z=z, odor_label=labels, odor_order=order,
+                by_odor=_read(out / "R_area_by_odor.csv"), facts=_read(out / "R_cohort_facts.csv"), z=z, odor_label=labels, odor_order=order,
                 odor_notes=pp.odor_notes(r), out=out)
 
 
@@ -491,7 +491,34 @@ def _portrait_axes(ax, cid: str, xl, yl, *, first_col: bool = True) -> None:
     ax.xaxis.grid(True, color=st.GRID, lw=0.6)
 
 
-def draw_companion(ax, inputs: dict, cid: str, win, *, title: str | None = None, compact: bool = False):
+def _span(arrays: list, *, include_zero: bool = False) -> tuple[float, float]:
+    v = np.concatenate([np.asarray(a, dtype=float).ravel() for a in arrays] + ([np.zeros(1)] if include_zero else []))
+    v = v[np.isfinite(v)]
+    if not v.size:
+        return (-1.0, 1.0)
+    lo, hi = float(v.min()), float(v.max())
+    pad = (hi - lo) * 0.05 or 0.5
+    return lo - pad, hi + pad
+
+
+def shared_limits(inputs: dict, cids: list[str], win) -> dict:
+    """y-limits shared by every companion (abdomen, PER) and correlogram panel of one figure: compared panels
+    are drawn on the same scale (spec 18.5)."""
+    z = inputs["z"]
+    w = _window(inputs, win)
+    rows = [z["row"][c] for c in cids]
+    xc = []
+    for c, i in zip(cids, rows):
+        xc.append(z["xc_mean"][i])
+        if bool(inputs["cells"].loc[c, "powered"]):
+            xc += [z["xc_lo"][i], z["xc_hi"][i], z["xc_null_lo"][i], z["xc_null_hi"][i]]
+    return {"abd": _span([z["x_median"][i][w] for i in rows]),
+            "per": _span([z["y_mean"][i][w] for i in rows], include_zero=True),
+            "xc": _span(xc, include_zero=True)}
+
+
+def draw_companion(ax, inputs: dict, cid: str, win, *, title: str | None = None, compact: bool = False,
+                   lims: dict | None = None):
     z, cell = inputs["z"], inputs["cells"].loc[cid]
     i, w = z["row"][cid], _window(inputs, win)
     tw = st.twin_per_abdomen(ax, z["t"][w], z["x_median"][i][w], z["y_mean"][i][w],
@@ -501,8 +528,8 @@ def draw_companion(ax, inputs: dict, cid: str, win, *, title: str | None = None,
     tw.lines[0].set_gid("signal")
     st.shade_odor(ax, float(cell["odor_s"]))
     ax.set_xlim(*win)
-    for a in (ax, tw):                                   # headroom: the legend sits above both curves, never on them
-        lo, hi = a.get_ylim()
+    for a, key in ((ax, "abd"), (tw, "per")):            # headroom: the legend sits above both curves, never on them
+        lo, hi = lims[key] if lims else a.get_ylim()
         a.set_ylim(lo, hi + 0.34 * (hi - lo))
     ax.set_xlabel("time from odor onset (s)", fontsize=st.FONT_MIN)
     ax.set_gid("companion")
@@ -513,7 +540,7 @@ def draw_companion(ax, inputs: dict, cid: str, win, *, title: str | None = None,
 
 
 def draw_correlogram(ax, inputs: dict, cids: list[str], *, styles: list[str], overlay: bool,
-                     label: str) -> None:
+                     label: str, lims: dict | None = None) -> None:
     z, cells = inputs["z"], inputs["cells"]
     lags = z["xc_lags_s"]
     entries, handles = [], []
@@ -541,6 +568,8 @@ def draw_correlogram(ax, inputs: dict, cids: list[str], *, styles: list[str], ov
     ax.set_label(label)
     st.style_axes(ax)
     ax.set_xlim(lags.min(), lags.max())
+    if lims:
+        ax.set_ylim(*lims["xc"])
     ax.set_xlabel("lag (s); + = abdomen follows PER", fontsize=st.FONT_MIN)
     ax.set_ylabel("correlation r (trial-averaged;\nPER × deflection sign)", fontsize=st.FONT_MIN)
 
@@ -603,6 +632,26 @@ def _cohorts_shown(inputs: dict) -> list[str]:
     return [c for c in pp.R_COHORTS if inputs["cells"]["cohort"].eq(c).any()]
 
 
+WITHIN_NOTE = ("Within-fly contrasts (responders vs non-responders, onset tuck vs none): the CI is a fly bootstrap "
+               "with each level's PER sign fixed from the full data; the p is a within-fly permutation that recomputes "
+               "the deflection sign of every permuted group. The two can disagree (a CI that excludes 0 beside a "
+               "large p); the Holm p is the test, the CI describes the size.")
+
+
+def _provenance(inputs: dict) -> str:
+    """Recording dates, day-window counts and first-trial clock times, read from R_cohort_facts.csv."""
+    facts = inputs["facts"].set_index("cohort") if len(inputs["facts"]) else None
+    if facts is None:
+        return ""
+    shown = [c for c in _cohorts_shown(inputs) if c in facts.index]
+    dates = "; ".join(f"{pp.cohort_label(c)} {facts.loc[c, 'date_first']} to {facts.loc[c, 'date_last']}" for c in shown)
+    window = "; ".join(f"{pp.cohort_label(c)}: {int(facts.loc[c, 'n_flies_in_window'])} of "
+                       f"{int(facts.loc[c, 'n_flies_all_hours'])} flies, first trials start "
+                       f"{facts.loc[c, 'first_trial_start_min']}-{facts.loc[c, 'first_trial_start_max']}" for c in shown)
+    return (f"Recorded (day-window rows): {dates}, so date, starvation and rig are confounded. Day-window only "
+            f"(flies in the window of all flies recorded): {window}.")
+
+
 def footer_text(fig_id: str, inputs: dict, *, correlogram: bool = True) -> str:
     parts = ["Starved = IAA-Odor10sP trained + control, testing (no pre-test, so the pre-odor state is post-training); "
              "unstarved = Sensitivity three ways (pre-test, post-exposure test, both pooled). Pre-exposure (naive) "
@@ -610,14 +659,13 @@ def footer_text(fig_id: str, inputs: dict, *, correlogram: bool = True) -> str:
     notes = [f"{pp.cohort_label(c)}: {n}" for c, n in inputs["odor_notes"].items() if c in _cohorts_shown(inputs)]
     odor = ("Real odors both share, paraffin excluded (paraffin only in R6)" if fig_id != "R6"
             else "R6: one column per odor, in the fixed odor order, paraffin included")
-    parts.append(f"{odor}{'; ' + '; '.join(notes) if notes else ''}. Odor10sP flies were recorded 2026-11-24 to "
-                 "2026-12-08 and Sensitivity flies 2026-10-09 to 2026-11-12, so date, starvation and rig are confounded. "
-                 "Sensitivity is day-window only (first pre-test 09:40-16:20; 206 of 247 flies); Odor10sP flies span "
-                 "11:53-16:08. Odor order is fixed (IAA is Odor10sP trials 1 and 9; paraffin is the "
-                 "first Sensitivity pre-test and the last post-test).")
+    parts.append(f"{odor}{'; ' + '; '.join(notes) if notes else ''}. {_provenance(inputs)} Odor order is fixed "
+                 "(IAA is Odor10sP trials 1 and 9; paraffin is the first Sensitivity pre-test and the last post-test).")
     if fig_id in ("R4", "R5"):
         parts.append("PER response and onset tuck are defined from the PER itself; the test uses the lead shape "
                      "(normalized lead area), and raw areas are descriptive only.")
+    if fig_id in ("R2", "R4", "R5"):
+        parts.append(WITHIN_NOTE)
     if fig_id == "R5":
         parts.append("The tuck detector is unvalidated on Sensitivity videos.")
     if inputs["cells"]["cohort"].eq("3oct_july").any() and fig_id in ("R1", "R2", "R4", "R5", "R6", "R3b"):
@@ -688,6 +736,7 @@ def _draw_r1(inputs: dict):
         with_key=True, title="Do starved and unstarved flies trace different abdomen–PER paths in the first 10 s "
                              "of odor?", subtitle=SUB_PATH)
     xl, yl = _extent(inputs, cids, win)
+    lims = shared_limits(inputs, cids, win)
     for k, cid in enumerate(cids):
         c = inputs["cells"].loc[cid]
         ax = fig.add_subplot(gs[0, k])
@@ -698,9 +747,9 @@ def _draw_r1(inputs: dict):
         if bool(c["powered"]):
             ax.annotate(_box(c, 64), xy=(0, 0), xycoords="axes fraction", xytext=(0, -46),
                         textcoords="offset points", ha="left", va="top", fontsize=st.FONT_MIN, color=st.TEXT)
-        draw_companion(fig.add_subplot(gs[2, k]), inputs, cid, win)
+        draw_companion(fig.add_subplot(gs[2, k]), inputs, cid, win, lims=lims)
         cax = fig.add_subplot(gs[4, k])
-        draw_correlogram(cax, inputs, [cid], styles=["solid"], overlay=False, label=cid)
+        draw_correlogram(cax, inputs, [cid], styles=["solid"], overlay=False, label=cid, lims=lims)
     _key(fig, bot, fig_w)
     return fig
 
@@ -721,6 +770,7 @@ def _draw_overlay(fig_id: str, inputs: dict, title: str):
         fig_w, rows, ncols=len(arms), col_w=col_w, gap=gap, left=left, footer=footer_text(fig_id, inputs),
         with_key=True, title=title, subtitle=SUB_PATH)
     xl, yl = _extent(inputs, cids, win)
+    lims = shared_limits(inputs, cids, win)
     colors_note = fig_id in ("R3", "R3b")
     for k, arm in enumerate(arms):
         pair = _overlay_pair(fig_id, arm)
@@ -742,11 +792,11 @@ def _draw_overlay(fig_id: str, inputs: dict, title: str):
             ax.annotate(_wrap(tt, 62), xy=(0, 0), xycoords="axes fraction", xytext=(0, -92),
                         textcoords="offset points", ha="left", va="top", fontsize=st.FONT_MIN, color=st.TEXT)
         for r_, (cid, c) in zip((2, 4), zip(pair, cells)):
-            draw_companion(fig.add_subplot(gs[r_, k]), inputs, cid, win,
+            draw_companion(fig.add_subplot(gs[r_, k]), inputs, cid, win, lims=lims,
                            title=f"{pp.LEVEL_WORDS[c['level']]}: abdomen median and PER mean" +
                                  ("" if bool(c["powered"]) else " (underpowered)"))
         cax = fig.add_subplot(gs[6, k])
-        draw_correlogram(cax, inputs, list(pair), styles=["solid", "dashed"], overlay=True, label=arm)
+        draw_correlogram(cax, inputs, list(pair), styles=["solid", "dashed"], overlay=True, label=arm, lims=lims)
     _key(fig, bot, fig_w)
     return fig
 
@@ -794,6 +844,21 @@ def _pair_texts(inputs: dict) -> dict[str, list[str]]:
     return out
 
 
+def _r2_key(fig, y_frac: float) -> None:
+    """What the markers of the forest panels mean (Critic review round 2, item 2)."""
+    k = st.TEXT
+    handles = [Line2D([0], [0], color=k, lw=1.8, marker="o", ms=6, mfc=k, mec=k),
+               Line2D([0], [0], color=k, lw=1.8, marker="o", ms=6, mfc="white", mec=k),
+               Line2D([0], [0], color=st.TEXT2, lw=0, marker="D", ms=5, mfc="white", mec=st.TEXT2),
+               Patch(fc=st.GRID, ec="none")]
+    labels = ["filled circle: a lead is read (bar = 95 % fly-bootstrap CI)",
+              "open circle: guarded, no lead is read (the sense is written beside it)",
+              "open diamond: the pure-delay loop (filter-only control)",
+              "grey band: underpowered, not estimated"]
+    fig.legend(handles, labels, loc="lower left", bbox_to_anchor=(0.01, y_frac), ncol=2, frameon=False,
+               fontsize=st.FONT_MIN)
+
+
 def _draw_r2(inputs: dict):
     cells = inputs["cells"]
     order = list(R2_GROUPS)
@@ -817,13 +882,15 @@ def _draw_r2(inputs: dict):
     row_in = 0.27
     fig_w, fig_h = 34.0, total * row_in + 3.6
     fig = plt.figure(figsize=(fig_w, fig_h), facecolor="white")
-    top_in, bot_in = 0.055 * fig_h + 1.5, 1.3
+    foot = _wrap(footer_text("R2", inputs, correlogram=False), int(fig_w * 11))
+    foot_in = 0.2 * (foot.count("\n") + 1) + 0.2
+    top_in, bot_in = 0.055 * fig_h + 1.5, foot_in + 0.75
     gs = fig.add_gridspec(1, 4, width_ratios=[3.2, 3.4, 3.4, 8.2], wspace=0.05, left=9.2 / fig_w, right=0.995,
                           top=1 - top_in / fig_h, bottom=bot_in / fig_h)
     st.figure_header(fig, "Which moves first, the abdomen or the PER, in each cohort and split?", SUB_FOREST,
                      width=int(fig_w * 11))
-    foot = _wrap(footer_text("R2", inputs, correlogram=False), int(fig_w * 11))
     fig.text(0.01, 0.004, foot, ha="left", va="bottom", fontsize=st.FONT_MIN, color=st.TEXT2)
+    _r2_key(fig, foot_in / fig_h)
     axz = fig.add_subplot(gs[0, 0])
     axl = fig.add_subplot(gs[0, 1], sharey=axz)
     axr = fig.add_subplot(gs[0, 2], sharey=axz)
@@ -853,12 +920,12 @@ def _draw_r2(inputs: dict):
                 ax.plot([c[dl]], [yy], marker="D", ms=5, mfc="white", mec=st.TEXT2, ls="none", gid="forest",
                         zorder=4)
                 vals.append(c[dl])
-            if guarded and ax is axl:
+            if guarded and ax in (axz, axl):
                 ax.annotate(c["sense"], (c[hi], yy), xytext=(8, 0), textcoords="offset points", va="center",
                             fontsize=st.FONT_MIN, color=st.TEXT2)
         v = np.array([x for x in vals if np.isfinite(x)] + [0.0])
         span = float(v.max() - v.min()) or 1.0
-        pad = span * (0.45 if ax is not axr else 0.1)
+        pad = span * {axz: 1.1, axl: 0.45}.get(ax, 0.1)
         ax.set_xlim(float(v.min()) - span * 0.1, float(v.max()) + pad)
         ax.axvline(0, color=st.TEXT, lw=0.9, zorder=2)
         tr = ax.get_xaxis_transform()
@@ -908,6 +975,7 @@ def _draw_r6(inputs: dict):
         title="Does the abdomen–PER path depend on the odor?", subtitle=SUB_PATH)
     shown = [f"odor|{a}|all|{o}" for a in arms for o in odors if f"odor|{a}|all|{o}" in cells.index]
     xl, yl = _extent(inputs, shown, win)
+    lims = shared_limits(inputs, shown, win)
     for ri, arm in enumerate(arms):
         for ci, o in enumerate(odors):
             cid = f"odor|{arm}|all|{o}"
@@ -933,7 +1001,7 @@ def _draw_r6(inputs: dict):
                 ax.annotate(_box(c, 46, compact=True), xy=(0, 0), xycoords="axes fraction",
                             xytext=(0, -46), textcoords="offset points", ha="left", va="top",
                             fontsize=st.FONT_MIN, color=st.TEXT)
-            draw_companion(fig.add_subplot(gs[4 * ri + 2, ci]), inputs, cid, win)
+            draw_companion(fig.add_subplot(gs[4 * ri + 2, ci]), inputs, cid, win, lims=lims)
     _key(fig, bot, fig_w)
     return fig
 
@@ -1006,6 +1074,7 @@ def render_animation(inputs: dict, cell_ids: list[str], out_path, *, window=pp.W
         subtitle="Each column is one cohort cell; its title gives the PER deflection and n. Same axes in every "
                  "column.")
     xl, yl = _extent(inputs, cell_ids, win)
+    lims = shared_limits(inputs, cell_ids, win)
     clock = fig.text(0.99, 0.985, "", ha="right", va="top", fontsize=14, color=st.TEXT)
     paths_, dots, cursors = [], [], []
     for k, cid in enumerate(cell_ids):
@@ -1025,7 +1094,7 @@ def render_animation(inputs: dict, cell_ids: list[str], out_path, *, window=pp.W
         paths_.append((ln, z["x_median"][i][w], z["y_mean"][i][w]))
         dots.append(dt_)
         cx = fig.add_subplot(gs[2, k])
-        draw_companion(cx, inputs, cid, win)
+        draw_companion(cx, inputs, cid, win, lims=lims)
         cursors.append(cx.axvline(win[0], color=st.TEXT, lw=1.2, zorder=6))
     frames = list(range(0, len(t), max(int(step), 1)))
     writer = FFMpegWriter(fps=video_fps, codec="libx264", extra_args=["-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-pix_fmt", "yuv420p"])

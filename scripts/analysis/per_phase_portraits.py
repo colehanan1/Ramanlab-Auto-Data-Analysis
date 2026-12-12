@@ -151,11 +151,16 @@ def _json_default(o):
 
 
 def _git_commit() -> str:
+    """HEAD, with "-dirty" appended when the working tree has uncommitted changes (the run is then not
+    reproducible from the commit alone)."""
     try:
-        return subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True, text=True,
+        head = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True, text=True,
                               check=False).stdout.strip()
+        dirty = subprocess.run(["git", "-C", str(ROOT), "status", "--porcelain"],
+                               capture_output=True, text=True, check=False).stdout.strip()
     except OSError:
         return ""
+    return f"{head}-dirty" if head and dirty else head
 
 
 # --- build -------------------------------------------------------------------------------------------------
@@ -512,6 +517,7 @@ def cmd_analyze(a) -> int:
     _atomic_csv(out / "R_area_by_odor.csv", by_odor_df)
     _atomic_csv(out / "R_comparison.csv", comparison)
     _atomic_csv(out / "R_pool_counts.csv", pool)
+    _atomic_csv(out / "R_cohort_facts.csv", pp.cohort_facts(cd.load_trials(), cd.load_trials_all_hours()))
     n_powered = int(sum(bool(res["powered"]) for res in results))
     run_meta = dict(git_commit=_git_commit(), params=asdict(params), n_shuffle=int(build_meta["n_shuffle"]),
                     n_cells=len(cells), n_powered=n_powered, n_tests=len(contrasts), started=started,

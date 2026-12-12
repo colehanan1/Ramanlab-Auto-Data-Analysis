@@ -1,4 +1,5 @@
 """R: phase portraits (spec §15), module functions."""
+import re
 import warnings
 
 import numpy as np
@@ -487,3 +488,22 @@ def test_summarize_cell_reads_no_lead_without_a_per_direction_or_a_rising_abdome
         assert s["per_exc_lo"] < 0 < s["per_exc_hi"] and s["sense"] == "no consistent PER direction"
     else:                                                      # without the guard this reads "abdomen leads"
         assert s["abd_dir"] == -1 and s["per_dir"] == 1 and s["sense"] == "abdomen median falls: no lead read"
+
+
+def test_cohort_facts_come_from_the_trial_tables():          # Critic review round 2, item 5
+    day = trials_table()
+    day["date"] = np.where(day["cohort"] == "odor10sp", "2026-12-03", "2026-11-02")
+    day.loc[day.index[: len(day) // 2], "date"] = "2026-11-01"
+    day["start_hour"] = 12.0 + day["trial_pos"] / 100
+    day["in_window"] = True
+    allh = pd.concat([day, day[day["cohort"] == "sensitivity"].head(3).assign(
+        fly_id="extra/fly", in_window=False, start_hour=19.25)], ignore_index=True)
+    facts = pp.cohort_facts(day, allh).set_index("cohort")
+    assert list(pp.cohort_facts(day, allh).columns) == pp.COHORT_FACT_COLUMNS
+    s = facts.loc["sensitivity"]
+    m = day["cohort"].eq("sensitivity") & day["phase"].isin(["pretest", "testing"])
+    assert s["n_flies_in_window"] == day.loc[m, "fly_id"].nunique()
+    assert s["n_flies_all_hours"] == s["n_flies_in_window"] + 1
+    assert s["date_first"] <= s["date_last"] and s["date_first"] in set(day["date"])
+    assert re.fullmatch(r"\d\d:\d\d", s["first_trial_start_min"]) and s["first_trial_start_min"] <= s["first_trial_start_max"]
+    assert "oct" not in " ".join(facts.index)

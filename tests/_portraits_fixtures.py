@@ -78,6 +78,13 @@ def trials_table(*, n_flies=16, reps=2, with_3oct=False, n_flies_3oct=16, oct_fl
     df["trial_num"] = df.groupby(["fly_id", "phase"]).cumcount() + 1
     df["trial_pos"] = df.groupby("fly_id").cumcount() + 1
     df["trial_key"] = df["fly_id"] + "/" + df["phase"] + "_" + df["trial_num"].astype(str)
+    # recording date and clock time differ per cohort and fly, so the figures' provenance text can be checked
+    day0 = {"odor10sp": 4, "sensitivity": 14, "iaa_starve_series": 8, "3oct_july": 21}
+    fno = df["fly_number"].astype(int)
+    df["date"] = [f"2026-{12 if c == 'odor10sp' else 11 if c == 'sensitivity' else 10}-{day0[c] + n % 3:02d}"
+                  for c, n in zip(df["cohort"], fno)]
+    df["start_hour"] = 11.0 + 0.25 * fno + 0.01 * df["trial_pos"]
+    df["in_window"] = True
     df["responded"] = pd.array(df["trial_pos"] % 2 == 0, dtype="boolean")
     df["tuck_onset"] = pd.array(df["trial_pos"] % 3 == 0, dtype="boolean")
     na = df["fly_id"].isin(firsts) & (df["phase"] == "testing") & (df["trial_num"] == 1)
@@ -136,7 +143,18 @@ def install(mp, trials, traces, *, layer_dir):
         return {"keys": traces["keys"][idx], "t": traces["t"],
                 **{s: traces[s][idx] for s in (signals or ("per_eu", "abd_dist"))}}
 
+    def load_trials_all_hours(cohorts=None):
+        if trials is None:
+            raise FileNotFoundError(layer_dir / "coupling_trials.parquet")
+        out = trials[trials["cohort"] == "sensitivity"].head(5).copy()      # one out-of-window Sensitivity fly
+        out["fly_id"] = "Hex-Sensitivity-1-0.1/november_04_batch_9/fly99"
+        out["trial_key"] = out["fly_id"] + "/" + out["phase"] + "_" + out["trial_num"].astype(str)
+        out["in_window"] = False
+        out["start_hour"] = 18.5
+        return pd.concat([trials, out], ignore_index=True)
+
     mp.setattr(cd, "load_trials", load_trials)
+    mp.setattr(cd, "load_trials_all_hours", load_trials_all_hours)
     mp.setattr(cd, "load_traces", load_traces)
 
 

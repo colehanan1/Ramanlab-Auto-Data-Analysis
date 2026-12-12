@@ -553,6 +553,33 @@ def pool_counts(trials: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(rows, columns=POOL_COLUMNS)
 
 
+COHORT_FACT_COLUMNS = ["cohort", "date_first", "date_last", "first_trial_start_min", "first_trial_start_max",
+                       "n_flies_in_window", "n_flies_all_hours", "n_trials_in_window", "n_trials_all_hours"]
+
+
+def _hhmm(hours: float) -> str:
+    m = int(round(float(hours) * 60))
+    return f"{m // 60:02d}:{m % 60:02d}"
+
+
+def cohort_facts(day: pd.DataFrame, all_hours: pd.DataFrame) -> pd.DataFrame:
+    """Per cohort of the D1 pool, read from the trial tables (day-window rows and every-hour rows): recording
+    dates and first-trial clock times of the in-window flies, and fly and trial counts both ways."""
+    d, a = day[_pool_mask(day)], all_hours[_pool_mask(all_hours)]
+    rows = []
+    for cohort in R_COHORTS:
+        g, ga = d[d["cohort"] == cohort], a[a["cohort"] == cohort]
+        if not len(g):
+            continue
+        first = g.groupby("fly_id")["start_hour"].min()
+        dates = g["date"].astype(str)
+        rows.append(dict(cohort=cohort, date_first=dates.min(), date_last=dates.max(),
+                         first_trial_start_min=_hhmm(first.min()), first_trial_start_max=_hhmm(first.max()),
+                         n_flies_in_window=g["fly_id"].nunique(), n_flies_all_hours=ga["fly_id"].nunique(),
+                         n_trials_in_window=len(g), n_trials_all_hours=len(ga)))
+    return pd.DataFrame(rows, columns=COHORT_FACT_COLUMNS)
+
+
 def shared_odors(r: pd.DataFrame) -> list[str]:
     """Non-paraffin odors common to the Odor10sP and Sensitivity rows (3Oct never changes the set)."""
     def odors(c):
