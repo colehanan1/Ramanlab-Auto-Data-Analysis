@@ -269,7 +269,7 @@ def test_figures_state_n_and_label_axes_without_twins(figs):
 
 def test_underpowered_cells_are_grey_and_labelled(figs):
     hits = [t for t in figs["P5_primary_onset_vs_before.png"].findobj(Text) if "underpowered (n = " in t.get_text()]
-    assert hits and all(matplotlib.colors.same_color(t.get_color(), fig_style.NULL) for t in hits)
+    assert hits and all(matplotlib.colors.same_color(t.get_color(), fig_style.TEXT2) for t in hits)
 
 
 def test_group_colors_come_from_fig_style():
@@ -287,7 +287,7 @@ def test_figures_show_the_three_sensitivity_sets(figs):
     p3 = figs["P3_ethogram_onset.png"]
     titles = " ".join(" ".join(a.get_title(loc=loc).split()) for a in p3.axes for loc in ("left", "center", "right"))
     assert all(s in titles for s in cd.SENSITIVITY_SET_LABELS.values())          # a P3 panel per set, pooled too
-    for name in ("P3_ethogram_onset.png", "P8_usage_contrasts.png"):
+    for name in ("P8_usage_contrasts.png", "P9_contrast_by_odor.png"):
         assert "starved, after training vs unstarved, naive" in _texts(figs[name]), name
 
 
@@ -322,3 +322,141 @@ def test_p4_direct_labels_do_not_overlap(figs):
         for i, a in enumerate(boxes):
             for b in boxes[i + 1:]:
                 assert not (a.overlaps(b) and min(a.y1, b.y1) - max(a.y0, b.y0) > 1.0)
+
+
+# --- Analyses review round 2 -------------------------------------------------------------------
+@pytest.fixture(scope="module")
+def inputs(full_run):
+    root, _ = full_run
+    return cli.load_plot_inputs(root / "out", root / "data")
+
+
+def _without_3oct(inp):
+    out = dict(inp)
+    t = inp["trials"]
+    keep = (t["cohort"] != "3oct_july").to_numpy()
+    out["trials"] = t[keep].reset_index(drop=True)
+    out["labels"] = inp["labels"][keep]
+    for k, v in inp.items():
+        if isinstance(v, pd.DataFrame) and k != "trials":
+            m = pd.Series(False, index=v.index)
+            if "cohort" in v:
+                m |= v["cohort"].eq("3oct_july")
+            if "state" in v:
+                m |= v["state"].astype(str).str.contains("3Oct")
+            if "comparison" in v:
+                m |= v["comparison"].astype(str).str.contains("3oct")
+            out[k] = v[~m].reset_index(drop=True)
+    return out
+
+
+def _axes_titles(fig):
+    return " ".join(" ".join(a.get_title(loc=loc).split()) for a in fig.axes for loc in ("left", "center", "right"))
+
+
+def test_p5_panel_n_is_the_n_of_the_test(inputs):                          # item 1
+    inp = dict(inputs)
+    prim = inputs["P_primary_onset_vs_before"].copy()
+    prim["n_trials"] = prim["n_trials"] + 7000
+    prim["n_flies"] = prim["n_flies"] + 900
+    inp["P_primary_onset_vs_before"] = prim
+    fig = cli.FIGURES["P5_primary_onset_vs_before.png"](inp)
+    titles = " ".join(" ".join(a.get_title(loc="left").split()) for a in fig.axes)
+    for s, g in prim.groupby("state"):
+        n = f"{int(g['n_trials'].iloc[0])} trials"
+        assert n in titles, (s, n)
+    assert "whole-state" not in _texts(fig)
+
+
+def test_p8_p9_titles_give_n_for_every_sensitivity_set(inputs):            # item 2
+    con = inputs["P_usage_contrasts"]
+    d = con[(con["comparison"] == "odor10sp_vs_unstarved") & (con["odor"] == "all shared odors")
+            & (con["window"] == "before")]
+    for name in ("P8_usage_contrasts.png", "P9_contrast_by_odor.png"):
+        fig = cli.FIGURES[name](inputs)
+        titles = _axes_titles(fig)
+        for k in cd.SENSITIVITY_SETS:
+            if name.startswith("P9"):
+                dk = con[(con["comparison"] == "odor10sp_vs_unstarved") & (con["sensitivity_set"] == k)
+                         & (con["odor"] != "all shared odors") & (con["window"] == "before")]
+            else:
+                dk = d[d["sensitivity_set"] == k]
+            for nt in dk["n_trials_b"].unique():
+                assert f"{cli.SET_SHORT[k]} {int(nt)} (" in titles, (name, k, nt)
+
+
+def test_captions_name_only_what_is_plotted(inputs):                       # item 3
+    inp = _without_3oct(inputs)
+    for name in ("P3_ethogram_onset.png", "P4_usage_over_time.png", "P5_primary_onset_vs_before.png",
+                 "P7_transitions.png", "P8_usage_contrasts.png", "P9_contrast_by_odor.png",
+                 "P10_onset_shift_by_odor.png"):
+        txt = _texts(cli.FIGURES[name](inp))
+        assert "3Oct" not in txt and "July" not in txt, name
+        if name[:2] in ("P8", "P9"):
+            assert "starved, after training vs unstarved, naive" in txt, name
+        else:
+            assert "starved, after training vs unstarved, naive" not in txt, name
+            assert "pre = naive pre-test only" in txt, name
+    assert "3Oct July is shown" in _texts(cli.FIGURES["P5_primary_onset_vs_before.png"](inputs))
+
+
+def test_p3_one_band_per_motif_and_notes_clear_of_the_data(inputs):        # item 4
+    fig = cli.FIGURES["P3_ethogram_onset.png"](inputs)
+    fig.canvas.draw()
+    K = len(inputs["P_motifs"])
+    left = [a for a in fig.axes if a.get_visible() and a.has_data()][0]
+    lab = " ".join(t.get_text() for t in left.get_yticklabels())
+    for m in inputs["P_motifs"]["motif"]:
+        assert f"{int(m)} ·" in lab
+    for ax in [a for a in fig.axes if a.get_visible() and a.has_data()]:
+        assert len(ax.get_yticks()) == K
+        box = ax.get_window_extent()
+        for t in ax.texts:
+            if t.get_text().strip() in ("odor",) or "continues to 30 s" in t.get_text():
+                assert t.get_window_extent().y0 >= box.y1 - 1, t.get_text()
+    for t in fig.findobj(Text):
+        if t.get_text().strip() == "odor" or "continues to 30 s" in t.get_text():
+            for ax in [a for a in fig.axes if a.get_visible() and a.has_data()]:
+                bb = t.get_window_extent()
+                box = ax.get_window_extent()
+                assert not (bb.overlaps(box) and bb.y0 < box.y1 - 1), t.get_text()
+
+
+def test_p2_has_no_unkeyed_family_swatch(inputs):
+    fig = cli.FIGURES["P2_motif_profiles.png"](inputs)
+    assert "Swatch" not in _texts(fig)
+    assert not [p for a in fig.axes for p in a.patches if getattr(p, "get_width", lambda: 1)() == 0.05]
+
+
+def test_p9_has_before_window_and_wraps_odors(inputs):                     # item 5
+    fig = cli.FIGURES["P9_contrast_by_odor.png"](inputs)
+    assert "3 s before odor" in _axes_titles(fig)
+    assert fig.get_figwidth() <= 26
+    cols = {round(a.get_position().x0, 3) for a in fig.axes if a.get_visible() and a.has_data()}
+    assert len(cols) <= 4
+
+
+def test_p10_marks_holm_survivors_and_wraps(inputs):                       # items 6, 7
+    inp = dict(inputs)
+    bo = inputs["P_onset_vs_before_by_odor"].copy()
+    bo["p_holm"] = 0.5
+    i = bo.index[bo["stable"].astype(bool) & bo["diff"].notna()][0]
+    bo.loc[i, ["status", "diff_lo", "diff_hi", "p_holm"]] = ["ok", bo.loc[i, "diff"] - 0.01, bo.loc[i, "diff"] + 0.01, 0.0123]
+    inp["P_onset_vs_before_by_odor"] = bo
+    fig = cli.FIGURES["P10_onset_shift_by_odor.png"](inp)
+    txt = _texts(fig)
+    assert "0.012" in txt
+    assert "Holm within each family" in txt
+    for fam, g in bo.groupby("family"):
+        assert f"{fam} {len(g)} rows" in txt, fam
+    assert fig.get_figwidth() <= 26
+    cols = {round(a.get_position().x0, 3) for a in fig.axes if a.get_visible() and a.has_data()}
+    assert len(cols) <= 4
+
+
+def test_no_figure_text_uses_the_null_grey(inputs):                        # item 8
+    for name, fn in cli.FIGURES.items():
+        fig = fn.__wrapped__(inputs)
+        bad = {t.get_text() for t in fig.findobj(Text)
+               if t.get_text().strip() and to_hex(t.get_color()) == to_hex(fig_style.NULL)}
+        assert not bad, (name, sorted(bad)[:3])

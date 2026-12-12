@@ -748,14 +748,26 @@ INPUT_LABELS = {"per_eu": "PER extension", "per_speed": "PER speed", "abd_bend_r
 SET_SHORT = {"pre": "pre", "post": "post", "pooled": "pooled"}
 _SET_OFFSET = {"pre": -0.24, "post": 0.0, "pooled": 0.24}
 _STATE_TAG = {"odor10sp": "Odor10sP", "3oct_july": "3Oct July"}
-CAP_SENS = ("Sensitivity three ways (pre: starved, after training vs unstarved, naive; post: post-exposure test; "
-            "pooled: both phases of the same flies, so its rows repeat flies of the other two Sensitivity panels).")
+CAP_PRE = ("Sensitivity three ways (pre = naive pre-test only; post = post-exposure test; "
+           "pooled = both phases of the same flies, so its rows repeat flies of the other two Sensitivity panels).")
+CAP_CONTRAST = ("Sensitivity three ways (pre: starved, after training vs unstarved, naive; post: post-exposure test; "
+                "pooled: both phases of the same flies, so its rows repeat flies of the other two Sensitivity panels).")
 CAP_BEFORE = "Odor10sP's 3 s before odor come after training (no pre-test)."
 CAP_JULY = "3Oct July is shown beside the Nov-Dec flies: July, old glue vs Nov–Dec, new glue."
+CAP_SHADE = "Shaded = odor on; the Sensitivity odor continues to 30 s, the Odor10sP odor ends at 10 s."
 CAP_UNDER = "Underpowered = fewer than 8 flies or 20 trials: drawn grey, not tested."
 _RC = {"font.size": 10, "axes.titlesize": 10, "axes.labelsize": 10, "xtick.labelsize": 9, "ytick.labelsize": 9,
        "legend.fontsize": 9, "text.color": None, "axes.labelcolor": None, "xtick.labelcolor": None,
        "ytick.labelcolor": None, "axes.edgecolor": None}
+
+
+def _has_july(inp) -> bool:
+    """True when a 3Oct July state is present in the plotted trials (it is absent from the real build)."""
+    return bool((inp["trials"]["cohort"] == "3oct_july").any())
+
+
+def _caps(*parts) -> str:
+    return " ".join(p for p in parts if p)
 
 
 def _group_color(state: str) -> str:
@@ -796,7 +808,7 @@ def _ink(fig):
     from matplotlib.colors import to_hex
     from matplotlib.text import Text
     from per_analysis import fig_style
-    ok = {to_hex(c) for c in (fig_style.TEXT, fig_style.TEXT2, fig_style.NULL, "white")}
+    ok = {to_hex(c) for c in (fig_style.TEXT, fig_style.TEXT2, "white")}
     for ax in fig.axes:
         ax.tick_params(labelcolor=fig_style.TEXT, labelsize=fig_style.FONT_MIN)
     for t in fig.findobj(Text):
@@ -946,7 +958,6 @@ def fig_p1(inp):
 @_figure
 def fig_p2(inp):
     import textwrap
-    from matplotlib.patches import Rectangle
     from per_analysis import fig_style
     mt, prof = inp["P_motifs"], inp["P_motif_profiles"]
     K = len(mt)
@@ -956,8 +967,8 @@ def fig_p2(inp):
     n_txt = _n(t, t["fit"].to_numpy())
     fig = _fig(3.1 * nc + 1.2, 2.6 * nr + 3.4, "What each motif looks like: the median frame, in robust z-scores of the seven inputs",
                f"Bars = median robust z of each input over the motif's frames; whiskers = 25-75 % of frames; z = 0 is a "
-               f"typical frame (clipped at ±{motifs.CLIP_Z:g}). Fitted flies: {n_txt}. Swatch = motif family; "
-               "grey swatch = unstable.", None, top=0.86, bottom=0.07)
+               f"typical frame (clipped at ±{motifs.CLIP_Z:g}). Fitted flies: {n_txt}. "
+               "'(unstable)' = median bootstrap Jaccard < 0.75; motif numbers match P_motifs.csv.", None, top=0.86, bottom=0.07)
     gs = fig.add_gridspec(nr, nc, left=0.13, right=0.98, top=1 - 2.1 / (2.6 * nr + 3.4), bottom=fig._p_bottom + 0.03,
                           hspace=0.9, wspace=0.12)
     axes = [[fig.add_subplot(gs[i, j]) for j in range(nc)] for i in range(nr)]
@@ -986,10 +997,8 @@ def fig_p2(inp):
         ax.set_xlabel("robust z (0 = typical frame)")
         stable = bool(r["stable"])
         label = f"{int(r['motif'])} · {r['name']}" + ("" if stable else " (unstable)")
-        ax.add_patch(Rectangle((0.0, 1.06), 0.05, 0.1, transform=ax.transAxes, clip_on=False,
-                               fc=motifs.family_color(int(r["family"])) if stable else fig_style.NULL, ec="none"))
-        ax.text(0.07, 1.06, "\n".join(textwrap.wrap(label, 30)), transform=ax.transAxes, ha="left", va="bottom",
-                fontsize=fig_style.FONT_MIN, color=fig_style.TEXT if stable else fig_style.NULL)
+        ax.text(0.0, 1.06, "\n".join(textwrap.wrap(label, 30)), transform=ax.transAxes, ha="left", va="bottom",
+                fontsize=fig_style.FONT_MIN, color=fig_style.TEXT if stable else fig_style.TEXT2)
         fig_style.style_axes(ax)
     return fig
 
@@ -1023,21 +1032,19 @@ def _p3_rows(trials: pd.DataFrame, lab: np.ndarray, s: dict) -> np.ndarray:
 def fig_p3(inp):
     from matplotlib.colors import ListedColormap, to_rgba
     from per_analysis import fig_style
-    import matplotlib.pyplot as plt
     trials, lab, mt = inp["trials"], inp["labels"], inp["P_motifs"]
     sl = [s for s in _state_list(inp) if s["st"].cohort in ("odor10sp", "sensitivity")]
-    fams = sorted(mt["family"].astype(int).unique())
-    fam_name = mt.groupby("family")["family_name"].first()
-    fam_unstable = {f: not mt.loc[mt["family"] == f, "stable"].astype(bool).any() for f in fams}
-    NR, GAP = 16, 2.0
-    H = len(fams) * (NR + GAP)
-    fig = _fig(15, 3.2 + 0.28 * H * 0.5 + 3.2, "Which pattern is on, trial by trial: the seconds around odor onset in four states",
-               "Each band is one motif family; a dark frame carries a motif of that family, white = another family or unlabelled. "
-               "Rows are 8 flies (highest labelled share) × 2 trials per panel; dashed lines = odor on and off. "
-               f"Whole-state n in each panel title; all flies unflagged, no light trials. {_n(trials)} in P.",
-               CAP_SENS + " " + CAP_BEFORE, top=0.84, bottom=0.12)
+    mids = mt["motif"].astype(int).tolist()                  # one band per motif, never a family
+    mlab = _motif_labels(mt, 24)
+    NR, GAP = 16, 3.0
+    H = len(mids) * (NR + GAP)
+    fig = _fig(15, 4.6 + 2 * 0.042 * H, "Which pattern is on, trial by trial: the seconds around odor onset in four states",
+               "Each band is one motif; a dark frame carries that motif, white = another motif or unlabelled. "
+               "Rows are 8 flies (highest labelled share) × 2 trials per panel; dashed lines = odor on and off; "
+               f"all flies unflagged, no light trials; n of the whole state in each panel title. {_n(trials)} in P.",
+               _caps(CAP_PRE, CAP_BEFORE, CAP_SHADE), top=0.89, bottom=0.07)
     axes = fig.subplots(2, 2, sharex=True, sharey=True, gridspec_kw=dict(top=fig._p_top, bottom=fig._p_bottom,
-                                                                         hspace=0.38, wspace=0.08))
+                                                                         hspace=0.2, wspace=0.12, left=0.14))
     cmap = ListedColormap([to_rgba("white", 0.0), fig_style.TEXT])
     T = cd.T
     dt = 1.0 / cd.FPS
@@ -1049,13 +1056,12 @@ def fig_p3(inp):
         ax.set_title(f"{s['label']}\n{fig_style.n_text(s['n_trials'], s['n_flies'])} · {len(rows)} trials of {nfl} flies shown",
                      loc="left", fontsize=10)
         odor_s = float(cd.COHORTS[s["st"].cohort].odor_s)
-        _odor_shading(ax, odor_s, label=True, sens=s["st"].cohort == "sensitivity")
+        _odor_shading(ax, odor_s, label=False, sens=s["st"].cohort == "sensitivity")
         centers = []
-        for fi, f in enumerate(fams):
-            ids = mt.loc[mt["family"] == f, "motif"].astype(int).to_numpy()
+        for fi, m in enumerate(mids):
             M = np.zeros((NR, cd.N_FRAMES), float)
             if len(rows):
-                M[: len(rows)] = np.isin(lab[rows], ids)
+                M[: len(rows)] = lab[rows] == m
             y0 = fi * (NR + GAP)
             ax.imshow(M, cmap=cmap, vmin=0, vmax=1, aspect="auto", interpolation="nearest",
                       extent=(ext[0], ext[1], y0 + NR, y0), zorder=2)
@@ -1065,8 +1071,7 @@ def fig_p3(inp):
         ax.set_xlim(T[E], T[-E - 1])
         ax.set_ylim(H - GAP, 0)
         ax.set_yticks(centers)
-        ax.set_yticklabels(["\n".join(__import__("textwrap").wrap(f"{fam_name[f]}" + (" (unstable)" if fam_unstable[f] else ""), 22))
-                            for f in fams])
+        ax.set_yticklabels([mlab[m] for m in mids], fontsize=fig_style.FONT_MIN)
         ax.set_xlabel("time from odor onset (s)")
         fig_style.style_axes(ax)
         ax.yaxis.grid(False)
@@ -1104,7 +1109,7 @@ def fig_p4(inp):
                "Share of valid frames in the motif per 0.25 s bin, pooled over all trials of the state (never a mean of fly means); "
                "band = 95 % hierarchical bootstrap over flies (none for the pooled set); grey = underpowered (< 8 flies or < 20 trials). "
                f"n per state in the legend. {_n(inp['trials'])} in P.",
-               CAP_SENS + " " + CAP_BEFORE + " Sensitivity odor continues to 30 s; Odor10sP odor ends at 10 s.",
+               _caps(CAP_PRE, CAP_BEFORE, CAP_SHADE),
                top=0.85, bottom=0.27)
     axes = fig.subplots(nr, nc, sharex=True, sharey=True, squeeze=False,
                         gridspec_kw=dict(top=fig._p_top, bottom=fig._p_bottom, hspace=0.5, wspace=0.3,
@@ -1119,7 +1124,7 @@ def fig_p4(inp):
         m = int(r["motif"])
         stable = bool(r["stable"])
         ax.set_title(f"{m} · {r['name']}" + ("" if stable else " (unstable)"), loc="left", fontsize=10,
-                     color=fig_style.TEXT if stable else fig_style.NULL)
+                     color=fig_style.TEXT if stable else fig_style.TEXT2)
         ends = []
         _odor_shading(ax, 30.0, label=idx == 0, sens=False)
         ax.axvspan(10.0, 30.0, color=fig_style.ODOR_SHADE, alpha=0.45, lw=0, zorder=0)
@@ -1163,7 +1168,7 @@ def _is_under(status) -> bool:
     return isinstance(status, str) and status.startswith("underpowered")
 
 
-def _effect(ax, y, row, *, marker="o", color=None, ms=5):
+def _effect(ax, y, row, *, marker="o", color=None, ms=5, hollow=False):
     """One effect: diff with its interval, or a hollow grey marker when underpowered. Returns tested?"""
     from per_analysis import fig_style
     if row is None or not np.isfinite(row["diff"]):
@@ -1174,7 +1179,10 @@ def _effect(ax, y, row, *, marker="o", color=None, ms=5):
     col = color or fig_style.TEXT
     if np.isfinite(row["diff_lo"]):
         ax.plot([row["diff_lo"], row["diff_hi"]], [y, y], color=col, lw=1.3, solid_capstyle="butt")
-    ax.plot([row["diff"]], [y], marker=marker, ms=ms, color=col, ls="none")
+    if hollow:
+        ax.plot([row["diff"]], [y], marker=marker, ms=ms, mfc="white", mec=col, ls="none")
+    else:
+        ax.plot([row["diff"]], [y], marker=marker, ms=ms, color=col, ls="none")
     return True
 
 
@@ -1196,15 +1204,16 @@ def fig_p5(inp):
     from per_analysis import fig_style
     prim, mt = inp["P_primary_onset_vs_before"], inp["P_motifs"]
     sl = _state_list(inp)
+    july_on = _has_july(inp)
     stable_ids = [int(m) for m in mt.loc[mt["stable"].astype(bool), "motif"]]
     lab = _motif_labels(mt, 34)
     S = max(len(stable_ids), 1)
     hr = [S + 1.6] * len(sl)
     fig = _fig(15, 2.6 + 0.36 * sum(hr), "Primary: which stable motifs rise or fall in the first 3 s of odor, within fly?",
                "Change in the share of valid frames in the motif, first 3 s of odor minus the 3 s before (pooled trials); bars = 95 % hierarchical bootstrap "
-               f"over flies; p = fly-level sign flip. Holm within two families: starved (Odor10sP, {S} rows) and unstarved (the three Sensitivity sets, 3 × {S} rows, one Holm); "
-               f"3Oct July exploratory. n in each panel title.",
-               CAP_SENS + " " + CAP_BEFORE + " " + CAP_JULY + " " + CAP_UNDER, top=0.86, bottom=0.07)
+               f"over flies; p = fly-level sign flip. Holm within two families: starved (Odor10sP, {S} rows) and unstarved (the three Sensitivity sets, 3 × {S} rows, one Holm)"
+               + ("; 3Oct July exploratory" if july_on else "") + ". n of the test (trials with valid frames in both windows) in each panel title.",
+               _caps(CAP_PRE, CAP_BEFORE, CAP_JULY if july_on else "", CAP_UNDER), top=0.86, bottom=0.07)
     gs = fig.add_gridspec(len(sl), 1, height_ratios=hr, left=0.27, right=0.66, top=fig._p_top, bottom=fig._p_bottom + 0.04,
                           hspace=0.75)
     xlim = _xlim_from([prim], pad_right=0.0)
@@ -1214,8 +1223,12 @@ def fig_p5(inp):
         first = first or ax
         axes.append(ax)
         july = s["st"].cohort == "3oct_july"
-        ax.set_title(_state_title(s) + (" · exploratory" if july else ""), loc="left", fontsize=10, pad=15)
         d = prim[prim["state"] == s["label"]].set_index("motif")
+        ns = sorted({(int(a), int(b)) for a, b in zip(d["n_trials"], d["n_flies"])})
+        n_title = fig_style.n_text(*ns[0]) if len(ns) == 1 else "n differs by motif (printed per row)"
+        if not ns:
+            n_title = fig_style.n_text(s["n_trials"], s["n_flies"])
+        ax.set_title(f"{s['label']} · {n_title}" + (" · exploratory" if july else ""), loc="left", fontsize=10, pad=15)
         ax.axvline(0, color=fig_style.TEXT, lw=0.9)
         ax.text(0, 1.0, "no change", transform=ax.get_xaxis_transform(), ha="center", va="bottom",
                 fontsize=fig_style.FONT_MIN, color=fig_style.TEXT2)
@@ -1228,11 +1241,13 @@ def fig_p5(inp):
                 continue
             if tested:
                 txt = f"p = {_fmt_p(r['p'])}, Holm {_fmt_p(r['p_holm'])}" if not july else f"p = {_fmt_p(r['p'])} (exploratory)"
+                if len(ns) > 1:
+                    txt += f" · {int(r['n_trials'])} trials, {int(r['n_flies'])} flies"
                 ax.text(1.02, j, txt, transform=ax.get_yaxis_transform(), va="center", fontsize=fig_style.FONT_MIN,
                         color=fig_style.TEXT)
             else:
                 ax.text(1.02, j, r["status"], transform=ax.get_yaxis_transform(), va="center",
-                        fontsize=fig_style.FONT_MIN, color=fig_style.NULL)
+                        fontsize=fig_style.FONT_MIN, color=fig_style.TEXT2)
         ax.set_ylim(S - 0.4, -0.6)
         ax.set_yticks(range(len(stable_ids)))
         ax.set_yticklabels([lab[m] for m in stable_ids])
@@ -1377,12 +1392,13 @@ def fig_p7(inp):
     from per_analysis import fig_style
     tr, tt, mt = inp["P_transitions"], inp["P_transition_tests"], inp["P_motifs"]
     sl = _state_list(inp)
+    july_on = _has_july(inp)
     K = len(mt)
     fig = _fig(13.5, 3.0 * len(sl) + 3.2, "Do the transitions between motifs change when the odor arrives?",
                "P(next motif | current motif) in the 7.75 s before odor and the 7.75 s from odor onset, from the pooled transitions of each state; "
                "omnibus test = fly-level permutation of the total-variation distance. Holm across states within a family; Sensitivity sets in one family. "
                f"n per state in each row title. {_n(inp['trials'])} in P.",
-               CAP_SENS + " " + CAP_BEFORE + " " + CAP_JULY + " Motif numbers match P_motifs.csv.", top=0.88, bottom=0.07)
+               _caps(CAP_PRE, CAP_BEFORE, CAP_JULY if july_on else "", "Motif numbers match P_motifs.csv."), top=0.88, bottom=0.07)
     gs = fig.add_gridspec(len(sl), 5, width_ratios=[10, 10, 10, 0.6, 0.6], left=0.06, right=0.97, top=fig._p_top - 0.03,
                           bottom=fig._p_bottom + 0.03, hspace=0.95, wspace=0.35)
     cols = (("before", "P(next motif), before odor"), ("odor", "P(next motif), from odor onset"),
@@ -1462,7 +1478,7 @@ def _contrast_panel(ax, d: pd.DataFrame, mids, *, sets: bool, xlabel: str):
             txt = "" if res is None else (f"Holm {_fmt_p(r['p_holm'])}" if res else r["status"])
         if txt:
             ax.text(0.995, j, txt, transform=ax.get_yaxis_transform(), va="center", ha="right", fontsize=fig_style.FONT_MIN,
-                    color=fig_style.NULL if "underpowered" in txt else fig_style.TEXT, linespacing=0.9)
+                    color=fig_style.TEXT2 if "underpowered" in txt else fig_style.TEXT, linespacing=0.9)
     ax.set_ylim(len(mids) - 0.4, -0.6)
     ax.set_xlabel(xlabel)
     fig_style.style_axes(ax)
@@ -1474,6 +1490,25 @@ def _set_legend(fig, loc_y=0.075):
     hs = [Line2D([0], [0], marker=SET_STYLE[k]["marker"], color=fig_style.TEXT, ls="none", ms=5) for k in cd.SENSITIVITY_SETS]
     fig.legend(hs, [cd.SENSITIVITY_SET_LABELS[k] for k in cd.SENSITIVITY_SETS], loc="lower center",
                bbox_to_anchor=(0.5, loc_y), ncol=3, frameon=False, fontsize=fig_style.FONT_MIN)
+
+
+def _n_line(d: pd.DataFrame, key: str, sets: bool) -> str:
+    """n trials (flies) of every side/set a contrast panel plots, so no set's n is left out of the title."""
+    if d.empty:
+        return ""
+    r0 = d.iloc[0]
+    if sets:
+        a = "3Oct July" if key.startswith("3oct") else ("starved control" if "control_vs" in key else "starved")
+        parts = [f"{a} {int(r0['n_trials_a'])} ({int(r0['n_flies_a'])})"]
+        for k in cd.SENSITIVITY_SETS:
+            r = d[d["sensitivity_set"] == k]
+            if len(r):
+                parts.append(f"{SET_SHORT[k]} {int(r.iloc[0]['n_trials_b'])} ({int(r.iloc[0]['n_flies_b'])})")
+    else:
+        parts = [f"{str(r0['side_a']).split(', ')[-1]} {int(r0['n_trials_a'])} ({int(r0['n_flies_a'])})",
+                 f"{str(r0['side_b']).split(', ')[-1]} {int(r0['n_trials_b'])} ({int(r0['n_flies_b'])})"]
+    import textwrap
+    return "\n".join(textwrap.wrap("n trials (flies): " + " · ".join(parts), 50))
 
 
 P8_WINDOWS = (("before", "3 s before odor"), ("onset_0_3", "first 3 s of odor"), ("during_3_10", "3–10 s of odor"),
@@ -1500,18 +1535,20 @@ def fig_p8(inp):
     con, mt = inp["P_usage_contrasts"], inp["P_motifs"]
     pooled = con[con["odor"] == motif_usage.POOLED_ODORS]
     rows = _p8_rows(pooled)
+    july_rows = any(r[0].startswith("3oct") for r in rows)
     K = len(mt)
     lab = _motif_labels(mt, 30)
     mids = list(range(K))
     fig = _fig(22, 1.9 + 0.62 * K * len(rows) * 0.9 + 3.0, "Do starved and unstarved flies use the motifs differently? Contrasts by window",
                "Difference in the share of frames in each motif between the two sides, shared odors only, first 10 s of odor; all-odor rows use an odor-stratified "
                "statistic (per-odor differences averaged over the shared odors); bars = 95 % bootstrap over flies; Holm within each table. "
-               "Each panel: n per side in P_usage_contrasts.csv (trials, flies).",
-               CAP_SENS + " " + CAP_UNDER + " Date confound: all starved flies Dec, all unstarved Nov. " + CAP_JULY + " "
-               + "3Oct July trained vs control is a " + motif_usage.BATCH_NOTE + ", with its minimum detectable difference (MDD) in the row title.",
+               "Each panel title: n trials (flies) of every side and of each Sensitivity set; full n in P_usage_contrasts.csv.",
+               _caps(CAP_CONTRAST, CAP_UNDER, "Date confound: all starved flies Dec, all unstarved Nov.",
+                     (CAP_JULY + " 3Oct July trained vs control is a " + motif_usage.BATCH_NOTE
+                      + ", with its minimum detectable difference (MDD) in the panel title.") if july_rows else ""),
                top=0.88, bottom=0.12)
     gs = fig.add_gridspec(len(rows), 4, left=0.10, right=0.995, top=fig._p_top - 0.03, bottom=fig._p_bottom + 0.05,
-                          hspace=0.55, wspace=0.07)
+                          hspace=0.75, wspace=0.07)
     for i, (key, title, xl, sets) in enumerate(rows):
         dr = pooled[pooled["comparison"] == key]
         xlim = _xlim_from([dr[dr["window"].isin([w for w, _ in P8_WINDOWS])]], pad_right=1.1)
@@ -1527,13 +1564,16 @@ def fig_p8(inp):
             sub = ""
             if key.startswith("trained_vs_control · 3oct") and len(d) and np.isfinite(d["mdd"]).any():
                 sub = f" · MDD = {np.nanmin(d['mdd']):.3f}"
-            nn = ""
-            if len(d):
-                r0 = d.iloc[0]
-                nn = f" · {int(r0['n_trials_a'])}+{int(r0['n_trials_b'])} trials, {int(r0['n_flies_a'])}+{int(r0['n_flies_b'])} flies"
-            ax.set_title("\n".join(__import__("textwrap").wrap(title, 60)) + f"\n{wname}{sub}{nn}", loc="left", fontsize=9.5)
+            ax.set_title("\n".join(__import__("textwrap").wrap(title, 60)) + f"\n{wname}{sub}\n{_n_line(d, key, sets)}",
+                         loc="left", fontsize=9.5)
     _set_legend(fig, 0.065)
     return fig
+
+
+def _odor_grid(n_odors: int, ncol: int = 4) -> tuple[int, int]:
+    """(rows, columns) that wrap the shared odors into rows of at most ``ncol`` panels."""
+    nc = max(1, min(ncol, n_odors))
+    return int(np.ceil(max(n_odors, 1) / nc)), nc
 
 
 @_figure
@@ -1542,40 +1582,43 @@ def fig_p9(inp):
     con, mt, trials = inp["P_usage_contrasts"], inp["P_motifs"], inp["trials"]
     omap = trials.drop_duplicates("odor").set_index("odor")["odor_label"].to_dict()
     cmp_ = [c for c in ("odor10sp_vs_unstarved", "3oct_july_vs_unstarved") if (con["comparison"] == c).any()]
-    wins = (("onset_0_3", "first 3 s of odor"), ("shift_onset_minus_before", "shift: onset − before"))
+    wins = (("before", "3 s before odor"), ("onset_0_3", "first 3 s of odor"),
+            ("shift_onset_minus_before", "shift: onset − before"))
     sub = con[(con["comparison"].isin(cmp_)) & (con["odor"] != motif_usage.POOLED_ODORS) & (con["window"].isin([w for w, _ in wins]))]
     odors = sorted(sub["odor"].unique(), key=lambda o: (omap.get(o, o), o))
+    nor, nc = _odor_grid(len(odors))
     K = len(mt)
-    lab = _motif_labels(mt, 30)
+    lab = _motif_labels(mt, 52)
     mids = list(range(K))
     rows = [(c, w, wn) for c in cmp_ for w, wn in wins]
-    fig = _fig(5.4 * max(len(odors), 1) + 3.0, 0.5 * K * len(rows) + 4.0, "Is the difference between starved and unstarved flies the same for every shared odor?",
-               "Difference in the share of frames in each motif, by shared odor (one column each), unstarved − starved; bars = 95 % bootstrap over flies; "
-               "Holm within the table; underpowered cells grey. n per cell in P_usage_contrasts.csv (trials, flies). "
-               "3Oct July flies appear against the same three Sensitivity sets.",
-               CAP_SENS + " " + CAP_UNDER + " Trained vs control by odor is in P_usage_contrasts.csv only; its 3Oct rows are a "
-               + motif_usage.BATCH_NOTE + ". " + CAP_JULY, top=0.88, bottom=0.12)
-    gs = fig.add_gridspec(len(rows), max(len(odors), 1), left=0.14, right=0.99, top=fig._p_top - 0.02, bottom=fig._p_bottom + 0.05,
-                          hspace=0.55, wspace=0.08)
+    july_on = any(c.startswith("3oct") for c in cmp_)
+    nrow = len(rows) * nor
+    fig = _fig(5.4 * nc + 3.0, 0.5 * K * nrow + 4.0, "Is the difference between starved and unstarved flies the same for every shared odor?",
+               "Difference in the share of frames in each motif, by shared odor (one panel each), unstarved − starved; windows: 3 s before odor, first 3 s of odor and "
+               "their shift; bars = 95 % bootstrap over flies; Holm within the table; underpowered cells grey. Each panel title: n trials (flies) of every side and Sensitivity set."
+               + (" 3Oct July flies appear against the same three Sensitivity sets." if july_on else ""),
+               _caps(CAP_CONTRAST, CAP_UNDER, "Trained vs control by odor is in P_usage_contrasts.csv only"
+                     + ("; its 3Oct rows are a " + motif_usage.BATCH_NOTE + "." if july_on else "."),
+                     CAP_JULY if july_on else ""), top=0.9, bottom=0.1)
+    gs = fig.add_gridspec(nrow, nc, left=0.185, right=0.99, top=fig._p_top - 0.02, bottom=fig._p_bottom + 0.04,
+                          hspace=0.95, wspace=0.08)
     xlim = _xlim_from([sub], pad_right=1.1)
     for i, (c, w, wn) in enumerate(rows):
-        for j, o in enumerate(odors):
+        for q, o in enumerate(odors):
+            ri, j = i * nor + q // nc, q % nc
             d = sub[(sub["comparison"] == c) & (sub["window"] == w) & (sub["odor"] == o)]
-            ax = fig.add_subplot(gs[i, j])
             if d.empty:
-                ax.set_visible(False)
                 continue
+            ax = fig.add_subplot(gs[ri, j])
             _contrast_panel(ax, d, mids, sets=True, xlabel="difference in share of frames (unstarved − starved)")
             ax.set_xlim(*xlim)
             ax.set_yticks(mids)
             ax.set_yticklabels([lab[m] for m in mids] if j == 0 else [])
             if j > 0:
                 ax.tick_params(labelleft=False)
-            r0 = d.iloc[0]
             ax.set_title(f"{omap.get(o, o)} · {'Odor10sP' if c.startswith('odor10') else '3Oct July'} · {wn}\n"
-                         f"{int(r0['n_trials_a'])}+{int(r0['n_trials_b'])} trials, {int(r0['n_flies_a'])}+{int(r0['n_flies_b'])} flies",
-                         loc="left", fontsize=9.5)
-    _set_legend(fig, 0.065)
+                         + _n_line(d, c, True), loc="left", fontsize=9.5)
+    _set_legend(fig, 0.04)
     return fig
 
 
@@ -1590,37 +1633,53 @@ def fig_p10(inp):
     lab = _motif_labels(mt, 30)
     S = max(len(stable_ids), 1)
     sl = _state_list(inp)
-    fig = _fig(5.0 * max(len(odors), 1) + 3.0, 0.62 * S + 5.0, "Exploratory: does the onset shift look the same for every odor?",
-               "Change in the share of frames in each stable motif, first 3 s of odor minus the 3 s before, per odor (one panel each); bars = 95 % bootstrap over flies; "
-               "no confirmatory test (the primary test is P5); grey hollow markers = underpowered. "
-               "n per state in the legend (all odors); per-odor n in P_onset_vs_before_by_odor.csv.",
-               CAP_SENS + " " + CAP_BEFORE + " " + CAP_JULY + " " + CAP_UNDER, top=0.84, bottom=0.18)
-    axes = fig.subplots(1, max(len(odors), 1), sharex=True, sharey=True, squeeze=False,
-                        gridspec_kw=dict(top=fig._p_top, bottom=fig._p_bottom + 0.06, wspace=0.06, left=0.18, right=0.99))[0]
-    xlim = _xlim_from([bo], pad_right=0.0)
-    for ax, o in zip(axes, odors):
+    nor, nc = _odor_grid(len(odors))
+    fam_n = bo.groupby("family").size()
+    fams = ", ".join(f"{f} {int(n)} rows" for f, n in fam_n.items())
+    fig = _fig(5.0 * nc + 3.0, (1.0 * S + 1.5) * nor + 4.2, "Exploratory: does the onset shift look the same for every odor?",
+               "Change in the share of frames per stable motif, first 3 s of odor minus 3 s before, per odor; bars = 95 % bootstrap over flies; fly-level sign flip per row. "
+               "Holm within each family, not across the table (" + fams + "; the three Sensitivity sets share one family). "
+               "Filled + number = Holm p < 0.05; open = not significant after Holm; grey open = underpowered. No interaction test (primary test: P5).",
+               _caps(CAP_PRE, CAP_BEFORE, CAP_JULY if _has_july(inp) else "", CAP_UNDER,
+                     "Legend n = whole state, all odors; per-odor n in P_onset_vs_before_by_odor.csv."), top=0.86, bottom=0.14)
+    axes = fig.subplots(nor, nc, sharex=True, sharey=True, squeeze=False,
+                        gridspec_kw=dict(top=fig._p_top, bottom=fig._p_bottom + 0.06, wspace=0.08, hspace=0.5,
+                                         left=0.16, right=0.99)).ravel()
+    xlim = _xlim_from([bo], pad_right=0.35)
+    for q, (ax, o) in enumerate(zip(axes, odors)):
         ax.axvline(0, color=fig_style.TEXT, lw=0.9)
         ax.text(0, 1.0, "no change", transform=ax.get_xaxis_transform(), ha="center", va="bottom",
                 fontsize=fig_style.FONT_MIN, color=fig_style.TEXT2)
         for s in sl:
             d = bo[(bo["odor"] == o) & (bo["state"] == s["label"])].set_index("motif")
             k = _set_of(s["label"])
-            off = _SET_OFFSET[k] if k else {"odor10sp": -0.3, "3oct_july": 0.3}.get(s["st"].cohort, 0.0)
+            off = float(np.linspace(-0.33, 0.33, len(sl))[sl.index(s)]) if len(sl) > 1 else 0.0   # evenly spaced: labels never touch
             col = _group_color(s["label"])
             mk = SET_STYLE[k]["marker"] if k else "o"
             for j, m in enumerate(stable_ids):
-                if m in d.index:
-                    _effect(ax, j + off, d.loc[m], marker=mk, color=col, ms=5)
+                if m not in d.index:
+                    continue
+                r = d.loc[m]
+                surv = bool(np.isfinite(r["p_holm"]) and r["p_holm"] < 0.05) and not _is_under(r["status"])
+                tested = _effect(ax, j + off, r, marker=mk, color=col, ms=5, hollow=not surv)
+                if tested and surv:
+                    ax.annotate(_fmt_p(r["p_holm"]), (r["diff_hi"] if np.isfinite(r["diff_hi"]) else r["diff"], j + off),
+                                xytext=(4, 0), textcoords="offset points", va="center", ha="left",
+                                fontsize=fig_style.FONT_MIN, color=fig_style.TEXT)
         ax.set_ylim(S - 0.4, -0.6)
         ax.set_yticks(range(len(stable_ids)))
-        ax.set_yticklabels([lab[m] for m in stable_ids])
+        ax.set_yticklabels([lab[m] for m in stable_ids] if q % nc == 0 else [])
+        if q % nc:
+            ax.tick_params(labelleft=False)
         ax.set_xlim(*xlim)
         ax.set_xlabel("change in share of frames, first 3 s of odor − 3 s before")
         ax.set_title(str(omap.get(o, o)), loc="left", fontsize=10, pad=14)
         fig_style.style_axes(ax)
+    for ax in axes[len(odors):]:
+        ax.set_visible(False)
     hs = [Line2D([0], [0], marker=(SET_STYLE[_set_of(s["label"])]["marker"] if _set_of(s["label"]) else "o"),
                  color=_group_color(s["label"]), ls="none", ms=6) for s in sl]
-    fig.legend(hs, [_state_title(s) for s in sl], loc="lower center", bbox_to_anchor=(0.5, 0.085), ncol=2, frameon=False,
+    fig.legend(hs, [_state_title(s) for s in sl], loc="lower center", bbox_to_anchor=(0.5, 0.075), ncol=2, frameon=False,
                fontsize=fig_style.FONT_MIN)
     return fig
 
