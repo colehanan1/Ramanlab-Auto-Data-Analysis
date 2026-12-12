@@ -896,30 +896,44 @@ def _legend_handles(items):
 
 
 def _tested_estimate(r, prim_row=None):
-    """(bar value, interval low, interval high) of a Q_decoders row: the balanced accuracy on the fold repeats the
-    null was scored on (`ba_perm_folds`, 1 repeat in a --perm-repeats 1 run), so a bar is always compared with the
-    null it was tested against. The position-preserving row takes Q_primary's estimate and interval."""
+    """(bar, dot, whisker low, whisker high) of a Q_decoders row. The bar is the balanced accuracy on the fold
+    repeats the null was scored on (`ba_perm_folds`, 1 repeat in a --perm-repeats 1 run), so a bar is always compared
+    with the null it was tested against. The whisker is the 95 % fly bootstrap of `ba`, the accuracy over all fold
+    repeats, and the dot marks that `ba`: a whisker is never drawn as the interval of a bar it does not belong to.
+    The position-preserving row takes Q_primary's estimate and interval, so its bar, dot and whisker are one
+    estimate."""
     if prim_row is not None:
-        return float(prim_row["estimate"]), float(prim_row["ci_lo"]), float(prim_row["ci_hi"])
+        e = float(prim_row["estimate"])
+        return e, e, float(prim_row["ci_lo"]), float(prim_row["ci_hi"])
     t = r["ba_perm_folds"] if np.isfinite(r["null_lo"]) and np.isfinite(r["ba_perm_folds"]) else r["ba"]
-    return float(t), float(r["ba_lo"]), float(r["ba_hi"])
+    return float(t), float(r["ba"]), float(r["ba_lo"]), float(r["ba_hi"])
+
+
+def _fly_repeats(dec: pd.DataFrame) -> int:
+    """Number of fly-grouped fold repeats, from Q_decoders.csv's `folds` ("fly-grouped 5×R")."""
+    f = dec.loc[dec["folds"].astype(str).str.startswith("fly-grouped"), "folds"]
+    return int(str(f.iloc[0]).rsplit("×", 1)[1]) if len(f) else 0
+
+
+Q1_ROWS = tuple(                                # Q1's rows, top to bottom: (variant, label, family, style)
+    [row for fam in ("per", "abdomen", "both") for row in (
+        (FAMILY_VARIANT[fam], f"{FAMILY_NAME[fam]}, odor window −2..+10 s" + (" ★" if fam == "both" else ""),
+         fam, "window"),
+        (f"pre_{fam}_logistic", f"{FAMILY_NAME[fam]}, pre-odor −10..0 s", fam, "pre"))]
+    + [("both_binned_logistic_batchcv", "PER + abdomen, odor window, batches held out", "both", "batch_window"),
+       ("pre_both_logistic_batchcv", "PER + abdomen, pre-odor, batches held out", "both", "batch_pre"),
+       ("position_logistic", "trial position, session (control)", None, "control"),
+       ("position_protocol_logistic", "trial position, protocol (control)", None, "control"),
+       ("batch_logistic", "batch (control)", None, "control"),
+       ("batch_position_logistic", "batch × trial (leak ceiling, control)", None, "control"),
+       (POSITION_NULL, "PER + abdomen vs batch-consistent position-preserving null", "both", "posnull")])
 
 
 def fig_accuracy(dec: pd.DataFrame, prim: pd.DataFrame):
     """Q1: balanced accuracy of every decoder, one panel per Sensitivity set."""
-    rows = []                                   # (variant, label, family, style)
-    for fam in ("per", "abdomen", "both"):
-        rows.append((FAMILY_VARIANT[fam], f"{FAMILY_NAME[fam]}, odor window −2..+10 s" + (" ★" if fam == "both" else ""),
-                     fam, "window"))
-        rows.append((f"pre_{fam}_logistic", f"{FAMILY_NAME[fam]}, pre-odor −10..0 s", fam, "pre"))
-    rows += [("both_binned_logistic_batchcv", "PER + abdomen, odor window, batches held out", "both", "batch_window"),
-             ("pre_both_logistic_batchcv", "PER + abdomen, pre-odor, batches held out", "both", "batch_pre"),
-             ("position_logistic", "trial position, session (control)", None, "control"),
-             ("position_protocol_logistic", "trial position, protocol (control)", None, "control"),
-             ("batch_logistic", "batch (control)", None, "control"),
-             ("batch_position_logistic", "batch × trial (leak ceiling, control)", None, "control"),
-             (POSITION_NULL, "PER + abdomen vs batch-consistent position-preserving null", "both", "posnull")]
+    rows = Q1_ROWS
     ns = _set_n(prim)
+    R = _fly_repeats(dec)
     fig, axes = plt.subplots(1, len(SETS), figsize=(24, 9.5), sharex=True, sharey=True)
     y = np.arange(len(rows))[::-1]
     for ax, s in zip(axes, SETS):
@@ -928,8 +942,8 @@ def fig_accuracy(dec: pd.DataFrame, prim: pd.DataFrame):
             r = _row(d, variant=variant)
             if r is None:
                 continue
-            tested, lo, hi = _tested_estimate(r, _row(prim, sensitivity_set=s, key="beyond_position")
-                                              if variant == POSITION_NULL else None)
+            tested, dot, lo, hi = _tested_estimate(r, _row(prim, sensitivity_set=s, key="beyond_position")
+                                                   if variant == POSITION_NULL else None)
             col = FAMILY_COLOR.get(fam, st.TEXT2)
             if np.isfinite(r["null_lo"]):
                 ax.barh(yy, r["null_hi"] - r["null_lo"], left=r["null_lo"], height=0.86, color=st.NULL, alpha=0.45,
@@ -943,6 +957,7 @@ def fig_accuracy(dec: pd.DataFrame, prim: pd.DataFrame):
             else:
                 ax.barh(yy, tested, facecolor="white", edgecolor=st.TEXT2, **kw)
             ax.plot([lo, hi], [yy, yy], color=st.TEXT, lw=1.2, zorder=3, marker="|", ms=7)
+            ax.plot([dot], [yy], "o", color=st.TEXT, ms=4.5, zorder=4)          # the estimate the whisker belongs to
             ax.text(max(hi, r["null_hi"] if np.isfinite(r["null_hi"]) else 0) + 0.008, yy, f"{tested:.3f}",
                     va="center", fontsize=9, color=st.TEXT)
         ax.axvline(1 / 8, color=st.TEXT2, lw=1, ls=":", zorder=1)
@@ -964,16 +979,18 @@ def fig_accuracy(dec: pd.DataFrame, prim: pd.DataFrame):
         ("patch", NULL_NAME + " behind each bar", dict(facecolor=st.NULL, alpha=0.45)),
         ("patch", "hatched band = batch-consistent position-preserving null", dict(facecolor=st.NULL, alpha=0.45, hatch="////")),
         ("line", "chance (1/8)", dict(color=st.TEXT2, ls=":")),
-        ("line", "95 % fly bootstrap", dict(color=st.TEXT, marker="|")),
+        ("line", f"whisker = 95 % fly bootstrap of the {R}-repeat BA (dot);\nbar = BA on the repeat(s) its null was "
+                 "scored on", dict(color=st.TEXT, marker="o", ms=4.5)),
         ("line", "★ = primary decoder (Q_primary.csv)", dict(color=st.TEXT, marker="*", ls="", ms=11))])
     fig.legend(handles=leg, loc="lower center", ncol=5, frameon=False, fontsize=9, bbox_to_anchor=(0.5, 0.045))
     fig.subplots_adjust(left=0.2, right=0.985, top=0.76, bottom=0.2, wspace=0.05)
     _header(fig, q1_title(prim),
-            "Balanced accuracy of a multinomial logistic decoder, 5-fold fly-grouped cross-validation (whole "
-            "batches held out where marked). Each bar is the accuracy on the fold repeats its null was scored on; whiskers = 95 % "
-            "fly bootstrap; bands = " + NULL_NAME + ". Panels: Odor10sP "
-            "testing + Sensitivity pre-test / post-test / both (D1). Primary family: Q_primary.csv, 18 rows, Holm.",
-            ORDER_CAPTION)
+            f"Balanced accuracy (BA) of a multinomial logistic decoder, 5-fold fly-grouped cross-validation × {R} repeats "
+            f"(whole batches held out where marked: 1 repeat, so dot = bar). Whisker = 95 % fly bootstrap of the {R}-repeat "
+            f"BA (dot); bar = BA on the repeat(s) its null was scored on (value printed); position-preserving row: bar, dot "
+            f"and whisker are Q_primary.csv's estimate and interval. Bands = {NULL_NAME}.",
+            ORDER_CAPTION + " Panels: Odor10sP testing + Sensitivity pre-test / post-test / both (D1). Primary family: "
+            "Q_primary.csv, 18 rows, Holm.")
     return fig
 
 
@@ -1097,26 +1114,35 @@ def fig_confusion(conf: pd.DataFrame, prim: pd.DataFrame):
     return fig
 
 
+def _highest_null(rec: pd.DataFrame) -> str:
+    """Q4's subtitle note: the decoder family and odor with the highest per-odor null (its 97.5 % limit)."""
+    ok = rec[np.isfinite(rec["null_hi"])]
+    if not len(ok):
+        return ""
+    h = ok.loc[ok["null_hi"].idxmax()]
+    return f" (highest: {FAMILY_NAME[h['family']]} · {h['odor_label']}, up to {h['null_hi']:.2f})"
+
+
 def fig_recall(rec: pd.DataFrame, prim: pd.DataFrame):
-    """Q4: per-odor recall by family; Holm stars on the combined decoder."""
+    """Q4: per-odor recall by family, each point on its own decoder's null box; Holm stars on the combined decoder."""
     odors = list(dict.fromkeys(rec["odor"]))
     ns = _set_n(prim)
     fig, axes = plt.subplots(len(SETS), 1, figsize=(18, 17), sharex=True, sharey=True)
     off = {"per": -0.25, "abdomen": 0.0, "both": 0.25}
+    half = 0.1                                          # half-width of a decoder's own null box (points 0.25 apart)
     for ax, s in zip(axes, SETS):
         for k, o in enumerate(odors):
-            b = _row(rec, sensitivity_set=s, family="both", odor=o)
-            if b is not None and np.isfinite(b["null_lo"]):
-                ax.fill_between([k - 0.4, k + 0.4], [b["null_lo"]] * 2, [b["null_hi"]] * 2, color=st.NULL, alpha=0.3,
-                                lw=0, zorder=0)
-                ax.plot([k - 0.4, k + 0.4], [b["null_lo"]] * 2, color=st.NULL, lw=1.2, zorder=1)
-                ax.plot([k - 0.4, k + 0.4], [b["null_hi"]] * 2, color=st.NULL, lw=1.2, zorder=1)
             for fam in ("per", "abdomen", "both"):
                 r = _row(rec, sensitivity_set=s, family=fam, odor=o)
                 if r is None:
                     continue
                 col, under = FAMILY_COLOR[fam], bool(r["underpowered"])
                 x = k + off[fam]
+                if np.isfinite(r["null_lo"]):           # each family has its own null: a biased decoder's sits higher
+                    ax.fill_between([x - half, x + half], [r["null_lo"]] * 2, [r["null_hi"]] * 2, color=st.NULL,
+                                    alpha=0.3, lw=0, zorder=0)
+                    for v in (r["null_lo"], r["null_hi"]):
+                        ax.plot([x - half, x + half], [v, v], color=st.NULL, lw=1.2, zorder=1)
                 if not under:
                     ax.errorbar(x, r["recall"], yerr=[[r["recall"] - r["ci_lo"]], [r["ci_hi"] - r["recall"]]], color=col,
                                 lw=1.4, capsize=2.5, zorder=2)
@@ -1139,16 +1165,17 @@ def fig_recall(rec: pd.DataFrame, prim: pd.DataFrame):
         ("line", "PER only", dict(color=st.PER, marker="o", ls="")),
         ("line", "abdomen only", dict(color=st.ABD, marker="s", ls="")),
         ("line", "PER + abdomen", dict(color=st.BOTH, marker="D", ls="")),
-        ("patch", NULL_NAME + " of the PER + abdomen decoder", dict(facecolor=st.NULL, alpha=0.3)),
+        ("patch", "grey box = each decoder's own " + NULL_NAME, dict(facecolor=st.NULL, alpha=0.3)),
         ("line", "chance (1/8)", dict(color=st.TEXT2, ls=":")),
         ("line", "hollow = underpowered (< 8 flies or < 20 trials), no p", dict(color=st.NULL, marker="o", mfc="white", ls=""))])
     fig.legend(handles=leg, loc="lower center", ncol=3, frameon=False, fontsize=9, bbox_to_anchor=(0.5, 0.035))
     fig.subplots_adjust(left=0.07, right=0.98, top=0.84, bottom=0.15, hspace=0.45)
     _header(fig, "How well each odor is recognised, by what the decoder sees",
-            "Recall per odor with 95 % fly-bootstrap whiskers. Stars: Holm-corrected permutation p of the PER + abdomen decoder "
-            "vs its per-odor within-fly null (* < 0.05, ** < 0.01, *** < 0.001); family = that decoder's odor × set rows "
-            "(Q_per_odor_recall.csv, one family per decoder family). Panels: Odor10sP testing + Sensitivity (D1).",
-            ORDER_CAPTION)
+            "Recall per odor, 95 % fly-bootstrap whiskers. Each point sits on its own decoder's grey null box: a decoder "
+            "that predicts an odor more often than it occurs has a higher null for it" + _highest_null(rec) + ". Stars: "
+            "Holm p of the PER + abdomen decoder vs its within-fly null (* < 0.05, ** < 0.01, *** < 0.001), one family "
+            "per decoder (Q_per_odor_recall.csv).",
+            ORDER_CAPTION + " Panels: Odor10sP testing + Sensitivity (D1).")
     return fig
 
 

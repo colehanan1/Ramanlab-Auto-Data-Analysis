@@ -990,3 +990,92 @@ def test_q6_only_the_combined_curve_has_a_band_and_the_odor_window_is_neutral(an
         assert len(ax.collections) <= 2                               # combined bootstrap band + null band
         assert not [p for p in ax.patches if mcolors.to_hex(p.get_facecolor()) == st.ODOR_SHADE]
     plt.close(fig)
+
+
+# ---- Analyses review round 3 ----------------------------------------------------------------------------
+import matplotlib.collections as mcoll
+
+def _norm(s):
+    return " ".join(s.split())
+
+def test_q1_whisker_is_the_interval_of_its_own_dot_and_the_bar_is_the_tested_value(analyzed, tmp_path):   # r3 item 1
+    _, o = analyzed
+    for f in o.glob("Q_*.csv"):
+        shutil.copy(f, tmp_path / f.name)
+    dec = pd.read_csv(tmp_path / "Q_decoders.csv")
+    tested = np.isfinite(dec["null_lo"]) & np.isfinite(dec["ba_perm_folds"])
+    dec.loc[tested, "ba_perm_folds"] += 0.0123                  # the bar (tested) and the dot (all repeats) now differ
+    dec.to_csv(tmp_path / "Q_decoders.csv", index=False)
+    prim = pd.read_csv(tmp_path / "Q_primary.csv")
+    fig = pod.figure_builders(tmp_path)[pod.FIGURES[0]]()
+    ys = np.arange(len(pod.Q1_ROWS))[::-1]
+    for ax, s in zip(fig.axes, cd.SENSITIVITY_SETS):
+        whisk = {round(float(l.get_ydata()[0]), 6): sorted(map(float, l.get_xdata())) for l in ax.lines
+                 if l.get_marker() == "|" and len(l.get_xdata()) == 2}
+        dots = {}
+        for l in ax.lines:
+            if l.get_marker() == "o" and len(l.get_xdata()) == 1:
+                dots.setdefault(round(float(l.get_ydata()[0]), 6), []).append(float(l.get_xdata()[0]))
+        bars = {round(p.get_y() + p.get_height() / 2, 6): p.get_width() for p in ax.patches
+                if abs(p.get_height() - 0.6) < 1e-9}
+        for yy, (variant, *_rest) in zip(ys, pod.Q1_ROWS):
+            yy = round(float(yy), 6)
+            r = dec[dec["sensitivity_set"].eq(s) & dec["variant"].eq(variant)].iloc[0]
+            if variant == pod.POSITION_NULL:                    # Q_primary's own estimate and interval
+                q = prim[prim["sensitivity_set"].eq(s) & prim["key"].eq("beyond_position")].iloc[0]
+                bar, est, lo, hi = q["estimate"], q["estimate"], q["ci_lo"], q["ci_hi"]
+            else:                                               # whisker = fly bootstrap of `ba`, all fold repeats
+                bar = r["ba_perm_folds"] if np.isfinite(r["null_lo"]) and np.isfinite(r["ba_perm_folds"]) else r["ba"]
+                est, lo, hi = r["ba"], r["ba_lo"], r["ba_hi"]
+            assert np.allclose(whisk[yy], [lo, hi]), (s, variant)
+            assert len(dots.get(yy, [])) == 1 and np.isclose(dots[yy][0], est), (s, variant, dots.get(yy))
+            assert lo <= est <= hi, (s, variant)
+            assert np.isclose(bars[yy], bar), (s, variant)
+    for where in (_norm(" ".join(t.get_text() for t in fig.texts)).lower(),       # subtitle and legend say so
+                  _norm(" ".join(t.get_text() for t in fig.legends[0].get_texts())).lower()):
+        assert "whisker = 95 % fly bootstrap of the" in where and "-repeat ba (dot)" in where, where
+        assert "bar = ba on the repeat(s) its null was scored on" in where, where
+    plt.close(fig)
+
+def test_q4_each_point_sits_on_its_own_decoders_null(analyzed):          # r3 item 2
+    fig, o = _fig(analyzed, 3)
+    rec = pd.read_csv(o / "Q_per_odor_recall.csv")
+    odors = list(dict.fromkeys(rec["odor"]))
+    fam_of = {m: f for f, m in pod.FAMILY_MARK.items()}
+    for ax, s in zip(fig.axes[:3], cd.SENSITIVITY_SETS):
+        boxes = []                                                    # fill_between null boxes: (x0, x1, lo, hi)
+        for c in ax.collections:
+            if isinstance(c, mcoll.PolyCollection):
+                v = np.vstack([p.vertices for p in c.get_paths()])
+                boxes.append((v[:, 0].min(), v[:, 0].max(), v[:, 1].min(), v[:, 1].max()))
+        pts = [l for l in ax.lines if l.get_marker() in fam_of and len(l.get_xdata()) == 1]
+        assert len(pts) == 3 * len(odors)
+        for l in pts:
+            x, yv, fam = float(l.get_xdata()[0]), float(l.get_ydata()[0]), fam_of[l.get_marker()]
+            r = rec[rec["sensitivity_set"].eq(s) & rec["family"].eq(fam) & rec["odor"].eq(odors[int(round(x))])].iloc[0]
+            assert np.isclose(yv, r["recall"])
+            under = [b for b in boxes if b[0] <= x <= b[1]]
+            if np.isfinite(r["null_lo"]):                             # the point's own family's null, nobody else's
+                assert len(under) == 1 and np.allclose(under[0][2:], [r["null_lo"], r["null_hi"]]), (s, fam, r["odor"])
+            else:
+                assert not under, (s, fam, r["odor"])
+    leg = _norm(" ".join(t.get_text() for t in fig.legends[0].get_texts())).lower()
+    assert "own" in leg and "of the per + abdomen decoder" not in leg, leg
+    plt.close(fig)
+
+def test_q4_subtitle_says_each_decoder_has_its_own_null_and_names_the_highest(analyzed, tmp_path):   # r3 item 2
+    _, o = analyzed
+    for f in o.glob("Q_*.csv"):
+        shutil.copy(f, tmp_path / f.name)
+    rec = pd.read_csv(tmp_path / "Q_per_odor_recall.csv")
+    par = rec["family"].eq("per") & rec["odor"].eq("paraffinoil-100") & np.isfinite(rec["null_hi"])
+    assert par.any()
+    top = round(min(1.0, float(rec.loc[~par, "null_hi"].max()) + 0.05), 3)  # as on the real data: PER-only paraffin's
+    rec.loc[par, "null_hi"] = top                                          # null sits above every other null
+    rec.to_csv(tmp_path / "Q_per_odor_recall.csv", index=False)
+    fig = pod.figure_builders(tmp_path)[pod.FIGURES[3]]()
+    sub = _norm(" ".join(t.get_text() for t in fig.texts))
+    assert "each point sits on its own decoder's grey null box" in sub.lower(), sub
+    label = rec.loc[par, "odor_label"].iloc[0]
+    assert f"(highest: PER only · {label}, up to {top:.2f})" in sub, sub
+    plt.close(fig)
