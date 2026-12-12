@@ -7,6 +7,7 @@ PNGs in ``<root>/R_phase_portraits/``. Colours come from ``per_analysis.fig_styl
 """
 from __future__ import annotations
 
+import shutil
 import sys
 import textwrap
 from pathlib import Path
@@ -741,3 +742,77 @@ def draw(fig_id: str, inputs: dict):
 def make(fig_id: str, inputs: dict, out_dir: Path) -> Path:
     fig = draw(fig_id, inputs)
     return st.save(fig, Path(out_dir) / FIGURES[fig_id])
+
+
+# --- R7: trajectory animation (optional) -------------------------------------------------------------------
+
+def _ffmpeg_path() -> str | None:
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    beside = Path(sys.executable).parent / "ffmpeg"
+    return str(beside) if beside.exists() else None
+
+
+def render_animation(inputs: dict, cell_ids: list[str], out_path, *, window=pp.WIN_CROSS_S, video_fps: int = 20,
+                     step: int = 2, dpi: int = 100) -> int:
+    """One portrait column per cell, each path drawing itself up to the current time, with a time cursor on the
+    companion panel below; one video frame per ``step`` samples. Returns the number of frames written."""
+    from matplotlib.animation import FFMpegWriter
+
+    ffmpeg = _ffmpeg_path()
+    if ffmpeg is None:
+        raise FileNotFoundError("ffmpeg not found")
+    matplotlib.rcParams["animation.ffmpeg_path"] = ffmpeg
+    z, cells = inputs["z"], inputs["cells"]
+    win = (float(window[0]), float(window[1]))
+    w = _window(inputs, win)
+    t = z["t"][w]
+    n = len(cell_ids)
+    col_w, gap, left = 4.4, 1.7, 1.1
+    fig_w = left + n * col_w + (n - 1) * gap + 1.2
+    fig, gs, _, _ = _make_figure(
+        fig_w, [4.2, 2.3], ncols=n, col_w=col_w, gap=gap, left=left,
+        footer="abdomen: median across trials; PER: mean across trials; no smoothing. Each path draws itself from "
+               "the start of the window; the dot marks the current time.",
+        with_key=False, title="Abdomen–PER trajectories over time",
+        subtitle="Each column is one cohort cell; its title gives the PER deflection and n. Same axes in every "
+                 "column.")
+    xl, yl = _extent(inputs, cell_ids, win)
+    clock = fig.text(0.99, 0.985, "", ha="right", va="top", fontsize=14, color=st.TEXT)
+    paths_, dots, cursors = [], [], []
+    for k, cid in enumerate(cell_ids):
+        c = cells.loc[cid]
+        i = z["row"][cid]
+        color = color_of(c)
+        ax = fig.add_subplot(gs[0, k])
+        st.style_axes(ax)
+        ax.set_xlim(*xl)
+        ax.set_ylim(*yl)
+        ax.set_xlabel(PORTRAIT_X, fontsize=st.FONT_MIN)
+        if k == 0:
+            ax.set_ylabel(PORTRAIT_Y, fontsize=st.FONT_MIN)
+        ax.set_title(_wrap(row_label(c), 44), fontsize=10, color=st.TEXT)
+        ln, = ax.plot([], [], color=color, lw=2, zorder=3)
+        dt_, = ax.plot([], [], color=color, ls="none", marker="o", ms=7, zorder=4)
+        paths_.append((ln, z["x_median"][i][w], z["y_mean"][i][w]))
+        dots.append(dt_)
+        cx = fig.add_subplot(gs[1, k])
+        draw_companion(cx, inputs, cid, win)
+        cursors.append(cx.axvline(win[0], color=st.TEXT, lw=1.2, zorder=6))
+    frames = list(range(0, len(t), max(int(step), 1)))
+    writer = FFMpegWriter(fps=video_fps, codec="libx264", extra_args=["-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-pix_fmt", "yuv420p"])
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with writer.saving(fig, str(out_path), dpi):
+        for f in frames:
+            clock.set_text(f"t = {t[f]:+.2f} s from odor onset")
+            for (ln, x, y), dt_, cur in zip(paths_, dots, cursors):
+                ln.set_data(x[:f + 1], y[:f + 1])
+                ok = np.isfinite(x[:f + 1]) & np.isfinite(y[:f + 1])
+                j = np.flatnonzero(ok)
+                dt_.set_data([x[j[-1]]], [y[j[-1]]]) if j.size else dt_.set_data([], [])
+                cur.set_xdata([t[f], t[f]])
+            writer.grab_frame()
+    plt.close(fig)
+    return len(frames)

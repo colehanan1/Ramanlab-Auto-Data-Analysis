@@ -537,6 +537,30 @@ def cmd_plot(a) -> int:
     return 0
 
 
+def cmd_animate(a) -> int:
+    import importlib
+
+    figs = importlib.import_module(f"{__package__}.per_phase_portraits_figs" if __package__
+                                   else "per_phase_portraits_figs")
+
+    P = paths(a.root)
+    if not ((P["out"] / "R_cells.csv").exists() and (P["data"] / "R_cells.npz").exists()):
+        print("[animate] run analyze first")
+        return 1
+    inputs = figs.plot_inputs(a.root)
+    ids = [f"cohort|{arm}|all|pooled" for arm in figs._arms(inputs)]
+    out_path = P["out"] / "R7_trajectory_animation.mp4"
+    try:
+        n = figs.render_animation(inputs, ids, out_path)
+    except FileNotFoundError as e:
+        if "ffmpeg" not in str(e):
+            raise
+        print("[animate] ffmpeg not found")
+        return 1
+    print(f"[animate] wrote {n} frames -> {out_path}")
+    return 0
+
+
 def cmd_all(a) -> int:
     for fn in (cmd_build, cmd_analyze, cmd_plot):
         rc = int(fn(a))
@@ -558,12 +582,12 @@ def _parser() -> argparse.ArgumentParser:
     common.add_argument("--only", default="", help="plot: comma-separated figure ids (default all)")
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("build", "analyze", "plot", "all"):
+    for name in ("build", "analyze", "plot", "all", "animate"):
         sub.add_parser(name, parents=[common])
     return ap
 
 
-COMMANDS = {"build": cmd_build, "analyze": cmd_analyze, "plot": cmd_plot, "all": cmd_all}
+COMMANDS = {"build": cmd_build, "analyze": cmd_analyze, "plot": cmd_plot, "all": cmd_all, "animate": cmd_animate}
 
 
 def main(argv=None) -> int:

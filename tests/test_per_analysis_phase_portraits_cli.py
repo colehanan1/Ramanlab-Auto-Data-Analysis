@@ -447,3 +447,17 @@ def test_legends_text_boxes_and_footers_stay_clear(roots, fig_id):   # ยง18.3, ย
             assert tb.x0 >= fb.x0 - 1 and tb.x1 <= fb.x1 + 1
     finally:
         plt.close(fig)
+
+
+def test_animate_writes_an_mp4(roots, tmp_path, monkeypatch):
+    inputs = figs.plot_inputs(roots["plain"])
+    ids = ["cohort|odor10sp|all|pooled", *(f"cohort|sensitivity_{s}|all|pooled" for s in cd.SENSITIVITY_SETS)]
+    out = tmp_path / "a.mp4"
+    n = figs.render_animation(inputs, ids, out, window=(0.0, 1.0), step=8, dpi=50)   # samples 0, 8, ..., 40
+    assert n == 6 and out.read_bytes()[4:8] == b"ftyp"
+    root = tmp_path / "r"
+    shutil.copytree(roots["plain"], root)
+    seen = {}
+    monkeypatch.setattr(figs, "render_animation", lambda i, c, p, **k: seen.update(ids=c, path=p) or 1)
+    assert run_cli(root, "animate") == 0
+    assert seen == {"ids": ids, "path": root / "R_phase_portraits" / "R7_trajectory_animation.mp4"}
