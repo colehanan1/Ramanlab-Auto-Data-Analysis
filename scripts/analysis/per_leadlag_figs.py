@@ -45,7 +45,9 @@ BAND_LABEL = "simultaneous within resolution (±50 ms)"
 LAG_LABEL = "lag = abdomen onset − PER onset (ms); negative = abdomen first"
 CORR_LABEL = "lag (ms); positive = abdomen follows the PER"
 CAVEATS = ("Odor10sP has no pre-test (its pre-odor state is post-training). Confounds: fixed odor order, date "
-           "(starved = Dec, unstarved = Nov), rig, glue (3Oct July = old glue), tuck detector validated on Odor10sP only.")
+           "(Odor10sP tested Nov 24 - Dec 8, Sensitivity Oct 9 - Nov 12: no shared test day), rig, glue (3Oct July = old glue), "
+           "tuck detector validated on Odor10sP only. Unstarved Sensitivity = day-window flies only (09:40-16:20); "
+           "Odor10sP sessions also start 11:53-16:08, so time of day is not mixed in.")
 
 
 def set_color(set_id: str) -> str:

@@ -394,11 +394,23 @@ def analysis_sets(trials: pd.DataFrame) -> dict[str, pd.Series]:
     return sets
 
 
+# The shared layer tags its cohort labels "(Dec)" / "(Nov)"; the real test dates are Odor10sP 2026-11-24..12-08
+# and day-window Sensitivity 2026-10-09..11-12 (Critic r1), so M names the ranges.
+TEST_RANGE = {"odor10sp": ("(Dec)", "(Nov 24 \u2013 Dec 8)"), "sensitivity": ("(Nov)", "(Oct 9 \u2013 Nov 12)")}
+
+
+def _dated(cohort: str) -> str:
+    old, new = TEST_RANGE[cohort]
+    return cd.COHORTS[cohort].label.replace(old, new)
+
+
 def set_label(set_id: str) -> str:
     if set_id.startswith("sensitivity_"):
         return cd.SENSITIVITY_SET_LABELS[set_id.split("_", 1)[1]]
     if set_id == "odor10sp_control":
-        return cd.COHORTS["odor10sp"].label + ", control only"
+        return _dated("odor10sp") + ", control only"
+    if set_id in TEST_RANGE:
+        return _dated(set_id)
     return cd.COHORTS[set_id].label
 
 

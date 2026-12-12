@@ -367,7 +367,7 @@ def test_m3_names_each_block_span_and_spells_out_the_windows(analyzed):         
                    "Window around odor onset PER onsets −10 to 35 s, by window",
                    "Odor (shared by all sets) PER onsets −10 to 10 s"):
         assert header in ticks, header
-    o10, post = "Starved · Odor10sP (Dec)", "Sensitivity, Post-exposure"
+    o10, post = pl.set_label("odor10sp"), "Sensitivity, Post-exposure"
     for want in (f"{o10} before odor (−10 to 0 s)", f"{o10} start of odor (0 to 3 s)",
                  f"{o10} rest of odor (3 to 10 s)", f"{o10} after odor (10 to 35 s)",
                  f"{post} rest of odor (3 to 30 s)", f"{post} after odor (30 to 35 s)"):

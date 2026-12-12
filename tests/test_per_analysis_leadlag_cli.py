@@ -412,3 +412,21 @@ def test_3oct_july_is_its_own_holm_family_in_every_table(built_powered_3oct):   
     assert len(j3) == 2 and j3.tested.all()
     assert not np.allclose(j3.p_holm, fs.holm(j.p_sync)[j.set.eq("3oct_july").to_numpy()], equal_nan=True) \
         or len(j) == 2                                  # a joint family would give different adjusted p values
+
+
+def test_cohort_labels_state_real_test_ranges_not_a_month():
+    """Critic r1: Odor10sP was tested 2026-11-24..12-08 and Sensitivity 2026-10-09..11-12; the shared
+    layer's "(Dec)" / "(Nov)" tags are wrong, so M labels name the real ranges."""
+    for sid in ("odor10sp", "odor10sp_control"):
+        lab = pl.set_label(sid)
+        assert "Nov 24" in lab and "Dec 8" in lab and "(Dec)" not in lab
+    assert "Oct 9" in pl.set_label("sensitivity") and "Nov 12" in pl.set_label("sensitivity")
+    assert "(Nov)" not in pl.set_label("sensitivity")
+
+
+def test_figure_caveats_state_ranges_and_the_day_window_rule():
+    from scripts.analysis import per_leadlag_figs as plf
+    c = plf.CAVEATS
+    assert "starved = Dec" not in c and "unstarved = Nov" not in c
+    assert "Nov 24" in c and "Oct 9" in c and "no shared test day" in c
+    assert "09:40" in c and "day-window" in c
