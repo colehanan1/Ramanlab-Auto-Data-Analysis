@@ -117,6 +117,8 @@ def test_simulate_recomputes_replicates_of_an_older_estimator(tmp_path, monkeypa
     gate = json.loads((tmp_path / "M_lead_lag" / "M_sim_gate.json").read_text())
     assert gate["replicate_version"] == sim.REPLICATE_VERSION and gate["n_flies_rep"] == 8
     assert gate["max_trials_per_fly"] == sim.MAX_TRIALS_PER_FLY
+    assert gate["pool_cohorts"] == list(pl.SIM_POOL_COHORTS) == ["odor10sp", "sensitivity"]
+    assert gate["b_segment_s"] == list(ll.SEGMENTS["span"])
 
 
 def test_simulate_keeps_the_spec_abd_speed_as_a_sensitivity_that_never_gates(tmp_path, monkeypatch):

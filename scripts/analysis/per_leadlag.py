@@ -60,6 +60,7 @@ B_DEVIATION = (
     "per_speed's own filter (0.1 s median, then |d/dt|) applied to abd_bend, so both signals share one filter. "
     "Estimator A, the windows, the thresholds, the replicates and the shifts are unchanged. The gate with the "
     "spec's abd_speed is kept as a sensitivity row (sensitivity_stored_abd_speed; simulate --b-abd-speed stored).")
+SIM_POOL_COHORTS = ("odor10sp", "sensitivity")    # the shifted-copy pool: their trials with a fitted abdomen move
 # per estimator-B abdomen speed: replicate folder under _data, recovery table and gate file under M_lead_lag
 SIM_FILES = {"matched": ("M_sim", "M_sim_recovery.csv", "M_sim_gate.json"),
              "stored": ("M_sim_stored_abd_speed", "M_sim_recovery_stored_abd_speed.csv",
@@ -241,7 +242,7 @@ def sim_inputs(p: SimpleNamespace, b_abd_speed: str = "matched") -> dict:
     refined = pd.read_parquet(p.data / "M_events_refined.parquet")
     moves = refined[(refined["kind"] == ll.ABD_KIND) & refined["fit_ok"].astype(bool)]
     ok_keys = set(moves["trial_key"])
-    pool = trials[trials["cohort"].isin(["odor10sp", "sensitivity"]) & trials["trial_key"].isin(ok_keys)]
+    pool = trials[trials["cohort"].isin(list(SIM_POOL_COHORTS)) & trials["trial_key"].isin(ok_keys)]
     pool = pool.reset_index(drop=True)
     stored = b_abd_speed == "stored"
     tr = cd.load_traces(keys=pool["trial_key"].tolist(), signals=list(SIGNALS) + (["abd_speed"] if stored else []))
@@ -316,6 +317,7 @@ def cmd_simulate(args) -> int:
                 scale_eu_per_deg=data["scale"], n_pool_flies=data["n_pool_flies"],
                 n_pool_trials=data["n_pool_trials"], n_flies_rep=int(min(args.n_flies, data["n_pool_flies"])),
                 max_trials_per_fly=int(sim.MAX_TRIALS_PER_FLY), replicate_version=int(version),
+                pool_cohorts=list(SIM_POOL_COHORTS), b_segment_s=[float(x) for x in ll.SEGMENTS["span"]],
                 gating=variant == "matched", b_abd_speed=variant, b_speeds=B_SPEEDS[variant], commit=_commit())
     if variant == "matched":
         gate.update(deviation=B_DEVIATION, sensitivity_stored_abd_speed=_sensitivity_row(p))

@@ -40,7 +40,8 @@ def _fake_gate(root, passed=True, sensitivity=None):
     gate.update(n_reps=5, shifts=list(sim.SHIFTS), noise={"phi": 0.5, "sigma": 0.01},
                 scale_eu_per_deg=0.03, n_pool_flies=40, n_pool_trials=160, commit="test",
                 replicate_version=sim.REPLICATE_VERSION, n_flies_rep=20, max_trials_per_fly=sim.MAX_TRIALS_PER_FLY,
-                gating=True, b_abd_speed="matched", deviation=pl.B_DEVIATION, sensitivity_stored_abd_speed=sensitivity)
+                gating=True, b_abd_speed="matched", deviation=pl.B_DEVIATION, sensitivity_stored_abd_speed=sensitivity,
+                pool_cohorts=list(pl.SIM_POOL_COHORTS), b_segment_s=[-10.0, 10.0])
     gate["pass"] = bool(passed)
     (out / "M_sim_gate.json").write_text(json.dumps(gate))
 
@@ -121,12 +122,12 @@ def test_m1_reports_the_spec_abd_speed_sensitivity_below_the_panels(tmp_path):
     assert "−0.39 to −0.14" in note and "would fail" in note and "M_sim_recovery_stored_abd_speed.csv" in note
     fig.draw_without_rendering()
     panels_bottom = min(ax.get_tightbbox().y0 for ax in fig.axes)
-    note_box = next(t for t in fig.texts if "Sensitivity" in t.get_text()).get_window_extent()
+    note_box = next(t for t in fig.texts if "Sensitivity, not gated" in t.get_text()).get_window_extent()
     assert note_box.y1 <= panels_bottom                                     # below the axes, never over data
     plt.close(fig)
     _fake_gate(tmp_path)
     fig = figs.make("M1", pl.plot_inputs(pl.paths(tmp_path), ["M1"]))
-    assert "Sensitivity" not in " ".join(t.get_text() for t in fig.texts)
+    assert "Sensitivity, not gated" not in " ".join(t.get_text() for t in fig.texts)
     plt.close(fig)
 
 
@@ -177,3 +178,24 @@ def test_plot_refuses_real_figures_without_a_passing_gate(analyzed, tmp_path):
     assert pl.main(["plot", "--root", str(root), "--only", "M1"]) == 0
     _fake_gate(root, passed=True)
     assert pl.main(["plot", "--root", str(root)]) == 0 and pngs() == set(figs.FIGURES.values())
+
+
+def test_m1_key_sits_below_the_panels_and_the_subtitle_names_pool_and_window(tmp_path):
+    """§18 (Task 10): the recovery panels' key ran into the x = 0 line; it is one figure legend below the panels,
+    above the sensitivity note.  The subtitle names the pool's trials and estimator B's window (data rules)."""
+    (tmp_path / "M_lead_lag").mkdir()
+    _fake_gate(tmp_path, sensitivity=SENSITIVITY)
+    fig = figs.make("M1", pl.plot_inputs(pl.paths(tmp_path), ["M1"]))
+    fig.draw_without_rendering()
+    rec_axes = [ax for ax in fig.axes if ax.get_title() in figs.STAT_TITLE.values()]
+    assert len(rec_axes) == 3 and not [t for ax in rec_axes for t in ax.texts if t.get_text().strip()]
+    assert len(fig.legends) == 1
+    labels = " | ".join(t.get_text() for t in fig.legends[0].get_texts())
+    assert "identity" in labels and "±0.25 frame" in labels and "SD over replicates" in labels
+    key = fig.legends[0].get_window_extent()
+    assert key.y1 <= min(ax.get_tightbbox().y0 for ax in fig.axes)
+    assert next(t for t in fig.texts if "Sensitivity, not gated" in t.get_text()).get_window_extent().y1 <= key.y0
+    head = " ".join(" ".join(t.get_text() for t in fig.texts).split())
+    assert "Odor10sP T + C testing and Sensitivity pre- and post-exposure trials" in head
+    assert "B: −10..+10 s" in head
+    plt.close(fig)

@@ -147,6 +147,11 @@ def fig_examples(inputs: dict) -> plt.Figure:
 # --------------------------------------------------------------------------------------------- M1
 STAT_TITLE = {"A_median": "A: median per-event lag", "B_trial_median": "B: median of per-trial peaks",
               "B_coupling_peak": "B: pooled coupling peak"}
+POOL_LABEL = {"odor10sp": "Odor10sP T + C testing", "sensitivity": "Sensitivity pre- and post-exposure"}
+
+
+def _minus(s: str) -> str:
+    return s.replace("-", "−")                           # typographic minus, as on the axes
 
 
 def fig_sim_recovery(inputs: dict) -> plt.Figure:
@@ -154,28 +159,33 @@ def fig_sim_recovery(inputs: dict) -> plt.Figure:
     passed = bool(gate.get("pass"))
     fig = plt.figure(figsize=(18, 6.6))
     noise = gate.get("noise", {})
+    pool = " and ".join(POOL_LABEL.get(c, c) for c in gate.get("pool_cohorts", [])) or "?"
+    seg = gate.get("b_segment_s")
+    seg = _minus(f"{seg[0]:+.0f}..{seg[1]:+.0f} s") if seg else "?"
     top = _header(fig, f"Simulation gate {'PASSED' if passed else 'FAILED'}: does the analysis recover a known shift?",
-                  f"Real abdomen traces shifted by known amounts; PER copy synthetic. Pool: {gate.get('n_pool_flies', '?')} flies, "
-                  f"{gate.get('n_pool_trials', '?')} trials; {gate.get('n_reps', '?')} replicates per shift, each drawing "
-                  f"{gate.get('n_flies_rep', '?')} flies (≤ {gate.get('max_trials_per_fly', '?')} trials each). Noise AR(1) "
-                  f"φ = {noise.get('phi', float('nan')):.2f}, σ = {noise.get('sigma', float('nan')):.3f}; scale "
-                  f"{gate.get('scale_eu_per_deg', float('nan')):.3g} eye widths per deg. B: both speeds = |d/dt| of the "
-                  f"0.1 s median (one filter on PER and abdomen). Gate: |bias| ≤ "
-                  f"{gate.get('max_bias_frames', sim.MAX_BIAS_FRAMES)} frame at every shift and pooled coverage ≥ "
-                  f"{gate.get('min_coverage', sim.MIN_COVERAGE):.0%}.", 6.6)
+                  f"Synthetic PER = real abdomen bend shifted by a known lag, × {gate.get('scale_eu_per_deg', float('nan')):.3g} "
+                  f"eye widths/deg, plus AR(1) noise (φ {noise.get('phi', float('nan')):.2f}, σ "
+                  f"{noise.get('sigma', float('nan')):.3f}). Pool: {pool} trials with a fitted abdomen move "
+                  f"({gate.get('n_pool_flies', '?')} flies, {gate.get('n_pool_trials', '?')} trials); "
+                  f"{gate.get('n_reps', '?')} replicates per shift of {gate.get('n_flies_rep', '?')} flies "
+                  f"(≤ {gate.get('max_trials_per_fly', '?')} trials each). B:\u00a0{seg}, both speeds |d/dt| of a 0.1 s median. "
+                  f"Gate: |bias| ≤ {gate.get('max_bias_frames', sim.MAX_BIAS_FRAMES)} frame at every shift, pooled "
+                  f"coverage ≥ {gate.get('min_coverage', sim.MIN_COVERAGE):.0%}.", 6.6)
     gs = GridSpec(1, 4, figure=fig, top=top - 0.02, bottom=0.2, left=0.05, right=0.99, wspace=0.28)
     shifts = np.array(sim.SHIFTS)
     lim = max(abs(shifts)) + 0.8
     markers = ("o", "s", "^")
+    mb = gate.get("max_bias_frames", sim.MAX_BIAS_FRAMES)
     cov_ax = fig.add_subplot(gs[0, 3])
+    rec_axes = []
     for k, stat in enumerate(sim.GATED):
         col = fst.CATEGORICAL[:fst.ALL_PAIRS_SLOTS][k]
         g = rec[(rec["statistic"] == stat) & (rec["scope"] == "shift")].sort_values("true_lag_frames")
         ax = fig.add_subplot(gs[0, k])
+        rec_axes.append(ax)
         ax.axhline(0, color=fst.TEXT2, lw=0.8)
         ax.axvline(0, color=fst.TEXT2, lw=0.8)
-        ax.fill_between([-lim, lim], [-lim - 0.25, lim - 0.25], [-lim + 0.25, lim + 0.25], color=fst.NULL, alpha=0.3,
-                        lw=0)
+        ax.fill_between([-lim, lim], [-lim - mb, lim - mb], [-lim + mb, lim + mb], color=fst.NULL, alpha=0.3, lw=0)
         ax.plot([-lim, lim], [-lim, lim], color=fst.TEXT2, lw=1.0, ls="--")
         ax.errorbar(g["true_lag_frames"], g["mean_estimate_frames"], yerr=g["sd_frames"], fmt=markers[k], color=col,
                     mec=fst.TEXT, ms=6, capsize=3, lw=1.2)
@@ -184,8 +194,6 @@ def fig_sim_recovery(inputs: dict) -> plt.Figure:
         ax.set_title(STAT_TITLE[stat], fontsize=10)
         ax.set_xlabel("true shift (frames, abdomen − PER)", fontsize=10)
         ax.set_ylabel("recovered lag (frames)", fontsize=10)
-        ax.text(0.04, 0.95, "identity (dashed)\ngrey band = ±0.25 frame\nbars = SD over replicates", transform=ax.transAxes,
-                ha="left", va="top", fontsize=FS, color=fst.TEXT2)
         _style(ax)
         cov_ax.plot(g["true_lag_frames"], g["coverage"], marker=markers[k], color=col, mec=fst.TEXT, ms=6, lw=1.2)
     cov_ax.axhline(sim.MIN_COVERAGE, color=fst.TEXT, lw=1.0, ls="--")
@@ -201,6 +209,13 @@ def fig_sim_recovery(inputs: dict) -> plt.Figure:
     cov_ax.set_xlabel("true shift (frames, abdomen − PER)", fontsize=10)
     cov_ax.set_ylabel("share of replicates covering the truth", fontsize=10)
     _style(cov_ax)
+    key = [Line2D([], [], color=fst.TEXT2, lw=1.0, ls="--", label="identity (recovered = true)"),
+           Patch(color=fst.NULL, alpha=0.3, label=f"grey band: ±{mb} frame around identity (gate on the bias)"),
+           Line2D([], [], color=fst.TEXT2, marker="o", mec=fst.TEXT, ls="-", lw=1.2,
+                  label="marker = mean, bar = SD over replicates")]
+    left, right = rec_axes[0].get_position().x0, rec_axes[-1].get_position().x1
+    fig.legend(handles=key, loc="lower center", ncol=3, frameon=False, fontsize=FS,
+               bbox_to_anchor=((left + right) / 2, 0.075))
     sens = gate.get("sensitivity_stored_abd_speed")
     if sens:
         fig.text(0.05, 0.02, "\n".join(textwrap.wrap(_sensitivity_note(sens), 200)), ha="left", va="bottom",
@@ -210,7 +225,7 @@ def fig_sim_recovery(inputs: dict) -> plt.Figure:
 
 def _sensitivity_note(sens: dict) -> str:
     """One sentence for M1: the same gate with the spec's abd_speed (a sensitivity row, Task 10 ruling)."""
-    num = lambda x: f"{x:.2f}".replace("-", "−")        # noqa: E731  (typographic minus, as on the axes)
+    num = lambda x: _minus(f"{x:.2f}")                   # noqa: E731
     parts = []
     for st in ("B_trial_median", "B_coupling_peak"):      # estimator A never sees a speed
         v = sens["statistics"][st]
