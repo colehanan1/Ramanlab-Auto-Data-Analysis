@@ -367,7 +367,7 @@ def test_m3_names_each_block_span_and_spells_out_the_windows(analyzed):         
                    "Window around odor onset PER onsets −10 to 35 s, by window",
                    "Odor (shared by all sets) PER onsets −10 to 10 s"):
         assert header in ticks, header
-    o10, post = pl.set_label("odor10sp"), "Sensitivity, Post-exposure"
+    o10, post = pl.set_label("odor10sp", pl.m_trials(cd.load_trials())), "Sensitivity, Post-exposure"
     for want in (f"{o10} before odor (−10 to 0 s)", f"{o10} start of odor (0 to 3 s)",
                  f"{o10} rest of odor (3 to 10 s)", f"{o10} after odor (10 to 35 s)",
                  f"{post} rest of odor (3 to 30 s)", f"{post} after odor (30 to 35 s)"):
@@ -376,6 +376,26 @@ def test_m3_names_each_block_span_and_spells_out_the_windows(analyzed):         
     head = " ".join(" ".join(t.get_text() for t in fig.texts).split())
     assert "odor rows count PER onsets −10 to 10 s" in head and "the whole trace (−10 to 35 s)" in head
     plt.close(fig)
+
+
+def test_tables_and_footers_carry_the_trial_table_test_dates(analyzed):            # Fix1212
+    """The Odor10sP label in the analyze tables and the date confound in every footer come from the trial table
+    M analyses (fixture dates, unlike the real ones), never from a typed-in range."""
+    tr = pl.m_trials(cd.load_trials())
+    o10_days, sens_days = cd.date_range_text(tr, "odor10sp"), cd.date_range_text(tr, "sensitivity")
+    o10 = f"{cd.COHORTS['odor10sp'].label} ({o10_days})"
+    out = analyzed / "M_lead_lag"
+    for name in ("M_primary_lags.csv", "M_jitter_null.csv", "M_lags_by_condition.csv", "M_window_tests.csv",
+                 "M_xcorr_pooled.csv", "M_xcorr_peaks.csv", "M_xcorr_clusters.csv"):
+        df = pd.read_csv(out / name)
+        assert df.loc[df["set"] == "odor10sp", "label"].eq(o10).all() and (df["set"] == "odor10sp").any(), name
+    g = pd.read_csv(out / "M_group_tests.csv")
+    assert {o10, f"{o10}, control only"} <= set(g["label_a"])
+    for fig_id in ("M2", "M3", "M4", "M5", "M6"):
+        fig = figs.make(fig_id, pl.plot_inputs(pl.paths(analyzed), [fig_id]))
+        text = " ".join(" ".join(t.get_text() for t in fig.texts).split())
+        assert f"Odor10sP tested {o10_days}, Sensitivity {sens_days}: no shared test day" in text, fig_id
+        plt.close(fig)
 
 
 def _real_sized_m2_inputs(inputs):
@@ -392,6 +412,33 @@ def _production_fonts():
     layout test drawn in the suite's font passes where the real PNG overlaps."""
     fresh = matplotlib.rc_params()
     return matplotlib.rc_context({k: fresh[k] for k in ("font.family", "font.sans-serif", "font.size")})
+
+
+@pytest.mark.parametrize("fig_id", ["M2", "M3", "M4", "M5", "M6"])
+def test_footer_clears_the_text_above_it_and_the_legend_below(analyzed, fig_id):     # Fix1212, §18.5
+    """The data-read test dates (ISO, as long as the real ones) lengthen the footer; drawn in the CLI's fonts it
+    must stay inside the figure, at least 0.1 in below every text above it (tick and axis labels) and clear of the
+    legend below it."""
+    inputs = _real_sized_m2_inputs(pl.plot_inputs(pl.paths(analyzed), ["M2"])) if fig_id == "M2" else \
+        pl.plot_inputs(pl.paths(analyzed), [fig_id])
+    with _production_fonts():
+        fig = figs.make(fig_id, inputs)
+        fig.draw_without_rendering()
+        rend = fig.canvas.get_renderer()
+        foot = next(t for t in fig.texts if t.get_text().startswith("Odor10sP has no pre-test"))
+        fb = foot.get_window_extent(rend)
+        assert fb.x0 >= fig.bbox.x0 and fb.x1 <= fig.bbox.x1 - 0.1 * fig.dpi, fig_id
+        others = [t for t in fig.findobj(Text) if t is not foot and t.get_visible() and t.get_text().strip()]
+        for t in others:
+            b = t.get_window_extent(rend)
+            if b.x1 <= fb.x0 or b.x0 >= fb.x1 or b.width == 0:
+                continue
+            if b.y0 + b.y1 > fb.y0 + fb.y1:                                       # above the footer
+                assert b.y0 - fb.y1 >= 0.1 * fig.dpi, \
+                    f"{fig_id}: '{t.get_text()[:40]}' {(b.y0 - fb.y1) / fig.dpi:.2f} in above the footer"
+            else:                                                                 # the legend below it
+                assert fb.y0 - b.y1 >= 0.05 * fig.dpi, f"{fig_id}: '{t.get_text()[:40]}' touches the footer"
+        plt.close(fig)
 
 
 def test_m2_right_hand_text_clears_the_next_panel_and_the_figure_edge(analyzed):  # Analyses r3 item 1, §18.5

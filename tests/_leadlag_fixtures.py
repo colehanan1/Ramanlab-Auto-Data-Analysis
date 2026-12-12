@@ -113,6 +113,13 @@ def _trial_layer(rng, key, odor_s, lag_frames, *, outside, quiet=False):
     return per, bend, rows
 
 
+# Test dates per cohort (fly f gets day f % 3), deliberately unlike the real ones (Fix1212): a typed-in real date or
+# month tag can never match what the code reads off these trials.
+FIXTURE_DAYS = {"odor10sp": ("2031-03-01", "2031-03-02", "2031-03-03"),
+                "sensitivity": ("2031-01-10", "2031-01-11", "2031-01-12"),
+                "3oct_july": ("2030-07-20", "2030-07-21", "2030-07-22")}
+
+
 def make_layer(*, n_flies: int = 10, lag_frames: float = -2.0, with_3oct: bool = False, extra_odor: bool = False,
                n_flies_3oct: int | None = None, seed: int = 0) -> dict:
     """Synthetic ``trials``, ``events``, ``traces`` with planted lag ``lag_frames`` (abdomen - PER, frames)."""
@@ -151,7 +158,8 @@ def make_layer(*, n_flies: int = 10, lag_frames: float = -2.0, with_3oct: bool =
                         pre = [r for r in rows if r["onset_s"] < 0]
                         trial_rows.append(dict(
                             trial_key=key, cohort=cohort, dataset=dataset, batch=batch, fly_number=str(f + 1),
-                            fly_id=fly_id, phase=phase, trial_num=num, odor=odor, odor_label=label,
+                            fly_id=fly_id, date=FIXTURE_DAYS[cohort][f % 3], phase=phase, trial_num=num,
+                            odor=odor, odor_label=label,
                             odor_on_s=30.0, odor_off_s=30.0 + odor_s, odor_dur_s=odor_s, group=group,
                             starved=starved, glue=glue, has_abdomen=True,
                             n_ext_pre=sum(r["kind"] == "extension" for r in pre),

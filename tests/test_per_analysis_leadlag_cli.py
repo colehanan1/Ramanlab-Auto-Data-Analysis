@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import re
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -221,7 +223,7 @@ def test_three_sensitivity_sets_from_the_shared_selector(built, monkeypatch):   
     assert pl.SENS_SETS == ("sensitivity_pre", "sensitivity_post", "sensitivity_pooled")
     for w in cd.SENSITIVITY_SETS:
         assert sets[f"sensitivity_{w}"].equals(real(tr, w))
-        assert pl.set_label(f"sensitivity_{w}") == cd.SENSITIVITY_SET_LABELS[w]
+        assert pl.set_label(f"sensitivity_{w}", tr) == cd.SENSITIVITY_SET_LABELS[w]
     assert not (sets["odor10sp"] & sets["3oct_july"]).any()                              # never pooled (spec §7)
     n = pd.read_csv(root / "M_lead_lag" / "M_primary_lags.csv").set_index(["set", "kind"]).n
     for k in ("tuck", "extension"):
@@ -414,19 +416,51 @@ def test_3oct_july_is_its_own_holm_family_in_every_table(built_powered_3oct):   
         or len(j) == 2                                  # a joint family would give different adjusted p values
 
 
-def test_cohort_labels_state_real_test_ranges_not_a_month():
-    """Critic r1: Odor10sP was tested 2026-11-24..12-08 and Sensitivity 2026-10-09..11-12; the shared
-    layer's "(Dec)" / "(Nov)" tags are wrong, so M labels name the real ranges."""
-    for sid in ("odor10sp", "odor10sp_control"):
-        lab = pl.set_label(sid)
-        assert "Nov 24" in lab and "Dec 8" in lab and "(Dec)" not in lab
-    assert "Oct 9" in pl.set_label("sensitivity") and "Nov 12" in pl.set_label("sensitivity")
-    assert "(Nov)" not in pl.set_label("sensitivity")
+def test_cohort_labels_take_their_test_dates_from_the_trial_table():
+    """Fix1212: the data layer's cohort labels are month-free; M adds each cohort's test dates read off the
+    trial table it analyses (``cd.date_range_text``), never a typed-in range or month tag. The fixture's dates
+    are unlike the real ones, so a hand-typed date fails here, and so does a label that lost its date."""
+    tr = fx.make_layer(n_flies=3)["trials"]
+    o10 = pl.set_label("odor10sp", tr)
+    assert o10 == f"{cd.COHORTS['odor10sp'].label} (2031-03-01 to 2031-03-03)"
+    assert pl.set_label("odor10sp_control", tr) == o10 + ", control only"
+    assert pl.set_label("sensitivity", tr) == f"{cd.COHORTS['sensitivity'].label} (2031-01-10 to 2031-01-12)"
+    moved = tr.assign(date=np.where(tr["cohort"] == "odor10sp", "2032-06-15", tr["date"]))
+    assert pl.set_label("odor10sp", moved) == f"{cd.COHORTS['odor10sp'].label} (2032-06-15 to 2032-06-15)"
+    for w in cd.SENSITIVITY_SETS:                                                    # D1 names unchanged
+        assert pl.set_label(f"sensitivity_{w}", tr) == cd.SENSITIVITY_SET_LABELS[w]
+    assert pl.set_label("3oct_july", tr) == cd.COHORTS["3oct_july"].label          # its name, not a test date
+    with pytest.raises(ValueError):                                                  # never silently undated
+        pl.set_label("odor10sp", tr[tr["cohort"] != "odor10sp"])
 
 
-def test_figure_caveats_state_ranges_and_the_day_window_rule():
+def test_figure_caveats_take_their_test_dates_from_the_data():
+    """Fix1212: the footer's date confound reads both ranges and their shared test days off the trial table."""
     from scripts.analysis import per_leadlag_figs as plf
-    c = plf.CAVEATS
-    assert "starved = Dec" not in c and "unstarved = Nov" not in c
-    assert "Nov 24" in c and "Oct 9" in c and "no shared test day" in c
+    tr = fx.make_layer(n_flies=3)["trials"]
+    dates = pl.cohort_test_dates(tr)
+    assert dates == {"odor10sp": "2031-03-01 to 2031-03-03", "sensitivity": "2031-01-10 to 2031-01-12",
+                     "n_shared_days": 0}
+    c = plf.caveats(dates)
+    assert "Odor10sP tested 2031-03-01 to 2031-03-03, Sensitivity 2031-01-10 to 2031-01-12: no shared test day" in c
     assert "09:40" in c and "day-window" in c
+    both = tr.assign(date=np.where(tr["cohort"] == "sensitivity", "2031-03-02", tr["date"]))
+    c2 = plf.caveats(pl.cohort_test_dates(both))
+    assert "Sensitivity 2031-03-02 to 2031-03-02: 1 shared test day" in c2 and "no shared test day" not in c2
+
+
+TYPED_DATE = re.compile(r"\b20\d\d-\d\d-\d\d\b"                                     # ISO date
+                        r"|\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.? \d{1,2}\b"   # "Nov 24"
+                        r"|\((?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\)"            # "(Dec)"
+                        r"|\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]* vs "          # "Dec vs Nov"
+                        r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\b")
+M_CODE = ("scripts/analysis/per_leadlag.py", "scripts/analysis/per_leadlag_figs.py", "src/per_analysis/leadlag.py",
+          "src/per_analysis/leadlag_sim.py")
+
+
+def test_m_code_types_no_test_date_or_month_tag():
+    """Fix1212: M's test dates come from the data (``cd.date_range_text``), so its code holds none."""
+    root = Path(__file__).resolve().parents[1]
+    hits = [f"{f}:{i}: {line.strip()}" for f in M_CODE
+            for i, line in enumerate((root / f).read_text().splitlines(), 1) if TYPED_DATE.search(line)]
+    assert not hits, "\n".join(hits)

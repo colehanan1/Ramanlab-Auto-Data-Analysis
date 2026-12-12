@@ -44,10 +44,16 @@ CONTROL_NOTE = "control only"
 BAND_LABEL = "simultaneous within resolution (±50 ms)"
 LAG_LABEL = "lag = abdomen onset − PER onset (ms); negative = abdomen first"
 CORR_LABEL = "lag (ms); positive = abdomen follows the PER"
-CAVEATS = ("Odor10sP has no pre-test (its pre-odor state is post-training). Confounds: fixed odor order, date "
-           "(Odor10sP tested Nov 24 - Dec 8, Sensitivity Oct 9 - Nov 12: no shared test day), rig, glue (3Oct July = old glue), "
-           "tuck detector validated on Odor10sP only. Unstarved Sensitivity = day-window flies only (09:40-16:20); "
-           "Odor10sP sessions also start 11:53-16:08, so time of day is not mixed in.")
+def caveats(dates: dict) -> str:
+    """The footer's confounds; ``dates`` is ``per_leadlag.cohort_test_dates`` of M's trial table (Fix1212: the test
+    dates and their shared days come from the data, never typed in)."""
+    n = int(dates["n_shared_days"])
+    shared = "no shared test day" if n == 0 else f"{n} shared test day{'s' if n > 1 else ''}"
+    return ("Odor10sP has no pre-test (its pre-odor state is post-training). Confounds: fixed odor order, date "
+            f"(Odor10sP tested {dates['odor10sp']}, Sensitivity {dates['sensitivity']}: {shared}), rig, "
+            "glue (3Oct July = old glue), tuck detector validated on Odor10sP only. Unstarved Sensitivity = "
+            "day-window flies only (09:40-16:20); Odor10sP sessions also start 11:53-16:08, so time of day is not "
+            "mixed in.")
 
 
 def set_color(set_id: str) -> str:
@@ -88,9 +94,10 @@ def _header(fig, title: str, subtitle: str, height: float) -> float:
     return 1.0 - 1.45 / height                               # top of the axes area (fraction)
 
 
-def _footer(fig, h: float, y_in: float) -> None:
-    fig.text(0.01, y_in / h, "\n".join(textwrap.wrap(CAVEATS, 200)), ha="left", va="bottom", fontsize=FS,
-             color=fst.TEXT2)
+def _footer(fig, h: float, y_in: float, inputs: dict) -> None:
+    text = caveats(inputs["test_dates"])                                # dates never split at their hyphens
+    fig.text(0.01, y_in / h, "\n".join(textwrap.wrap(text, 200, break_on_hyphens=False)), ha="left",
+             va="bottom", fontsize=FS, color=fst.TEXT2)
 
 
 def _legend(fig, handles, ncol=3, y=0.0):
@@ -394,7 +401,7 @@ def fig_primary(inputs: dict) -> plt.Figure:
         f"odor-adjusted median difference [95 % CI], fly-level label permutation on ranks, p (Holm) across the "
         f"{len(gt)} rows of M_group_tests.csv.", 200)),
         ha="left", va="bottom", fontsize=FS, color=fst.TEXT)
-    _footer(fig, h, 0.65)
+    _footer(fig, h, 0.65, inputs)
     _legend(fig, [Line2D([], [], marker="o", ls="", color=fst.TEXT2, alpha=0.5, ms=5, label="single paired events"),
                   Line2D([], [], marker="D", ls="-", color=fst.TEXT2, ms=8, lw=2.6,
                          label="median (diamond) and 95 % CI (control-only row: hollow)"),
@@ -517,7 +524,7 @@ def fig_by_condition(inputs: dict) -> plt.Figure:
             t.set_fontweight("bold")
     axes[0].set_ylabel("condition (cohort · level)", fontsize=10)
     plt.setp(axes[1].get_yticklabels(), visible=False)
-    _footer(fig, h, 0.65)
+    _footer(fig, h, 0.65, inputs)
     _legend(fig, [Patch(color=fst.NULL, alpha=0.18, label=BAND_LABEL),
                   Line2D([], [], marker="o", ls="-", mfc="white", color=fst.TEXT2, label="hollow = control flies"),
                   Patch(color=fst.NULL, alpha=0.18,
@@ -617,7 +624,7 @@ def fig_xcorr(inputs: dict) -> plt.Figure:
                   Line2D([], [], color=fst.TEXT, lw=5, solid_capstyle="butt",
                          label="cluster with p (Holm) < 0.05 (thick bar), row 2"),
                   Patch(color=fst.NULL, alpha=0.15, label=BAND_LABEL)], ncol=3, y=0.0)
-    _footer(fig, h, 0.75)
+    _footer(fig, h, 0.75, inputs)
     return fig
 
 
@@ -627,14 +634,14 @@ def fig_trial_peaks(inputs: dict) -> plt.Figure:
     sets = [s for s in PRIMARY_SETS if (pk["set"] == s).any()]
     cols = 3
     nr = int(np.ceil(len(sets) / cols))
-    h = 4.6 * nr + 2.6
+    h = 4.6 * nr + 2.85                     # 0.25 in more at the bottom: the footer's dates are read off the data
     fig = plt.figure(figsize=(17, h))
     top = _header(fig, "At what lag does each trial's speed correlation peak?",
                   "Estimator B per trial: lag of the maximum of the prewhitened PER-vs-abdomen speed correlogram (−10..+10 s "
                   "around odor onset; sub-frame parabolic peak). Line = median over trials with 95 % CI (flies resampled); "
                   "grey band = ±50 ms; dashed = uniform reference (no preferred lag). Share of peaks at the ±1 s window "
                   "edge is written in each panel. Unstarved Sensitivity: pre, post, pooled (D1).", h)
-    gs = GridSpec(nr, cols, figure=fig, top=top - 0.04, bottom=1.5 / h, left=0.06, right=0.99, hspace=0.5, wspace=0.18)
+    gs = GridSpec(nr, cols, figure=fig, top=top - 0.04, bottom=1.75 / h, left=0.06, right=0.99, hspace=0.5, wspace=0.18)
     bins = np.arange(-1000, 1001, 50)
     axes = []
     for i, s in enumerate(sets):
@@ -667,7 +674,7 @@ def fig_trial_peaks(inputs: dict) -> plt.Figure:
         ax.set_xlabel(CORR_LABEL, fontsize=10)
         ax.set_ylabel("number of trials", fontsize=10)
         _style(ax)
-    _footer(fig, h, 0.65)
+    _footer(fig, h, 0.65, inputs)
     _legend(fig, [Patch(color=fst.NULL, alpha=0.18, label=BAND_LABEL),
                   Line2D([], [], color=fst.NULL, ls="--", lw=1.4, label="uniform reference (no preferred lag)"),
                   Line2D([], [], marker="D", ls="-", color=fst.TEXT, lw=3, label="median (diamond) and 95 % CI")], ncol=3, y=0.005)
@@ -796,7 +803,7 @@ def fig_vs_c3_g2(inputs: dict) -> plt.Figure:
                 ax.text(0.03, 1.12, title, transform=ax.transAxes, fontsize=FS + 1, fontweight="bold", color=fst.TEXT)
     _legend(fig, [Line2D([], [], color=fst.TEXT, lw=1.8, ls="--", label="G2 (10 Hz, raw, whole trial; Sensitivity: one curve)"),
                   Line2D([], [], color=fst.TEXT, lw=1.8, label="M (40 Hz)")], ncol=2, y=0.0)
-    _footer(fig, h, 0.6)
+    _footer(fig, h, 0.6, inputs)
     return fig
 
 

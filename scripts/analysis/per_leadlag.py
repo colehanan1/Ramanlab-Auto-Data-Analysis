@@ -394,24 +394,30 @@ def analysis_sets(trials: pd.DataFrame) -> dict[str, pd.Series]:
     return sets
 
 
-# The shared layer tags its cohort labels "(Dec)" / "(Nov)"; the real test dates are Odor10sP 2026-11-24..12-08
-# and day-window Sensitivity 2026-10-09..11-12 (Critic r1), so M names the ranges.
-TEST_RANGE = {"odor10sp": ("(Dec)", "(Nov 24 \u2013 Dec 8)"), "sensitivity": ("(Nov)", "(Oct 9 \u2013 Nov 12)")}
+# The data layer's cohort labels carry no date (Fix1212); M states the test dates of these cohorts, read off the
+# trial table it analyses, because the date confound has no shared test day to adjust on (spec §4.1).
+DATED_COHORTS = ("odor10sp", "sensitivity")
 
 
-def _dated(cohort: str) -> str:
-    old, new = TEST_RANGE[cohort]
-    return cd.COHORTS[cohort].label.replace(old, new)
-
-
-def set_label(set_id: str) -> str:
+def set_label(set_id: str, trials: pd.DataFrame) -> str:
+    """Display name of an analysis set. Odor10sP (and the Sensitivity cohort) carry their test dates from
+    ``trials``, M's trial table (``cd.date_range_text``, which raises rather than drop a date); the three
+    Sensitivity sets keep their D1 names, whose dates the figure footer states."""
     if set_id.startswith("sensitivity_"):
         return cd.SENSITIVITY_SET_LABELS[set_id.split("_", 1)[1]]
-    if set_id == "odor10sp_control":
-        return _dated("odor10sp") + ", control only"
-    if set_id in TEST_RANGE:
-        return _dated(set_id)
-    return cd.COHORTS[set_id].label
+    cohort = set_cohort(set_id)
+    if cohort not in DATED_COHORTS:
+        return cd.COHORTS[cohort].label
+    label = f"{cd.COHORTS[cohort].label} ({cd.date_range_text(trials, cohort)})"
+    return label + ", control only" if set_id == "odor10sp_control" else label
+
+
+def cohort_test_dates(trials: pd.DataFrame) -> dict:
+    """Each dated cohort's ``cd.date_range_text`` on ``trials`` and the number of test days they share."""
+    days = {c: set(pd.to_datetime(trials.loc[trials["cohort"] == c, "date"], format="ISO8601").dt.date)
+            for c in DATED_COHORTS}
+    return {**{c: cd.date_range_text(trials, c) for c in DATED_COHORTS},
+            "n_shared_days": len(set.intersection(*days.values()))}
 
 
 def set_cohort(set_id: str) -> str:
@@ -471,7 +477,7 @@ def primary_table(pairs: pd.DataFrame, trials: pd.DataFrame, *, n_boot: int) -> 
     for s in _present(sets, PRIMARY_SETS):
         for kind in KINDS:
             rows = _pair_rows(pairs, trials, sets[s], kind=kind, odors=shared)
-            recs.append(dict(set=s, label=set_label(s), kind=kind, **_summ(rows, "lag_s", n_boot=n_boot)))
+            recs.append(dict(set=s, label=set_label(s, trials), kind=kind, **_summ(rows, "lag_s", n_boot=n_boot)))
     return _frame(recs, PRIMARY_COLUMNS)
 
 
@@ -482,7 +488,7 @@ def condition_table(pairs: pd.DataFrame, trials: pd.DataFrame, *, n_boot: int) -
 
     def add(split, s, level, bounds, rows_of_kind):
         for kind in KINDS:
-            recs.append(dict(split=split, set=s, label=set_label(s), level=level, per_onset_from_s=bounds[0],
+            recs.append(dict(split=split, set=s, label=set_label(s, trials), level=level, per_onset_from_s=bounds[0],
                              per_onset_to_s=bounds[1], kind=kind, **_summ(rows_of_kind(kind), "lag_s", n_boot=n_boot)))
 
     cond = _present(sets, CONDITION_SETS)
@@ -513,7 +519,7 @@ def group_tests_table(pairs: pd.DataFrame, trial_peaks: pd.DataFrame, trials: pd
                       n_perm: int) -> pd.DataFrame:
     sets = analysis_sets(trials)
     shared = shared_odors(trials, sets)
-    lab_o10 = set_label("odor10sp")
+    lab_o10 = set_label("odor10sp", trials)
     in_contrast = trials["cohort"].isin(["odor10sp", "sensitivity"])
     recs = []
 
@@ -543,7 +549,7 @@ def group_tests_table(pairs: pd.DataFrame, trial_peaks: pd.DataFrame, trials: pd
     for w in cd.SENSITIVITY_SETS:
         m = cd.contrast_set_mask(trials, w) & in_contrast
         m &= ~((trials["cohort"] == "odor10sp") & (trials["group"] != "control"))
-        run("starvation_control_only", w, m, (set_label("odor10sp_control"), cd.SENSITIVITY_SET_LABELS[w]),
+        run("starvation_control_only", w, m, (set_label("odor10sp_control", trials), cd.SENSITIVITY_SET_LABELS[w]),
             adjust=True)
     run("training", "", sets["odor10sp"], ("trained", "control"), adjust=False, span=False)
     out = _frame(recs, GROUP_COLUMNS[:-1])
@@ -573,7 +579,7 @@ def window_tests_table(pairs: pd.DataFrame, trials: pd.DataFrame, *, n_boot: int
             rows = _pair_rows(pairs, trials, sets[s], kind=kind, odors=shared, span=False)
             res = ll.window_test(rows["lag_s"].to_numpy(float), rows["fly_id"].to_numpy(),
                                  rows["window"].to_numpy(), n_boot=n_boot, n_perm=n_perm)
-            recs.append(dict(set=s, label=set_label(s), kind=kind, **res))
+            recs.append(dict(set=s, label=set_label(s, trials), kind=kind, **res))
     out = _frame(recs, WINDOW_COLUMNS[:-1])
     out["p_holm"] = _holm_families(out, "p_signflip")
     return out[WINDOW_COLUMNS]
@@ -594,7 +600,8 @@ def jitter_table(refined: pd.DataFrame, trials: pd.DataFrame, *, n_jitter: int) 
                      & ok["onset_s"].between(SPAN[0], SPAN[1], inclusive="left")].copy()
             per["fly_id"] = per["trial_key"].map(fly)
             per["odor"] = per["trial_key"].map(odor)
-            recs.append(dict(set=s, label=set_label(s), kind=kind, **ll.jitter_null(per, moves, n_jitter=n_jitter)))
+            recs.append(dict(set=s, label=set_label(s, trials), kind=kind,
+                             **ll.jitter_null(per, moves, n_jitter=n_jitter)))
     out = _frame(recs, JITTER_COLUMNS[:-1])
     out["p_holm"] = _holm_families(out, "p_sync")
     return out[JITTER_COLUMNS]
@@ -672,14 +679,15 @@ def xcorr_tables(xc: dict, trials: pd.DataFrame, *, n_boot: int, n_perm: int):
                     warnings.simplefilter("ignore", RuntimeWarning)
                     res["null_lo"], res["null_hi"] = np.nanpercentile(draw_means, [2.5, 97.5], axis=0)
             pooled_parts.append(pd.DataFrame(dict(
-                segment=seg, set=s, label=set_label(s), lag_ms=lag_ms, **{k: res[k] for k in
+                segment=seg, set=s, label=set_label(s, trials), lag_ms=lag_ms, **{k: res[k] for k in
                 ("obs", "obs_lo", "obs_hi", "null", "null_lo", "null_hi", "coupling", "coupling_lo", "coupling_hi")},
                 n_trials=n_t, n_flies=n_f, underpowered=not powered)))
             keys = tr["trial_key"].to_numpy()[rows]
             pk = tp.loc[[(seg, k) for k in keys]]
             under = f"underpowered (n = {n_t} trials, {n_f} flies)"
             edge = float(pk["edge"][np.isfinite(pk["peak_lag"].to_numpy())].mean()) if powered else np.nan
-            base = dict(segment=seg, set=s, label=set_label(s), n_trials=n_t, n_flies=n_f, underpowered=not powered)
+            base = dict(segment=seg, set=s, label=set_label(s, trials), n_trials=n_t, n_flies=n_f,
+                        underpowered=not powered)
             if powered:
                 cp = ll.curve_peak(pc_c["mean"], pc_c["boot"], lags)
                 lo, hi = cp["lo"] * MS_PER_FRAME, cp["hi"] * MS_PER_FRAME
@@ -696,7 +704,7 @@ def xcorr_tables(xc: dict, trials: pd.DataFrame, *, n_boot: int, n_perm: int):
                                       else np.nan, frac_edge=edge, verdict=ll.lag_verdict(med, lo, hi)))
                 good = np.isfinite(cell["coupling"]).any(axis=1)
                 for c in fs.cluster_perm_test(cell["coupling"][good], flies[good], n_perm=n_perm):
-                    cluster_recs.append(dict(segment=seg, set=s, label=set_label(s),
+                    cluster_recs.append(dict(segment=seg, set=s, label=set_label(s, trials),
                                              start_ms=lag_ms[c["start"]], stop_ms=lag_ms[c["stop"] - 1],
                                              mass=c["mass"], p=c["p"]))
             else:
@@ -884,11 +892,17 @@ def peak_rows(trial_peaks: pd.DataFrame, trials: pd.DataFrame, segment: str = "s
     return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=["set", "trial_key", "peak_lag_ms", "edge"])
 
 
+FOOTER_FIGURES = frozenset({"M2", "M3", "M4", "M5", "M6"})        # per_leadlag_figs._footer: test dates needed
+
+
 def plot_inputs(p: SimpleNamespace, ids) -> dict:
     """Only what the figures in ``ids`` read (keys documented per figure in the plan)."""
     ids = set(ids)
     out: dict = {}
     csv = lambda name: pd.read_csv(p.out / name)       # noqa: E731
+    trials = m_trials(cd.load_trials()) if ids & FOOTER_FIGURES else None
+    if trials is not None:
+        out["test_dates"] = cohort_test_dates(trials)                  # the footer's date confound (Fix1212)
     if "M0" in ids:
         ex = csv("M0_examples.csv")
         out["examples"] = ex
@@ -898,7 +912,6 @@ def plot_inputs(p: SimpleNamespace, ids) -> dict:
         out["recovery"] = csv("M_sim_recovery.csv")
         out["gate"] = json.loads((p.out / "M_sim_gate.json").read_text()) if (p.out / "M_sim_gate.json").exists() else {}
     if "M2" in ids:
-        trials = m_trials(cd.load_trials())
         out["pairs"] = lag_dots(pd.read_parquet(p.data / "M_pairs.parquet"), trials)
         out["primary"] = csv("M_primary_lags.csv")
         out["jitter"] = csv("M_jitter_null.csv")
@@ -911,7 +924,6 @@ def plot_inputs(p: SimpleNamespace, ids) -> dict:
         out["pooled"] = csv("M_xcorr_pooled.csv")
         out["clusters"] = csv("M_xcorr_clusters.csv")
     if "M5" in ids:
-        trials = m_trials(cd.load_trials())
         out["trial_peaks"] = peak_rows(pd.read_parquet(p.data / "M_trial_peaks.parquet"), trials)
     if "M6" in ids:
         out["vs"] = csv("M_vs_C3_G2.csv")
