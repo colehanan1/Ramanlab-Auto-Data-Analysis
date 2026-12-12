@@ -276,11 +276,22 @@ def test_tuck_onset_is_labelled_a_proboscis_tuck_not_an_abdomen_tuck():
     assert "proboscis" in lab and "abdomen" not in lab
 
 
-def test_cohort_labels_state_the_real_date_ranges_not_dec_or_nov():
-    for c, rng in (("odor10sp", "24 Nov-8 Dec"), ("sensitivity", "9 Oct-12 Nov")):
-        lab = ind.cohort_label(c)
-        assert rng in lab and "(Dec)" not in lab and "(Nov)" not in lab
-    assert "24 Nov-8 Dec" in ind.set_label("odor10sp") and "9 Oct-12 Nov" in ind.set_label("sensitivity:pre")
+def test_cohort_labels_take_their_date_range_from_the_trial_table_not_from_typed_text():
+    """Dates come from cd.date_range_text on the table the figure shows; branch 0's labels carry no month."""
+    t = pd.DataFrame({"cohort": ["odor10sp", "odor10sp", "sensitivity", "sensitivity"],
+                      "date": ["2031-03-05", "2031-04-09", "2030-01-02", "2030-02-20"]})
+    assert "2031-03-05 to 2031-04-09" in ind.cohort_label("odor10sp", t)
+    assert "2030-01-02 to 2030-02-20" in ind.set_label("sensitivity:pre", t)
+    assert "2031-03-05 to 2031-04-09" in ind.set_label("contrast:odor10sp:pre:control", t)
+    for lab in (ind.cohort_label("odor10sp"), ind.set_label("sensitivity:post")):
+        assert "(Dec" not in lab and "(Nov" not in lab and "2026" not in lab and "Nov-" not in lab
+    assert not hasattr(ind, "COHORT_DATES")                      # no typed ranges left in code
+
+
+def test_o4_caption_dates_equal_the_data_dates(built):
+    words = _words(pi.FIGURES["O4_starved_minus_unstarved_R.png"](built))
+    for c in ("odor10sp", "sensitivity"):
+        assert cd.date_range_text(built["measures"], c) in words
 
 
 @pytest.mark.parametrize("name", FIGS)

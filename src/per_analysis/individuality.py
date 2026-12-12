@@ -121,16 +121,13 @@ def mean_powered(df: pd.DataFrame, value: str) -> bool:
     return d["fly_id"].nunique() >= MIN_FLIES and len(d) >= MIN_TRIALS
 
 
-# Real trial-date ranges of the O data (O_trial_measures.parquet `date`); branch 0's cohort labels say only
-# "(Dec)" / "(Nov)", which is wrong for both cohorts, so O replaces the month tag with the range.
-COHORT_DATES = {"odor10sp": "24 Nov-8 Dec", "sensitivity": "9 Oct-12 Nov"}
-
-
-def cohort_label(cohort: str) -> str:
+def cohort_label(cohort: str, trials: pd.DataFrame | None = None) -> str:
+    """Branch 0's month-free label; with ``trials`` (the table shown) the test dates come from the data
+    via ``cd.date_range_text``, never from typed text.  A cohort absent from ``trials`` gets no dates."""
     c = cd.COHORTS[cohort]
     lab = c.label
-    if cohort in COHORT_DATES:
-        lab = re.sub(r"\((Dec|Nov)\)", f"({COHORT_DATES[cohort]})", lab)
+    if trials is not None and (trials["cohort"] == cohort).any():
+        lab += f" ({cd.date_range_text(trials, cohort)})"
     return lab if "glue" in lab else f"{lab} · {c.glue} glue"
 
 
@@ -138,18 +135,18 @@ def is_contrast(set_name: str) -> bool:
     return set_name.startswith("contrast:")
 
 
-def set_label(set_name: str) -> str:
+def set_label(set_name: str, trials: pd.DataFrame | None = None) -> str:
     if is_contrast(set_name):
         _, s, which, side = set_name.split(":")
         if side == "starved":
-            return f"{cohort_label(s)} — trained + control, shared odors"
+            return f"{cohort_label(s, trials)} — trained + control, shared odors"
         if side == "control":
-            return f"{cohort_label(s)} — control only, shared odors"
-        return f"{set_label('sensitivity:' + which)}, shared odors"
+            return f"{cohort_label(s, trials)} — control only, shared odors"
+        return f"{set_label('sensitivity:' + which, trials)}, shared odors"
     if set_name.startswith("sensitivity:"):
         which = set_name.split(":", 1)[1]
-        return f"{cd.SENSITIVITY_SET_LABELS[which]} — {cohort_label('sensitivity')}"
-    return cohort_label(set_name)
+        return f"{cd.SENSITIVITY_SET_LABELS[which]} — {cohort_label('sensitivity', trials)}"
+    return cohort_label(set_name, trials)
 
 
 def analysis_sets(measures: pd.DataFrame) -> tuple[dict[str, pd.DataFrame], list[dict]]:

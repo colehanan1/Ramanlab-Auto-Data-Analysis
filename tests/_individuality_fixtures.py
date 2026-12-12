@@ -7,6 +7,7 @@ from per_analysis import coupling_data as cd
 _ODORS = list(cd.ODOR_LABELS)
 _IAA = "isoamylacetate-1"
 _PARAFFIN = "paraffinoil-100"
+_DAY0 = {"odor10sp": "2031-03-05", "sensitivity": "2030-01-02", "3oct_july": "2029-07-10"}   # fictional test days
 
 
 def _odor_order(rng, kind, n_trials):
@@ -36,6 +37,7 @@ def make_trials_and_traces(*, seed: int = 0, with_3oct: bool = False, small_coho
         first_ds_batch = "november_24_batch_1" if cohort == "odor10sp" else None
         for b in range(1, n_batch + 1):
             batch = first_ds_batch if (first_ds_batch and b == 1) else f"batch_{b}_{dataset[:3]}"
+            test_date = (pd.Timestamp(_DAY0[cohort]) + pd.Timedelta(days=7 * (b - 1))).strftime("%Y-%m-%d")
             orders = {ph: _odor_order(rng, cohort, n_trials) for ph in phases}
             for n in range(1, 4):
                 per_only = cohort == "3oct_july" and group == "trained" and b == 1 and n == 1
@@ -58,7 +60,7 @@ def make_trials_and_traces(*, seed: int = 0, with_3oct: bool = False, small_coho
                             mv = sp = ds = np.full(cd.N_FRAMES, np.nan, np.float32)
                         sig["abd_moving"].append(mv); sig["abd_speed"].append(sp); sig["abd_dist"].append(ds)
                         rows.append(dict(
-                            trial_key=f"{fly_id}/{ph}_{k}", cohort=cohort, dataset=dataset, batch=batch,
+                            trial_key=f"{fly_id}/{ph}_{k}", cohort=cohort, dataset=dataset, batch=batch, date=test_date,
                             fly_number=n, fly_id=fly_id, group=group, starved=starved, glue=glue, phase=ph,
                             trial_num=k, trial_pos=pos, odor=orders[ph][k - 1], has_abdomen=bool(has_abd),
                             rest_per_eu=1.5 + 0.2 * u + rng.normal(0, 0.05),

@@ -279,8 +279,8 @@ def _count(d: dict, set_name: str, measure: str = ind.PRIMARY) -> tuple[int, int
     return (int(r["n_trials_used"].iloc[0]), int(r["n_flies_used"].iloc[0])) if len(r) else (0, 0)
 
 
-def _panel_title(set_name: str, n: tuple[int, int] | None = None, extra: str = "") -> str:
-    head = ind.set_label(set_name).replace(" — ", " —\n", 1)
+def _panel_title(set_name: str, n: tuple[int, int] | None = None, extra: str = "", trials=None) -> str:
+    head = ind.set_label(set_name, trials).replace(" — ", " —\n", 1)
     lines = [head] + ([fst.n_text(*(n if n is not None else (0, 0)))] if n is not None else [])
     return "\n".join(lines + ([extra] if extra else []))
 
@@ -373,7 +373,7 @@ def _o1(d: dict):
         if len(holes):
             rects = [Rectangle((j - 0.5, i - 0.5), 1, 1) for i, j in holes]
             ax.add_collection(PatchCollection(rects, zorder=3, **empty_style))
-        ax.set_title(_panel_title(s, _count(d, s)), loc="left")
+        ax.set_title(_panel_title(s, _count(d, s), trials=d["measures"]), loc="left")
         ax.set_xticks(range(len(slots)))
         ax.set_xticklabels([str(k) for _, k in slots])
         ax.set_xlabel("trial number within the test phase")
@@ -430,7 +430,7 @@ def _o2(d: dict):
         ax.plot(x, f["mean"], "o", ms=3.5, color=col, zorder=3)
         ax.set_ylim(0, 1.18)
         ax.set_yticks([0, 0.2, 0.4, 0.6, 0.8, 1.0])
-        ax.set_title(_panel_title(s, (n_tr, len(f))), loc="left")
+        ax.set_title(_panel_title(s, (n_tr, len(f)), trials=d["measures"]), loc="left")
         ax.set_xlabel("flies, ranked by their mean")
         ax.xaxis.set_major_locator(matplotlib.ticker.MaxNLocator(integer=True))
         ax.set_ylabel("pre-odor abdomen movement (fraction of 10 s)" if i == 0 else "")
@@ -510,7 +510,7 @@ def _o3(d: dict):
         else:
             ax.tick_params(labelleft=False)
         ax.set_xlabel("repeatability (share of variance due to the fly)")
-        ax.set_title(_panel_title(s, _count(d, s)), loc="left")
+        ax.set_title(_panel_title(s, _count(d, s), trials=d["measures"]), loc="left")
         _style(ax)
         ax.yaxis.grid(False)
         ax.xaxis.grid(True, color=fst.GRID, lw=0.6)
@@ -566,7 +566,7 @@ def _o4(d: dict):
                     ax.plot([r["ci_lo"], r["ci_hi"]], [y, y], color=col, lw=1.4)
                 ax.plot(r["delta"], y, mk, ms=6, mfc=col if filled else "white", mec=col, zorder=3)
             n = _count(d, f"contrast:{c}:{which}:{'starved' if filled else 'control'}")
-            nm = ind.cohort_label(c)
+            nm = ind.cohort_label(c, d["measures"])
             leg.append(Line2D([], [], marker=mk, color=col, mfc=col if filled else "white", mec=col, ms=6, lw=1.4,
                               label=f"{nm}, {'trained + control' if filled else 'control only'}: "
                                     f"{fst.n_text(*n)}"))
@@ -597,8 +597,8 @@ def _o4(d: dict):
         fig, "Is fly-to-fly consistency different in starved and unstarved flies?",
         "Delta R with independent whole-fly-bootstrap 95 % CIs, no test; shared odors only, odor adjusted. Per-odor "
         "delta R is not estimable: each fly sees each shared odor once per phase (IAA twice in Odor10sP). Odor10sP "
-        "has no pre-test, so its side is its post-training test trials in every panel. Date (Odor10sP 24 Nov-8 Dec, Sensitivity 9 Oct-12 Nov) "
-        "and protocol are confounded with starvation; " + _glue_note(d, [*cohorts, "sensitivity"]) + ".")
+        "has no pre-test, so its side is its post-training test trials in every panel. Test dates (Odor10sP " + cd.date_range_text(d["measures"], "odor10sp") + ", Sensitivity "
+        + cd.date_range_text(d["measures"], "sensitivity") + ") and protocol are confounded with starvation; " + _glue_note(d, [*cohorts, "sensitivity"]) + ".")
     return fig
 
 
@@ -625,7 +625,7 @@ def _o5(d: dict):
                     f"p_holm = {_fmt_p(r['p_holm'])}")
         else:
             line = _under(r["n_flies"] if r is not None else len(j), r["n_trials"] if r is not None else n[0])
-        ax.set_title(_panel_title(s, n, line), loc="left")
+        ax.set_title(_panel_title(s, n, line, trials=d["measures"]), loc="left")
         ax.set_xlim(-0.03, 1.03)
         ax.set_ylim(-0.03, 1.03)
         ax.set_xlabel("pre-odor abdomen movement (fraction of 10 s)")
