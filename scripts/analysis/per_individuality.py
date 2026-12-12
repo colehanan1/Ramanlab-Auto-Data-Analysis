@@ -304,6 +304,42 @@ def _under(n_flies, n_trials) -> str:
     return f"underpowered (n = {int(n_flies)} flies, {int(n_trials)} trials)"
 
 
+def _glue_note(d: dict, sets) -> str:
+    """Say that glue differs only when the plotted sets carry more than one glue value."""
+    cohorts = {_cohort_of(s) for s in sets}
+    m = d["measures"]
+    glues = sorted(set(m.loc[m["cohort"].isin(cohorts), "glue"].astype(str)))
+    if len(glues) > 1:
+        return "glue differs between cohorts (see the panel titles)"
+    return f"all sets {glues[0]} glue" if glues else "glue not recorded"
+
+
+def _under_cell(r, series: str) -> str:
+    """O4 label for a cell that is not estimated: names the series and the floor that was missed."""
+    if r["measure"] in ind.BINARY:
+        ev = np.nanmin([r.get("n_events_starved", np.nan), r.get("n_events_unstarved", np.nan)])
+        if np.isfinite(ev) and ev < ind.MIN_EVENTS:
+            what = "tuck" if r["measure"] == "tuck_onset" else "response"
+            return f"{series}: underpowered ({int(ev)} {what} events, floor {ind.MIN_EVENTS})"
+    return f"{series}: " + _under(min(r["n_flies_starved"], r["n_flies_unstarved"]),
+                                  min(r["n_trials_starved"], r["n_trials_unstarved"]))
+
+
+def _p_floor_note(rep: pd.DataFrame) -> str:
+    n_perm = int(rep.loc[rep["powered"].astype(bool), "n_perm"].max())
+    floor = 1.0 / (n_perm + 1)
+    parts = []
+    for fam, g in rep.groupby("family", sort=False):
+        k = int(g["p_perm"].notna().sum())
+        if not k:
+            continue
+        best = min(1.0, floor * k)
+        parts.append(f"{stars(best) or 'no mark'} in the {k}-row {fam.replace('_', ' ')} family (p_holm {best:.3g})")
+    return (f"Permutation p cannot go below {floor:.3g} ({n_perm} permutations), so after Holm the best possible mark "
+            f"is " + " and ".join(parts) + ": a star count is not comparable across families or with R_adj. For the "
+            "yes/no rows p tests the overdispersion ratio (observed against permuted), not ICC(1).")
+
+
 def _primary_row(d: dict, set_name: str):
     r = d["repeatability"]
     r = r[(r["set"] == set_name) & (r["measure"] == ind.PRIMARY)]
@@ -364,7 +400,7 @@ def _o1(d: dict):
         fig, "Do restless flies stay restless from trial to trial?",
         "Movement = at least 10 deg from local rest until back at rest. Each row is one fly (a per-fly summary, "
         "because the fly is the object here); each cell is that fly's fraction of the 10 s before odor onset "
-        "spent moving. Odor10sP's pre-odor state comes after training. Cohorts differ in glue; " + WORDING + ".")
+        "spent moving. Odor10sP's pre-odor state comes after training; " + _glue_note(d, own) + "; " + WORDING + ".")
     return fig
 
 
@@ -386,9 +422,12 @@ def _o2(d: dict):
         if powered:
             nu = nul[(nul["set"] == s) & (nul["measure"] == ind.PRIMARY)].sort_values("rank")
             if len(nu):
-                band = ax.fill_between(nu["rank"], nu["null_lo"], nu["null_hi"], color=fst.NULL, alpha=0.45, lw=0)
-        ax.errorbar(x, f["mean"], yerr=[f["mean"] - f["ci_lo"], f["ci_hi"] - f["mean"]], fmt="o", ms=3.5, color=col,
-                    ecolor=col, elinewidth=0.9, capsize=0)
+                band = ax.fill_between(nu["rank"], nu["null_lo"], nu["null_hi"], color=fst.NULL, alpha=0.5, lw=0,
+                                       zorder=2)
+                for edge in ("null_lo", "null_hi"):
+                    ax.plot(nu["rank"], nu[edge], color=fst.TEXT2, lw=0.9, zorder=2)
+        ax.vlines(x, np.clip(f["ci_lo"], 0, 1), np.clip(f["ci_hi"], 0, 1), color=col, lw=0.8, alpha=0.3, zorder=1)
+        ax.plot(x, f["mean"], "o", ms=3.5, color=col, zorder=3)
         ax.set_ylim(0, 1.18)
         ax.set_yticks([0, 0.2, 0.4, 0.6, 0.8, 1.0])
         ax.set_title(_panel_title(s, (n_tr, len(f))), loc="left")
@@ -410,10 +449,10 @@ def _o2(d: dict):
                    frameon=False, fontsize=fst.FONT_MIN, ncol=1)
     fst.figure_header(
         fig, "Are some flies consistently more restless before the odor than others?",
-        "Each point is one fly's mean fraction of the 10 s before odor onset spent moving, with its 95 % t-interval "
-        "(a per-fly summary: the fly is the object here). Grey band: what the ranked fly means look like when fly "
-        "labels are permuted within each batch and trial slot. R_adj is the adjusted repeatability (primary "
-        "family: all panels, one Holm). Glue differs by cohort; " + WORDING + ".")
+        "Each point is one fly's mean fraction of the 10 s before odor onset spent moving (a per-fly summary: the "
+        "fly is the object here); faint lines are 95 % t-intervals, clipped to 0-1. Grey band: what the ranked "
+        "fly means look like when fly labels are permuted within each batch and trial slot. R_adj is the adjusted "
+        "repeatability (primary family: all panels, one Holm). " + _glue_note(d, own) + "; " + WORDING + ".")
     return fig
 
 
@@ -480,13 +519,16 @@ def _o3(d: dict):
                Patch(facecolor=fst.NULL, alpha=0.45), Line2D([], [], color=fst.TEXT2, lw=1.2)]
     fig.legend(handles, ["adjusted estimate with 95 % fly-bootstrap CI (cohort colour)",
                          "unadjusted (no covariates, no batch)", "permutation null, 0 to its 95th percentile",
-                         "null median"], loc="lower center", ncol=2, frameon=False, fontsize=fst.FONT_MIN)
+                         "null median"], loc="lower center", bbox_to_anchor=(0.5, 0.06), ncol=2, frameon=False,
+               fontsize=fst.FONT_MIN)
     fst.figure_header(
         fig, "Which behaviours are consistent traits of a fly within one session?",
         "R_adj = share of variance due to the fly after trial position, odor, phase and dataset, with batch as its "
         "own component in the denominator. Stars: permutation p, Holm within family (* < 0.05, ** < 0.01, "
         "*** < 0.001); the pre_frac_moving rows of all panels are one family, 3Oct July its own. "
-        + WORDING + "; cohorts are compared only in O4. Glue differs by cohort.")
+        + WORDING + "; cohorts are compared only in O4; " + _glue_note(d, own) + ".")
+    fig.text(0.07, 0.012, _wrap(_p_floor_note(rep), 190), ha="left", va="bottom", fontsize=fst.FONT_MIN,
+             color=fst.TEXT2)
     return fig
 
 
@@ -515,9 +557,8 @@ def _o4(d: dict):
                 r = r.iloc[0]
                 y = j + off
                 if not np.isfinite(r["delta"]):
-                    ax.text(0.32, y, _under(min(r["n_flies_starved"], r["n_flies_unstarved"]),
-                                            min(r["n_trials_starved"], r["n_trials_unstarved"])),
-                            va="center", ha="right", fontsize=fst.FONT_MIN, color=fst.TEXT2)
+                    ax.text(0.32, y, _under_cell(r, lab), va="center", ha="right", fontsize=fst.FONT_MIN,
+                            color=fst.TEXT2)
                     continue
                 if np.isfinite(r["ci_lo"]) and np.isfinite(r["ci_hi"]):
                     ax.plot([r["ci_lo"], r["ci_hi"]], [y, y], color=col, lw=1.4)
@@ -528,6 +569,8 @@ def _o4(d: dict):
                               label=f"{nm}, {'trained + control' if filled else 'control only'}: "
                                     f"{fst.n_text(*n)}"))
         ax.axvline(0, color=fst.TEXT2, lw=0.8)
+        ax.text(0, 0.015, " no difference", transform=ax.get_xaxis_transform(), ha="left", va="bottom",
+                fontsize=fst.FONT_MIN, color=fst.TEXT2)
         ax.set_ylim(len(measures) - 0.4, -0.6)
         ax.set_yticks(range(len(measures)))
         if i == 0:
@@ -553,7 +596,7 @@ def _o4(d: dict):
         "Delta R with independent whole-fly-bootstrap 95 % CIs, no test; shared odors only, odor adjusted. Per-odor "
         "delta R is not estimable: each fly sees each shared odor once per phase (IAA twice in Odor10sP). Odor10sP "
         "has no pre-test, so its side is its post-training test trials in every panel. Dec vs Nov (date) and "
-        "protocol are confounded with starvation; glue differs for 3Oct July (old).")
+        "protocol are confounded with starvation; " + _glue_note(d, [*cohorts, "sensitivity"]) + ".")
     return fig
 
 
@@ -593,8 +636,8 @@ def _o5(d: dict):
         fig, "Do restless flies respond more often?",
         "Each point is one fly (a per-fly summary: the fly is the object here): its mean pre-odor movement against "
         "its response rate. rho pairs restlessness on odd trials with responding on even trials (and the reverse), "
-        "centred within batch; p is a within-batch fly-label permutation, Holm across this table. Glue differs "
-        "by cohort; " + WORDING + ".")
+        "centred within batch; p is a within-batch fly-label permutation, Holm across this table; "
+        + _glue_note(d, own) + "; " + WORDING + ".")
     return fig
 
 

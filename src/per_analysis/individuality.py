@@ -32,10 +32,10 @@ REQUIRED_COLUMNS = ("trial_key", "cohort", "dataset", "batch", "fly_id", "group"
                     "trial_num", "trial_pos", "odor", "has_abdomen", "rest_per_eu", "responded", "tuck_onset")
 MEASURE_LABELS = {
     "pre_frac_moving": "Abdomen moving before the odor (fraction of the 10 s window)",
-    "pre_abd_speed": "Abdomen speed before the odor (mean, px/s)",
-    "pre_tip_sd": "Abdomen tip distance variability before the odor (SD)",
+    "pre_abd_speed": "Abdomen speed before the odor (mean, deg/s)",
+    "pre_tip_sd": "Abdomen tip distance variability before the odor (SD, eye widths)",
     "rest_per_eu": "Resting proboscis extension before the odor (eye units)",
-    "evoked_abd_change": "Abdomen speed change in the first 10 s of odor (px/s)",
+    "evoked_abd_change": "Abdomen speed change in the first 10 s of odor (deg/s)",
     "responded": "Responded to the odor (yes/no)",
     "tuck_onset": "Abdomen tuck at odor onset (yes/no)",
 }
@@ -288,7 +288,8 @@ def starved_vs_unstarved(cells: Mapping[tuple, dict], pairs: Sequence[dict],
     cols = ["measure", "stat", "cohort", "sens_set", "sens_set_label", "starved_set", "starved_label",
             "unstarved_set", "estimate_starved", "estimate_unstarved", "delta", "ci_lo", "ci_hi",
             "v_fly_starved", "v_fly_unstarved", "v_resid_starved", "v_resid_unstarved", "n_trials_starved",
-            "n_flies_starved", "n_trials_unstarved", "n_flies_unstarved", "shared_odors", "note"]
+            "n_flies_starved", "n_trials_unstarved", "n_flies_unstarved", "n_events_starved", "n_events_unstarved",
+            "shared_odors", "note"]
     ordered = sorted(pairs, key=lambda p: (cohort_rank.get(p["cohort"], 99), which_rank.get(p["which"], 99),
                                            label_rank.get(p["starved_label"], 99)))
     rows = []
@@ -304,6 +305,7 @@ def starved_vs_unstarved(cells: Mapping[tuple, dict], pairs: Sequence[dict],
                        v_resid_starved=g(a, "v_resid"), v_resid_unstarved=g(b, "v_resid"),
                        n_trials_starved=g(a, "n_trials"), n_flies_starved=g(a, "n_flies"),
                        n_trials_unstarved=g(b, "n_trials"), n_flies_unstarved=g(b, "n_flies"),
+                       n_events_starved=g(a, "n_events"), n_events_unstarved=g(b, "n_events"),
                        shared_odors=";".join(p["shared_odors"]), note="")
             if not (a and b and a.get("powered") and b.get("powered")):
                 row.update(note="underpowered", estimate_starved=np.nan, estimate_unstarved=np.nan)

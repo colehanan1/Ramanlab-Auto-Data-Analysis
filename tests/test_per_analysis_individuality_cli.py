@@ -169,3 +169,64 @@ def test_all_writes_every_output(dirs):
     _run("all", dirs)
     assert set(FIGS) | set(CSVS) <= {p.name for p in dirs[0].iterdir()}
     assert all(p.name.startswith("O_") for p in dirs[1].iterdir())
+
+
+# ---------------------------------------------------------------- Analyses review round 2
+def test_measure_labels_name_the_real_units():
+    labs = ind.MEASURE_LABELS
+    assert not any("px/s" in v for v in labs.values())        # abd_speed is a bend-angle speed
+    assert "deg/s" in labs["pre_abd_speed"] and "deg/s" in labs["evoked_abd_change"]
+    assert "eye widths" in labs["pre_tip_sd"]                 # abd_dist is in eye widths
+
+
+@pytest.mark.parametrize("name", FIGS)
+def test_figures_do_not_claim_glue_differs_when_every_set_is_new_glue(built, name):
+    words = _words(pi.FIGURES[name](built)).lower()
+    assert "all sets new glue" in words
+    assert "differ by cohort" not in words and "differs by cohort" not in words and "glue differs" not in words
+    assert "differ in glue" not in words
+
+
+def test_glue_note_states_a_difference_only_when_glues_differ():
+    m = pd.DataFrame({"cohort": ["odor10sp", "sensitivity", "3oct_july"], "glue": ["new", "new", "old"]})
+    assert "differ" in pi._glue_note({"measures": m}, ["odor10sp", "3oct_july"])
+    assert pi._glue_note({"measures": m}, ["odor10sp", "sensitivity:pre"]) == "all sets new glue"
+
+
+def test_o2_band_sits_above_recessive_intervals_that_stay_inside_0_1(built):
+    from matplotlib.collections import LineCollection, PolyCollection
+    fig = pi.FIGURES["O2_caterpillar_pre_frac_moving.png"](built)
+    saw_band = False
+    for ax in fig.axes:
+        bands = [c for c in ax.collections if isinstance(c, PolyCollection)]
+        ivs = [c for c in ax.collections if isinstance(c, LineCollection)]
+        for c in ivs:
+            ys = np.concatenate([np.asarray(s)[:, 1] for s in c.get_segments()])
+            assert ys.min() >= 0 and ys.max() <= 1
+            assert (c.get_alpha() or 1) <= 0.5
+            assert all(b.get_zorder() > c.get_zorder() for b in bands)
+        saw_band |= bool(bands)
+    assert saw_band
+    assert "clipped" in _words(fig)
+
+
+def test_o3_states_the_p_floor_best_mark_and_what_the_binary_p_tests(built):
+    words = _words(pi.FIGURES["O3_repeatability_vs_null.png"](built))
+    assert "cannot go below" in words and "best possible mark" in words
+    assert "overdispersion" in words and "not ICC(1)" in words
+
+
+def test_under_label_for_binary_cells_gives_the_event_count_and_series():
+    row = pd.Series(dict(measure="tuck_onset", n_flies_starved=23, n_flies_unstarved=206, n_trials_starved=207,
+                         n_trials_unstarved=1548, n_events_starved=19, n_events_unstarved=155))
+    assert pi._under_cell(row, "control only") == "control only: underpowered (19 tuck events, floor 20)"
+    cont = row.copy(); cont["measure"] = "pre_frac_moving"; cont["n_flies_starved"] = 6
+    assert pi._under_cell(cont, "control only") == "control only: underpowered (n = 6 flies, 207 trials)"
+
+
+def test_starved_vs_unstarved_reports_events_per_side(built):
+    assert {"n_events_starved", "n_events_unstarved"} <= set(built["starved_vs_unstarved"].columns)
+
+
+def test_o4_labels_the_null_line(built):
+    assert "no difference" in _words(pi.FIGURES["O4_starved_minus_unstarved_R.png"](built))
