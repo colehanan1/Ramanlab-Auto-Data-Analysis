@@ -19,6 +19,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import sys
 import textwrap
 import time
@@ -281,6 +282,7 @@ def _count(d: dict, set_name: str, measure: str = ind.PRIMARY) -> tuple[int, int
 
 def _panel_title(set_name: str, n: tuple[int, int] | None = None, extra: str = "", trials=None) -> str:
     head = ind.set_label(set_name, trials).replace(" — ", " —\n", 1)
+    head = re.sub(r" \((\d{4}-\d\d-\d\d to )", r"\n(\1", head)          # the date range gets its own line
     lines = [head] + ([fst.n_text(*(n if n is not None else (0, 0)))] if n is not None else [])
     return "\n".join(lines + ([extra] if extra else []))
 

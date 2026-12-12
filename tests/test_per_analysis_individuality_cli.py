@@ -298,3 +298,10 @@ def test_o4_caption_dates_equal_the_data_dates(built):
 def test_figures_never_say_dec_vs_nov_or_abdomen_tuck(built, name):
     words = _words(pi.FIGURES[name](built))
     assert "Dec vs Nov" not in words and "Abdomen tuck" not in words and "(Dec)" not in words and "(Nov)" not in words
+
+
+def test_panel_title_puts_the_date_range_on_its_own_line():
+    t = pd.DataFrame({"cohort": ["sensitivity"] * 2, "date": ["2030-01-02", "2030-02-20"]})
+    lines = pi._panel_title("sensitivity:pre", (10, 2), trials=t).split("\n")
+    assert any(l.startswith("(2030-01-02 to 2030-02-20)") for l in lines)
+    assert max(len(l) for l in lines) < 60                          # narrow enough for a three-panel row
