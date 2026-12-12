@@ -418,3 +418,32 @@ def test_r_code_has_no_hex_colour_literals():
     for rel in ("src/per_analysis/phase_portraits.py", "scripts/analysis/per_phase_portraits.py",
                 "scripts/analysis/per_phase_portraits_figs.py"):
         assert not re.findall(r"""["']#[0-9a-fA-F]{3,8}["']""", (root / rel).read_text()), rel
+
+
+@pytest.mark.parametrize("fig_id", ["R1", "R3", "R6"])
+def test_legends_text_boxes_and_footers_stay_clear(roots, fig_id):   # §18.3, §18.5: nothing covers data or leaves the figure
+    fig = figs.draw(fig_id, figs.plot_inputs(roots["plain"]))
+    try:
+        fig.canvas.draw()
+        rend = fig.canvas.get_renderer()
+        fb = fig.bbox
+        for ax in (a for a in fig.axes if a.get_gid() == "companion" and a.get_legend() is not None):
+            lb = ax.get_legend().get_window_extent(rend)
+            for a in (ax, *[c for c in fig.axes if c.bbox.bounds == ax.bbox.bounds]):
+                for ln in a.get_lines():
+                    if ln.get_gid() != "signal":
+                        continue
+                    xy = a.transData.transform(np.column_stack([ln.get_xdata(), ln.get_ydata()]))
+                    inside = (xy[:, 0] > lb.x0) & (xy[:, 0] < lb.x1) & (xy[:, 1] > lb.y0) & (xy[:, 1] < lb.y1)
+                    assert not inside.any()
+        ports = [a for a in fig.axes if a.get_gid() == "portrait" and a.get_visible()]
+        for ax in ports:
+            for t in ax.texts:
+                if "PER deflection: " in t.get_text():
+                    tb = t.get_window_extent(rend)
+                    assert tb.x1 <= ax.get_window_extent(rend).x1 + 0.12 * ax.get_window_extent(rend).width
+        for t in fig.texts:
+            tb = t.get_window_extent(rend)
+            assert tb.x0 >= fb.x0 - 1 and tb.x1 <= fb.x1 + 1
+    finally:
+        plt.close(fig)

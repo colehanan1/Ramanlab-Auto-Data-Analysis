@@ -296,6 +296,9 @@ def draw_companion(ax, inputs: dict, cid: str, win, *, title: str | None = None,
     tw.lines[0].set_gid("signal")
     st.shade_odor(ax, float(cell["odor_s"]))
     ax.set_xlim(*win)
+    for a in (ax, tw):                                   # headroom: the legend sits above both curves, never on them
+        lo, hi = a.get_ylim()
+        a.set_ylim(lo, hi + 0.34 * (hi - lo))
     ax.set_xlabel("time from odor onset (s)", fontsize=st.FONT_MIN)
     ax.set_gid("companion")
     tw.set_gid("companion")
@@ -347,7 +350,7 @@ def _make_figure(fig_w: float, rows: list[float], *, ncols: int, col_w: float, g
                  footer: str, with_key: bool, title: str, subtitle: str):
     """A figure with a gridspec of the given row heights (inches); header, key and footer are placed in the margins."""
     fig_w = max(fig_w, 11.5)
-    foot = _wrap(footer, int(fig_w * 13))
+    foot = _wrap(footer, int(fig_w * 11))
     n_foot = foot.count("\n") + 1
     bottom_in = 0.25 + 0.17 * n_foot + (0.55 if with_key else 0.0) + 0.15
     body = sum(rows)
@@ -455,6 +458,10 @@ def _arm_title(arm: str) -> str:
     return pp.cell_label(arm, "all", "pooled")
 
 
+def _box(c, width: int, *, compact: bool = False) -> str:
+    return "\n".join(_wrap(line, width) for line in box_lines(c, compact=compact))
+
+
 # --- R1 --------------------------------------------------------------------------------------------------
 
 def _draw_r1(inputs: dict):
@@ -463,7 +470,7 @@ def _draw_r1(inputs: dict):
     win = pp.WIN_CROSS_S
     col_w, gap, left = 4.4, 1.7, 1.1
     fig_w = left + len(arms) * col_w + (len(arms) - 1) * gap + 1.2
-    rows = [4.2, 1.95, 2.0, 0.85, 2.7, 1.0]
+    rows = [4.2, 1.95, 2.0, 1.45, 2.7, 1.0]
     fig, gs, bot, fig_h = _make_figure(
         fig_w, rows, ncols=len(arms), col_w=col_w, gap=gap, left=left, footer=footer_text("R1", inputs),
         with_key=True, title="Do starved and unstarved flies trace different abdomen–PER paths in the first 10 s "
@@ -477,7 +484,7 @@ def _draw_r1(inputs: dict):
         ax.set_title(_wrap(c["label"], 48) + "\n" + st.n_text(int(c["n_trials"]), int(c["n_flies"])),
                      fontsize=10, color=st.TEXT)
         if bool(c["powered"]):
-            ax.annotate("\n".join(box_lines(c)), xy=(0, 0), xycoords="axes fraction", xytext=(0, -46),
+            ax.annotate(_box(c, 64), xy=(0, 0), xycoords="axes fraction", xytext=(0, -46),
                         textcoords="offset points", ha="left", va="top", fontsize=st.FONT_MIN, color=st.TEXT)
         draw_companion(fig.add_subplot(gs[2, k]), inputs, cid, win)
         cax = fig.add_subplot(gs[4, k])
@@ -600,7 +607,7 @@ def _draw_r2(inputs: dict):
                           top=1 - top_in / fig_h, bottom=bot_in / fig_h)
     st.figure_header(fig, "Which moves first, the abdomen or the PER, in each cohort and split?", SUB_FOREST,
                      width=int(fig_w * 11))
-    foot = _wrap(footer_text("R2", inputs, correlogram=False), int(fig_w * 13))
+    foot = _wrap(footer_text("R2", inputs, correlogram=False), int(fig_w * 11))
     fig.text(0.01, 0.004, foot, ha="left", va="bottom", fontsize=st.FONT_MIN, color=st.TEXT2)
     axl = fig.add_subplot(gs[0, 0])
     axr = fig.add_subplot(gs[0, 1], sharey=axl)
@@ -701,7 +708,7 @@ def _draw_r6(inputs: dict):
             ax.set_title(f"{olabel} · {_wrap(arm_word, 34)}\n" + st.n_text(int(c["n_trials"]), int(c["n_flies"])),
                          fontsize=10, color=st.TEXT)
             if bool(c["powered"]):
-                ax.annotate("\n".join(box_lines(c, compact=True)), xy=(0, 0), xycoords="axes fraction",
+                ax.annotate(_box(c, 46, compact=True), xy=(0, 0), xycoords="axes fraction",
                             xytext=(0, -46), textcoords="offset points", ha="left", va="top",
                             fontsize=st.FONT_MIN, color=st.TEXT)
             draw_companion(fig.add_subplot(gs[4 * ri + 2, ci]), inputs, cid, win)
