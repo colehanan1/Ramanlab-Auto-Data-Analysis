@@ -51,6 +51,7 @@ LEVEL_TAG = {"trained": "trained", "control": "control", "responder": "resp.", "
 # split -> (R2 group header, group order)
 ZOOM_SPLITS = ("cohort", "check")          # R2: the primary question's rows get their own x-scale
 R2_DELAY_DROP_PT = 7.5                     # R2: pure-delay diamond sits this far below its row (clears the circle)
+R2_KEY_IN = 0.55                           # R2: height kept free for the two-row marker key (inches)
 R2_GROUPS = {"cohort": "cohort", "check": "checks", "training": "training", "responded": "PER response",
              "tuck": "onset tuck", "odor": "by odor"}
 R_TEST_ID = {"R3": "odor10sp_trained_vs_control", "R3b": "3oct_july_trained_vs_control"}
@@ -882,11 +883,11 @@ def _draw_r2(inputs: dict):
         labels[cid] = row_label(c)
     total = y + 1.5
     row_in = 0.27
-    fig_w, fig_h = 34.0, total * row_in + 3.6
+    fig_w, fig_h = 34.0, total * row_in + 3.6 + R2_KEY_IN
     fig = plt.figure(figsize=(fig_w, fig_h), facecolor="white")
     foot = _wrap(footer_text("R2", inputs, correlogram=False), int(fig_w * 11))
     foot_in = 0.2 * (foot.count("\n") + 1) + 0.2
-    top_in, bot_in = 0.055 * fig_h + 1.5, foot_in + 0.75
+    top_in, bot_in = 0.055 * fig_h + 1.5, foot_in + R2_KEY_IN + 0.75     # key sits under the x labels
     gs = fig.add_gridspec(1, 4, width_ratios=[3.2, 3.4, 3.4, 8.2], wspace=0.05, left=9.2 / fig_w, right=0.995,
                           top=1 - top_in / fig_h, bottom=bot_in / fig_h)
     st.figure_header(fig, "Which moves first, the abdomen or the PER, in each cohort and split?", SUB_FOREST,

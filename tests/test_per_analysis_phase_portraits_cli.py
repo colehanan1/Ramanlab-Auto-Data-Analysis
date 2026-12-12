@@ -739,6 +739,24 @@ def test_r2_explains_its_markers_and_names_the_guarded_rows_in_the_zoom(roots): 
         plt.close(fig)
 
 
+def test_r2_key_clears_the_axis_labels_and_the_footer(roots):     # open-items fix 2026-12-12 (the longer key)
+    fig = figs.draw("R2", figs.plot_inputs(roots["plain"]))
+    try:
+        fig.canvas.draw()
+        r = fig.canvas.get_renderer()
+        keys = [lg.get_window_extent(r) for lg in fig.legends]
+        assert keys
+        others = [t.get_window_extent(r) for ax in fig.axes if ax.get_visible()
+                  for t in [ax.xaxis.label, *ax.get_xticklabels()] if t.get_visible() and t.get_text()]
+        others += [t.get_window_extent(r) for t in fig.texts if t.get_text()]     # footer, group heads, header
+        assert others
+        for k in keys:
+            for o in others:
+                assert not k.overlaps(o), (k, o)
+    finally:
+        plt.close(fig)
+
+
 def test_git_commit_is_marked_dirty_when_the_tree_is_not_clean(tmp_path, monkeypatch):   # Critic review round 2, item 4
     import subprocess
     def git(*a):
