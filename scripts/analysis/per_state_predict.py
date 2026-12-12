@@ -542,7 +542,7 @@ def fig_n1(dec, *, threshold):
         title = _wrap(name)
         if len(d):
             title += "\n" + fig_style.n_text(int(d["panel_n_trials"].iloc[0]), int(d["panel_n_flies"].iloc[0]))
-        _style(ax, title, "fraction of the 10 s before odor with the abdomen moving",
+        _style(ax, title, "fraction of 10 s pre-odor, abdomen moving",
                "pooled " + response_label(threshold) + " rate" if ax is axs[0] else None)
         ax.set_ylim(0, 1)
         ax.set_xlim(*xlim)
@@ -553,11 +553,11 @@ def fig_n1(dec, *, threshold):
         bad = d[~_bool(d["floor_ok"])]
         rate = float(d["panel_rate"].iloc[0])
         ax.axhline(rate, color=fig_style.NULL, ls="--", lw=1.2)
-        ax.text(xlim[1], rate, "this panel's overall rate\n(no relationship)", ha="right", va="bottom", fontsize=9,
-                color=fig_style.TEXT2, bbox=dict(fc="white", ec="none", alpha=0.85, pad=1))
+        ax.text(0.98, 0.97, "dashed line = this panel's\noverall rate (no relationship)", transform=ax.transAxes,
+                ha="right", va="top", fontsize=9, color=fig_style.TEXT2)
         if len(bad):
             ax.plot(bad["x_mean"], bad["rate"], ls="none", marker="o", mfc="none", mec=fig_style.NULL, color=fig_style.NULL, ms=7)
-            ax.text(0.02, 0.97, f"underpowered (n = {int(bad['n_trials'].sum())} trials in {len(bad)} "
+            ax.text(0.02, 0.80, f"underpowered (n = {int(bad['n_trials'].sum())} trials in {len(bad)} "
                     "deciles; hollow grey)", transform=ax.transAxes, ha="left", va="top", fontsize=9,
                     color=fig_style.TEXT2, wrap=True)
         if len(ok):
@@ -1028,7 +1028,7 @@ def fig_n8(by_odor, *, threshold):
         ax.yaxis.grid(False)
         ax.set_xlim(*xlim)
         ax.axvline(0, color=N, ls="--", lw=1.2)
-        ax.text(0, 1.0, " 0 = no gain", transform=ax.get_xaxis_transform(), ha="left", va="bottom", fontsize=9,
+        ax.text(0, 0.0, " 0 = no gain", transform=ax.get_xaxis_transform(), ha="left", va="bottom", fontsize=9,
                 color=fig_style.TEXT2)
         if levels:
             ax.set_ylim(len(levels) - 0.4, -0.6)
