@@ -26,6 +26,7 @@ sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import numpy as np  # noqa: E402
+from matplotlib.ticker import FuncFormatter, NullFormatter, NullLocator  # noqa: E402
 import pandas as pd  # noqa: E402
 
 from per_analysis import coupling_data as cd  # noqa: E402
@@ -392,6 +393,7 @@ FIG_NAMES = ("N1_response_rate_vs_preodor_abdomen_activity.png", "N2_delta_auc_v
              "N3_calibration.png", "N4_coefficients.png", "N5_within_vs_between_fly.png",
              "N6_secondary_and_tertiary_targets.png", "N8_contrast_delta_auc_by_odor.png")
 HELDOUT_FIG = "N7_3oct_heldout.png"
+OR_TICKS = (0.25, 0.4, 0.5, 0.6, 0.8, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0)
 PRE_CAPTION = ("Pre set: starved, after training vs unstarved, naive. Odor10sP has no pre-test; "
                "its rows are always its test after training.")
 FEATURE_LABELS = {
@@ -915,6 +917,11 @@ def fig_n5(gee, *, threshold):
         _style(ax, title, "odds ratio per SD (GEE, robust 95 % CI)")
         ax.set_xscale("log")
         ax.set_xlim(*xlim)
+        ticks = [v for v in OR_TICKS if xlim[0] <= v <= xlim[1]]
+        ax.set_xticks(ticks if len(ticks) >= 3 else [1.0])
+        ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _p: f"{v:g}"))
+        ax.xaxis.set_minor_locator(NullLocator())
+        ax.xaxis.set_minor_formatter(NullFormatter())
         ax.yaxis.grid(False)
         ax.set_ylim(len(feats) - 0.4, -1.1)
         ax.set_yticks(range(len(feats)))
@@ -937,20 +944,24 @@ def fig_n5(gee, *, threshold):
                 ax.plot([r["or_lo"], r["or_hi"]], [i + off] * 2, color=T, lw=1.3)
                 ax.plot([r["odds_ratio"]], [i + off], marker=mk, mfc=mfc, color=T, ms=6, ls="none")
                 if np.isfinite(_num(r.get("p_holm"))) and r["p_holm"] < 0.05:
-                    ax.text(r["or_hi"] * 1.06, i + off, "*", ha="left", va="center", fontsize=11, color=T)
+                    # star left of the significant component's own interval, on its own row
+                    ax.text(r["or_lo"] / 1.06, i + off, "*", ha="right", va="center_baseline", fontsize=11,
+                            color=T)
         if not est:
             st = str(g["status"].iloc[0])
             msg = f"{st}"
             if "EPV" in st:
                 msg += (f"\n{int(g['n_events'].iloc[0])} events, {int(g['n_params'].iloc[0])} parameters "
                         f"(EPV {g['epv'].iloc[0]:.1f}; fitted only at EPV ≥ 10)")
-            _note(ax, msg)
+            _note(ax, "\n".join(textwrap.fill(p, 26) for p in msg.split("\n")),
+                  bbox=dict(boxstyle="square,pad=0.2", fc="white", ec="none"), zorder=5)
     ax8 = fig.add_subplot(gs[1, 3])
     ax8.axis("off")
     ax8.legend(handles=[Line2D([], [], color=T, marker="o", mfc=T, ls="-", label="within-fly (filled circle)"),
                         Line2D([], [], color=T, marker="s", mfc="white", ls="-", label="between-fly (open square)")],
                loc="center", fontsize=10, frameon=False, labelcolor=T)
-    _foot(fig, "* Holm-adjusted p < 0.05; Holm within each component (within-fly, between-fly) across all sets and features "
+    _foot(fig, "* marks the component (within or between) whose Holm p < 0.05, placed left of that component's "
+               "interval. Holm-adjusted; Holm within each component (within-fly, between-fly) across all sets and features "
                "shown. GEE is a sensitivity check; the primary test is N2.")
     return fig
 
@@ -958,7 +969,8 @@ def fig_n5(gee, *, threshold):
 # ----------------------------------------------------------------------------------------------------- N6
 def fig_n6(deltas, r2):
     fig = _new_fig(21, 7.5, "Do the pre-odor features also predict onset tucks or the size of the proboscis response?",
-                   "Secondary targets, exploratory. Left: ΔAUC (full minus B2) for an abdomen tuck at odor onset; right: "
+                   "Secondary targets, exploratory. Left: ΔAUC (full minus B2) for a proboscis tuck (retraction below rest) "
+                   "starting 0-3 s after odor onset; right: "
                    "ΔR² (full minus B2) for the peak proboscis extension in the first 10 s of odor. Bars are 95 % "
                    "flies-then-trials bootstrap intervals; grey bands are the feature-block permutation null (2.5-97.5 %). "
                    "Each Sensitivity set is shown separately.", top_in=1.45)

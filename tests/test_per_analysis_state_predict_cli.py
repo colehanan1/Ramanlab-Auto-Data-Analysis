@@ -320,3 +320,56 @@ def test_n5_draws_estimates_and_stars_for_a_fitted_set():
     fig = cli.fig_n5(pd.DataFrame(rows), threshold=2)
     assert "*" in _texts(fig) and "n = 100 trials, 20 flies" in _texts(fig)
     plt.close(fig)
+
+
+# ---- Analyses review round 2
+def test_n6_subtitle_calls_the_onset_tuck_a_proboscis_tuck():
+    fig = cli.fig_n6(pd.DataFrame(columns=["row_id"]), pd.DataFrame(columns=["row_id"]))
+    txt = " ".join(_texts(fig).split())
+    assert "abdomen tuck" not in txt
+    assert "proboscis tuck (retraction below rest) starting 0-3 s after odor onset" in txt
+    plt.close(fig)
+
+
+def _n5_rows(sig_comp="within"):
+    rows = []
+    for f in sp.STATE_FEATURES[:3]:
+        for c in ("within", "between"):
+            rows.append(dict(set="both_post", feature=f, component=c, odds_ratio=1.3 if c == sig_comp else 1.1,
+                             or_lo=0.9, or_hi=1.9, p_holm=0.01 if c == sig_comp else 0.5, status="ok",
+                             n_obs=100, n_groups=20, n_events=40, n_params=5, epv=8.0))
+    rows.append(dict(set="starved", feature="x", component="within", odds_ratio=np.nan, or_lo=np.nan, or_hi=np.nan,
+                     p_holm=np.nan, status="underpowered (EPV)", n_obs=414, n_groups=46, n_events=45, n_params=12,
+                     epv=3.8))
+    return pd.DataFrame(rows)
+
+
+def test_n5_star_sits_on_the_significant_component_row_left_of_its_interval():
+    fig = cli.fig_n5(_n5_rows("within"), threshold=2)
+    ax = [a for a in fig.axes if a.get_title().startswith("Sensitivity") or "Post" in a.get_title()][0]
+    stars = [t for t in ax.texts if t.get_text().strip().startswith("*")]
+    assert len(stars) == 3
+    for t in stars:
+        x, y = t.get_position()
+        assert y - round(y) == pytest.approx(-0.17, abs=1e-6), "star must sit at the within-fly row's own y"
+        assert x <= 0.9, "star must sit left of the interval's lower end"
+        assert t.get_ha() == "right"
+    assert "marks the component (within or between) whose Holm p < 0.05" in " ".join(_texts(fig).split())
+    plt.close(fig)
+
+
+def test_n5_x_axis_has_plain_decimal_ticks_and_the_epv_note_fits_its_axes():
+    fig = cli.fig_n5(_n5_rows(), threshold=2)
+    fig.canvas.draw()
+    r = fig.canvas.get_renderer()
+    for a in fig.axes:
+        if not a.get_visible() or not a.get_xlabel():
+            continue
+        labs = [t.get_text() for t in a.get_xticklabels()]
+        assert "1" in labs and len(labs) >= 3, labs
+        assert all(float(s) > 0 for s in labs) and not any("^" in s or "×" in s for s in labs), labs
+        assert not any(t.get_text() for t in a.get_xminorticklabels())
+        for t in a.texts:
+            if "EPV" in t.get_text():
+                assert t.get_window_extent(r).width <= a.get_window_extent(r).width, a.get_title()
+    plt.close(fig)
