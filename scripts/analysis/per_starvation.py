@@ -483,6 +483,16 @@ def _primary_table(t: pd.DataFrame, views: dict[str, bool]) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+def _relabel_placed(pl: pd.DataFrame, placed: dict[str, pd.DataFrame]) -> pd.DataFrame:
+    """Placed groups' ``label`` from the current data (cached cells may hold an older label text; no refit)."""
+    if not len(pl):
+        return pl
+    pl = pl.copy()
+    for n, d in placed.items():
+        pl.loc[(pl["kind"] == "placed") & (pl["name"] == n), "label"] = sv.placed_label(n, d)
+    return pl
+
+
 def analyze(meas: pd.DataFrame, traces, *, out_dir: Path, cache_dir: Path, params: Params, workers: int
             ) -> dict[str, pd.DataFrame]:
     start = _dt.datetime.now().isoformat(timespec="seconds")
@@ -555,7 +565,7 @@ def analyze(meas: pd.DataFrame, traces, *, out_dir: Path, cache_dir: Path, param
     res["T1_primary"] = _primary_table(res["T1_trend_tests"], views)
     res["T1_calibration"] = fr["calibration"]
     res["T3_odor_set"] = odor_tab
-    res["T3_placement"] = fr.get("placement", pd.DataFrame())
+    res["T3_placement"] = _relabel_placed(fr.get("placement", pd.DataFrame()), placed)
 
     if len(oct3):
         t2 = fr["t2"]
@@ -1044,7 +1054,7 @@ def _t3_sub(pl: pd.DataFrame, note: str, *, by_odor: bool) -> str:
 
 
 def _t3_title(pl: pd.DataFrame, by_odor: bool, measure: str | None = None) -> str:
-    who = "Odor10sP (Dec)" + (" and 3Oct July" if (pl["name"] == "3oct_july").any() else "")
+    who = "Odor10sP" + (" and 3Oct July" if (pl["name"] == "3oct_july").any() else "")
     if by_odor:
         return f"Odor by odor, where do the starved cohorts sit on the October scale for {sv.MEASURE_INFO[measure].noun}?"
     return f"Where do {who} flies sit on the October starvation scale?"

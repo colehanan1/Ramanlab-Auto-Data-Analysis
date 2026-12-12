@@ -534,11 +534,24 @@ T2_TEST_SETS = ("all", "3-octonol-0.1 #1")      # all odors; the trained odor at
 T2_SIGNAL_PART = {"abd_speed": "abdomen", "abd_dist": "abdomen", "per_eu": "per"}   # F4
 
 PLACED: dict[str, tuple[float, str]] = {
-    "odor10sp": (24.0, "Odor10sP trained + control (Dec, new glue, 24 h, tested after training)"),
-    "odor10sp_control": (24.0, "Odor10sP control only (Dec, new glue, 24 h, tested after training)"),
-    **{f"sensitivity_{s}": (1.0, f"{cd.SENSITIVITY_SET_LABELS[s]} (Oct–Nov, new glue, 1 h)") for s in SETS},
-    "3oct_july": (27.0, "3Oct July (Jul, old glue, ~27 h, tested after training)"),
+    "odor10sp": (24.0, "Odor10sP trained + control (new glue, 24 h, tested after training)"),
+    "odor10sp_control": (24.0, "Odor10sP control only (new glue, 24 h, tested after training)"),
+    **{f"sensitivity_{s}": (1.0, f"{cd.SENSITIVITY_SET_LABELS[s]} (new glue, 1 h)") for s in SETS},
+    "3oct_july": (27.0, "3Oct July (old glue, ~27 h, tested after training)"),
 }
+# The trial table's cohort of each placed group: its test dates are read from the data, never typed.
+PLACED_COHORT = {"odor10sp": "odor10sp", "odor10sp_control": "odor10sp", "3oct_july": "3oct_july",
+                 **{f"sensitivity_{s}": "sensitivity" for s in SETS}}
+
+
+def placed_label(name: str, rows: pd.DataFrame) -> str:
+    """``PLACED[name]``'s label with the group's test dates (``cd.date_range_text`` of ``rows``) before the first
+    comma of its bracket, e.g. ``"Odor10sP ... (2026-11-24 to 2026-12-08, new glue, ...)"``; no month names."""
+    base = PLACED[name][1]
+    if "date" not in rows.columns or "cohort" not in rows.columns:
+        return base
+    head, _, tail = base.rpartition("(")
+    return f"{head}({cd.date_range_text(rows, PLACED_COHORT[name])}, {tail}"
 
 
 def window_means(trace: np.ndarray, windows=T2_WINDOWS) -> np.ndarray:
@@ -745,7 +758,7 @@ def placement_table(ref: pd.DataFrame, placed: dict[str, pd.DataFrame], *, odors
             if 24 in levels:
                 base = _cell(ref_s[ref_s["level"] == 24], m, n_boot, seed)
             items = [("series_level", f"{lv} h", f"{lv} h", float(lv), ref_s[ref_s["level"] == lv]) for lv in levels]
-            items += [("placed", n, PLACED[n][1], PLACED[n][0], sel(d)) for n, d in placed.items()]
+            items += [("placed", n, placed_label(n, d), PLACED[n][0], sel(d)) for n, d in placed.items()]
             for kind, name, label, xh, d in items:
                 c, x, fl = _cell(d, m, n_boot, seed)
                 diff = dlo = dhi = np.nan

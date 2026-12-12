@@ -1190,3 +1190,26 @@ def test_no_change_label_sits_on_no_marker_or_error_bar_in_the_per_odor_figure(t
         bb = t.get_window_extent(rend)
         assert not [b for b in data if bb.overlaps(b)], t.get_text()
     plt.close(f)
+
+
+# --- open-items fix 2026-12-12 r1: no month tags; dates come from the data (cd.date_range_text) -------------
+def test_placed_labels_carry_no_month_tag_and_the_date_range_comes_from_the_data():
+    import re
+    s = _series()
+    ref = s[s["phase"] == "testing"].assign(m=0.25)
+    t = make_layer(with_3oct=True)["trials"]
+    o = t[t["cohort"] == "odor10sp"].assign(m=1.0)
+    j = t[t["cohort"] == "3oct_july"].assign(m=1.0)
+    odors = sorted(set(ref["odor"]))
+    p = sv.placement_table(ref, {"odor10sp": o, "3oct_july": j}, odors=odors, measures=("m",), n_boot=20, seed=0)
+    month = re.compile(r"\((?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\b|Oct.Nov")
+    for name, rows in (("odor10sp", o), ("3oct_july", j)):
+        lab = p.loc[p["name"] == name, "label"].iloc[0]
+        assert not month.search(lab), lab
+        assert cd.date_range_text(rows, rows["cohort"].iloc[0]) in lab, lab
+    assert not any(month.search(v[1]) for v in sv.PLACED.values())
+
+
+def test_t3_title_has_no_month_tag():
+    pl = pd.DataFrame({"name": ["odor10sp"]})
+    assert "(Dec)" not in ps._t3_title(pl, False)
