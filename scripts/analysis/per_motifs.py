@@ -753,7 +753,9 @@ CAP_PRE = ("Sensitivity three ways (pre = naive pre-test only; post = post-expos
 CAP_CONTRAST = ("Sensitivity three ways (pre: starved, after training vs unstarved, naive; post: post-exposure test; "
                 "pooled: both phases of the same flies, so its rows repeat flies of the other two Sensitivity panels).")
 CAP_BEFORE = "Odor10sP's 3 s before odor come after training (no pre-test)."
-CAP_JULY = "3Oct July is shown beside the Nov-Dec flies: July, old glue vs Nov–Dec, new glue."
+CAP_JULY = "3Oct July is shown beside the Oct–Dec flies: July, old glue vs Oct–Dec, new glue."
+CAP_DATES = ("Date confound: starved flies are Odor10sP 24 Nov to 8 Dec; unstarved flies are Sensitivity 9 Oct to 12 Nov "
+             "(the two overlap only in November); Sensitivity keeps the day window, 206 of 247 flies.")
 CAP_SHADE = "Shaded = odor on; the Sensitivity odor continues to 30 s, the Odor10sP odor ends at 10 s."
 CAP_UNDER = "Underpowered = fewer than 8 flies or 20 trials: drawn grey, not tested."
 _RC = {"font.size": 10, "axes.titlesize": 10, "axes.labelsize": 10, "xtick.labelsize": 9, "ytick.labelsize": 9,
@@ -907,7 +909,7 @@ def fig_p1(inp):
     sc = inp["P_scan"].iloc[0]
     n_txt = fig_style.n_text(int(sc["n_trials"]), int(sc["n_flies"]))
     fig = _fig(11.5, 8.6, f"Without labels, the frames fall into {K} recurring proboscis + abdomen patterns ({S} stable)",
-               f"UMAP of {len(emb)} frames drawn fly-balanced from the Nov/Dec flies (Odor10sP + Sensitivity); {n_txt}. "
+               f"UMAP of {len(emb)} frames drawn fly-balanced from the Oct-Dec flies (Odor10sP + Sensitivity); {n_txt}. "
                "Outline = the 80 % of a motif's points nearest its median point; dashed grey = unstable "
                "(bootstrap Jaccard < 0.75). Density is log-scaled.",
                "Axes are arbitrary UMAP units; motif numbers match P_motifs.csv.")
@@ -1566,7 +1568,7 @@ def fig_p8(inp):
                "Difference in the share of frames per motif between the two sides: mean of the per-odor differences over the shared "
                "odors, first 10 s of odor; bars = 95 % bootstrap over flies; p = fly-level permutation"
                + (" (3Oct July trained vs control: batch-level)" if batch else "") + "; " + _contrast_holm(con) + ".",
-               _caps(CAP_CONTRAST, CAP_N_CONTRAST, CAP_UNDER, "Date confound: all starved flies Dec, all unstarved Nov.",
+               _caps(CAP_CONTRAST, CAP_N_CONTRAST, CAP_UNDER, CAP_DATES,
                      (CAP_JULY + " 3Oct July trained vs control is a " + motif_usage.BATCH_NOTE
                       + ", with its minimum detectable difference (MDD) in the panel title.") if july_rows else ""),
                top=0.88, bottom=0.12)

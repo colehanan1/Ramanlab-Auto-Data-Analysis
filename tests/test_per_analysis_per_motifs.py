@@ -507,3 +507,9 @@ def test_p6_acceptance_label_sits_in_white_space(inputs):                  # r3 
         assert not bb.overlaps(p.get_window_extent()), "label sits on a bar"
     y_line = ax.transData.transform((0.0, 0.8))[1]
     assert bb.y0 >= y_line or bb.y1 <= y_line, "label straddles the acceptance line"
+
+
+def test_p8_date_confound_caption_states_the_real_dates(inputs):           # Critic review round 1, item 1
+    txt = _texts(cli.FIGURES["P8_usage_contrasts.png"](_without_3oct(inputs)))
+    assert "all starved flies Dec" not in txt and "all unstarved Nov" not in txt
+    assert "Odor10sP 24 Nov" in txt and "8 Dec" in txt and "Sensitivity 9 Oct" in txt and "12 Nov" in txt
