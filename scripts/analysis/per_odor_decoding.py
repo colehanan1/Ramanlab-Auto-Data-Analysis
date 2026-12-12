@@ -847,8 +847,10 @@ def _csv(out_dir, name) -> pd.DataFrame:
     return pd.read_csv(Path(out_dir) / name)
 
 
-def _set_n(df: pd.DataFrame) -> dict:
-    g = df.groupby("sensitivity_set")[["n_trials", "n_flies"]].max()
+def _set_n(prim: pd.DataFrame) -> dict:
+    """Each set's n trials / n flies, from Q_primary.csv (the set's own primary rows), never from a per-odor,
+    per-pair or per-cohort row of the figure's own table."""
+    g = prim.groupby("sensitivity_set")[["n_trials", "n_flies"]].first()
     return {s: (int(g.loc[s, "n_trials"]), int(g.loc[s, "n_flies"])) for s in SETS if s in g.index}
 
 
@@ -893,6 +895,16 @@ def _legend_handles(items):
     return out
 
 
+def _tested_estimate(r, prim_row=None):
+    """(bar value, interval low, interval high) of a Q_decoders row: the balanced accuracy on the fold repeats the
+    null was scored on (`ba_perm_folds`, 1 repeat in a --perm-repeats 1 run), so a bar is always compared with the
+    null it was tested against. The position-preserving row takes Q_primary's estimate and interval."""
+    if prim_row is not None:
+        return float(prim_row["estimate"]), float(prim_row["ci_lo"]), float(prim_row["ci_hi"])
+    t = r["ba_perm_folds"] if np.isfinite(r["null_lo"]) and np.isfinite(r["ba_perm_folds"]) else r["ba"]
+    return float(t), float(r["ba_lo"]), float(r["ba_hi"])
+
+
 def fig_accuracy(dec: pd.DataFrame, prim: pd.DataFrame):
     """Q1: balanced accuracy of every decoder, one panel per Sensitivity set."""
     rows = []                                   # (variant, label, family, style)
@@ -907,7 +919,7 @@ def fig_accuracy(dec: pd.DataFrame, prim: pd.DataFrame):
              ("batch_logistic", "batch (control)", None, "control"),
              ("batch_position_logistic", "batch × trial (leak ceiling, control)", None, "control"),
              (POSITION_NULL, "PER + abdomen vs batch-consistent position-preserving null", "both", "posnull")]
-    ns = _set_n(dec)
+    ns = _set_n(prim)
     fig, axes = plt.subplots(1, len(SETS), figsize=(24, 9.5), sharex=True, sharey=True)
     y = np.arange(len(rows))[::-1]
     for ax, s in zip(axes, SETS):
@@ -916,21 +928,22 @@ def fig_accuracy(dec: pd.DataFrame, prim: pd.DataFrame):
             r = _row(d, variant=variant)
             if r is None:
                 continue
+            tested, lo, hi = _tested_estimate(r, _row(prim, sensitivity_set=s, key="beyond_position")
+                                              if variant == POSITION_NULL else None)
             col = FAMILY_COLOR.get(fam, st.TEXT2)
             if np.isfinite(r["null_lo"]):
                 ax.barh(yy, r["null_hi"] - r["null_lo"], left=r["null_lo"], height=0.86, color=st.NULL, alpha=0.45,
                         lw=0, zorder=0, hatch="////" if style == "posnull" else None)
             kw = dict(height=0.6, zorder=2, lw=1.4)
             if style in ("window", "batch_window", "posnull"):
-                ax.barh(yy, r["ba"], color=col, edgecolor="white" if style == "batch_window" else col,
+                ax.barh(yy, tested, color=col, edgecolor="white" if style == "batch_window" else col,
                         hatch="xx" if style == "batch_window" else None, **kw)
             elif style in ("pre", "batch_pre"):
-                ax.barh(yy, r["ba"], facecolor="white", edgecolor=col, hatch="xx" if style == "batch_pre" else "//", **kw)
+                ax.barh(yy, tested, facecolor="white", edgecolor=col, hatch="xx" if style == "batch_pre" else "//", **kw)
             else:
-                ax.barh(yy, r["ba"], facecolor="white", edgecolor=st.TEXT2, **kw)
-            ax.errorbar(r["ba"], yy, xerr=[[r["ba"] - r["ba_lo"]], [r["ba_hi"] - r["ba"]]], color=st.TEXT, lw=1.2,
-                        capsize=3, zorder=3)
-            ax.text(max(r["ba_hi"], r["null_hi"] if np.isfinite(r["null_hi"]) else 0) + 0.008, yy, f"{r['ba']:.3f}",
+                ax.barh(yy, tested, facecolor="white", edgecolor=st.TEXT2, **kw)
+            ax.plot([lo, hi], [yy, yy], color=st.TEXT, lw=1.2, zorder=3, marker="|", ms=7)
+            ax.text(max(hi, r["null_hi"] if np.isfinite(r["null_hi"]) else 0) + 0.008, yy, f"{tested:.3f}",
                     va="center", fontsize=9, color=st.TEXT)
         ax.axvline(1 / 8, color=st.TEXT2, lw=1, ls=":", zorder=1)
         ax.set_yticks(y)
@@ -951,15 +964,28 @@ def fig_accuracy(dec: pd.DataFrame, prim: pd.DataFrame):
         ("patch", NULL_NAME + " behind each bar", dict(facecolor=st.NULL, alpha=0.45)),
         ("patch", "hatched band = batch-consistent position-preserving null", dict(facecolor=st.NULL, alpha=0.45, hatch="////")),
         ("line", "chance (1/8)", dict(color=st.TEXT2, ls=":")),
-        ("line", "95 % fly bootstrap", dict(color=st.TEXT, marker="|"))])
+        ("line", "95 % fly bootstrap", dict(color=st.TEXT, marker="|")),
+        ("line", "★ = primary decoder (Q_primary.csv)", dict(color=st.TEXT, marker="*", ls="", ms=11))])
     fig.legend(handles=leg, loc="lower center", ncol=5, frameon=False, fontsize=9, bbox_to_anchor=(0.5, 0.045))
     fig.subplots_adjust(left=0.2, right=0.985, top=0.76, bottom=0.2, wspace=0.05)
     _header(fig, q1_title(prim),
-            "Balanced accuracy of a multinomial logistic decoder, 5-fold fly-grouped cross-validation × 10 repeats (whole "
-            "batches held out where marked); error bars = 95 % fly bootstrap; bands = " + NULL_NAME + ". Panels: Odor10sP "
+            "Balanced accuracy of a multinomial logistic decoder, 5-fold fly-grouped cross-validation (whole "
+            "batches held out where marked). Each bar is the accuracy on the fold repeats its null was scored on; whiskers = 95 % "
+            "fly bootstrap; bands = " + NULL_NAME + ". Panels: Odor10sP "
             "testing + Sensitivity pre-test / post-test / both (D1). Primary family: Q_primary.csv, 18 rows, Holm.",
             ORDER_CAPTION)
     return fig
+
+
+COMPARISON_LABELS = {
+    "per_adds_logistic": "PER + abdomen minus abdomen only (logistic)",
+    "per_beats_pre": "PER only, odor window minus pre-odor (logistic)",
+    "abdomen_beats_pre": "abdomen only, odor window minus pre-odor (logistic)",
+    "summary_vs_binned": "PER + abdomen, summary features minus binned traces (logistic)",
+    "xgboost_vs_logistic": "PER + abdomen, xgboost minus logistic",
+    "abdomen_adds_xgboost": "PER + abdomen minus PER only (xgboost)",
+    "xgboost_beats_pre": "PER + abdomen, odor window minus pre-odor (xgboost)",
+    "abdomen_adds_summary": "PER + abdomen minus PER only (summary features, logistic)"}
 
 
 def fig_paired(pairs: pd.DataFrame, prim: pd.DataFrame):
@@ -968,11 +994,12 @@ def fig_paired(pairs: pd.DataFrame, prim: pd.DataFrame):
     names = {"beyond_pre_odor": "PER + abdomen minus pre-odor (primary)",
              "beyond_pre_odor_batch_held_out": "same, whole batches held out (primary)",
              "abdomen_adds": "PER + abdomen minus PER only (primary)"}
-    ns = _set_n(pairs)
+    ns = _set_n(prim)
     n_rows = len(keys) + len(COMPARISONS)
     fig, axes = plt.subplots(1, len(SETS), figsize=(24, 9), sharex=True, sharey=True)
     y = np.arange(n_rows)[::-1]
-    labels = [names[k] for k in keys] + [f"{c[0].replace('_', ' ')}  ({c[2]} − {c[1]})" for c in COMPARISONS]
+    labels = ["\n".join(textwrap.wrap(l, 46)) for l in
+              [names[k] for k in keys] + [COMPARISON_LABELS[c[0]] for c in COMPARISONS]]
     for ax, s in zip(axes, SETS):
         recs = []
         for k in keys:
@@ -1017,7 +1044,10 @@ def _short_set(s):
     return {"pre": "Pre-exposure (naive)", "post": "Post-exposure", "pooled": "Pre + Post pooled"}[s]
 
 
-def fig_confusion(conf: pd.DataFrame):
+CONF_VMAX = 0.4          # the confusion cells are 0.03-0.39; a 0..1 scale left them all near-white
+
+
+def fig_confusion(conf: pd.DataFrame, prim: pd.DataFrame):
     """Q3: row-normalised confusion matrices, sets x families."""
     odors = list(dict.fromkeys(conf["true_odor"]))
     K = len(odors)
@@ -1026,6 +1056,7 @@ def fig_confusion(conf: pd.DataFrame):
     gs = fig.add_gridspec(len(SETS), len(fams) + 1, width_ratios=[1, 1, 1, 0.04], left=0.12, right=0.9,
                           top=0.88, bottom=0.11, hspace=0.62, wspace=0.34)
     im = None
+    ns = _set_n(prim)
     for i, s in enumerate(SETS):
         for j, fam in enumerate(fams):
             ax = fig.add_subplot(gs[i, j])
@@ -1035,12 +1066,12 @@ def fig_confusion(conf: pd.DataFrame):
             for r in d.itertuples():
                 M[odors.index(r.true_odor), odors.index(r.pred_odor)] = r.frac
                 ntr[r.true_odor] = r.n_trials
-            im = ax.imshow(M, cmap="Greys", vmin=0, vmax=1, aspect="equal")
+            im = ax.imshow(M, cmap="Greys", vmin=0, vmax=CONF_VMAX, aspect="equal")
             for a in range(K):
                 for b in range(K):
                     if np.isfinite(M[a, b]):
                         ax.text(b, a, f"{M[a, b]:.2f}", ha="center", va="center", fontsize=9,
-                                color="white" if M[a, b] > 0.5 else st.TEXT)
+                                color="white" if M[a, b] > 0.6 * CONF_VMAX else st.TEXT)
             ax.set_xticks(range(K))
             ax.set_xticklabels([cd.ODOR_LABELS.get(o, o) for o in odors], rotation=60, ha="right", fontsize=9)
             ax.set_yticks(range(K))
@@ -1051,16 +1082,14 @@ def fig_confusion(conf: pd.DataFrame):
                 ax.set_yticklabels([])
             if i == len(SETS) - 1:
                 ax.set_xlabel("predicted odor")
-            nt = int(d.groupby("true_odor")["n_trials"].first().sum()) if len(d) else 0
-            nf = int(d["n_flies"].max()) if len(d) else 0
-            ax.set_title(f"{FAMILY_NAME[fam]}\n" + _panel_title(s, (nt, nf), width=44), loc="left")
+            ax.set_title(f"{FAMILY_NAME[fam]}\n" + _panel_title(s, ns.get(s), width=44), loc="left")
             ax.tick_params(labelsize=9)
     cax = fig.add_subplot(gs[:, -1])
     cb = fig.colorbar(im, cax=cax)
-    cb.set_label("share of the true odor's trials (row-normalised)")
+    cb.set_label(f"share of the true odor's trials (row-normalised; colour capped at {CONF_VMAX:g};\n"
+                 f"gold line = chance 1/{K})", color=st.TEXT)
     cb.ax.tick_params(labelsize=9)
     cax.axhline(1 / K, color=st.BOTH, lw=2)
-    cax.text(1.15, 1 / K, f"chance 1/{K}", transform=cax.get_yaxis_transform(), va="center", fontsize=9, color=st.BOTH)
     _header(fig, "Which odors the decoders confuse",
             "Out-of-fold predictions of the logistic decoders on the odor window (−2..+10 s), pooled over the 10 fold repeats; "
             "rows sum to 1, so a perfect decoder has a dark diagonal. Descriptive; no test. Rows = Sensitivity set, columns "
@@ -1068,17 +1097,18 @@ def fig_confusion(conf: pd.DataFrame):
     return fig
 
 
-def fig_recall(rec: pd.DataFrame):
+def fig_recall(rec: pd.DataFrame, prim: pd.DataFrame):
     """Q4: per-odor recall by family; Holm stars on the combined decoder."""
     odors = list(dict.fromkeys(rec["odor"]))
-    ns = _set_n(rec)
+    ns = _set_n(prim)
     fig, axes = plt.subplots(len(SETS), 1, figsize=(18, 17), sharex=True, sharey=True)
     off = {"per": -0.25, "abdomen": 0.0, "both": 0.25}
     for ax, s in zip(axes, SETS):
         for k, o in enumerate(odors):
             b = _row(rec, sensitivity_set=s, family="both", odor=o)
             if b is not None and np.isfinite(b["null_lo"]):
-                ax.axvspan(k - 0.4, k + 0.4, ymin=0, ymax=1, color=st.NULL, alpha=0.18, lw=0, zorder=0)
+                ax.fill_between([k - 0.4, k + 0.4], [b["null_lo"]] * 2, [b["null_hi"]] * 2, color=st.NULL, alpha=0.3,
+                                lw=0, zorder=0)
                 ax.plot([k - 0.4, k + 0.4], [b["null_lo"]] * 2, color=st.NULL, lw=1.2, zorder=1)
                 ax.plot([k - 0.4, k + 0.4], [b["null_hi"]] * 2, color=st.NULL, lw=1.2, zorder=1)
             for fam in ("per", "abdomen", "both"):
@@ -1122,11 +1152,11 @@ def fig_recall(rec: pd.DataFrame):
     return fig
 
 
-def fig_pairwise(auc: pd.DataFrame):
+def fig_pairwise(auc: pd.DataFrame, prim: pd.DataFrame):
     """Q5: lower-triangle pairwise AUC of the combined decoder, one matrix per set."""
     odors = list(dict.fromkeys(list(auc["odor_a"]) + list(auc["odor_b"])))
     K = len(odors)
-    ns = _set_n(auc)
+    ns = _set_n(prim)
     fig = plt.figure(figsize=(26, 10.5))
     gs = fig.add_gridspec(1, len(SETS) + 1, width_ratios=[1, 1, 1, 0.03], left=0.1, right=0.95, top=0.74,
                           bottom=0.2, wspace=0.12)
@@ -1162,16 +1192,17 @@ def fig_pairwise(auc: pd.DataFrame):
     return fig
 
 
-def fig_time_resolved(tr: pd.DataFrame):
+def fig_time_resolved(tr: pd.DataFrame, prim: pd.DataFrame):
     """Q6: balanced accuracy of 1 s windows around odor onset."""
-    ns = _set_n(tr)
+    ns = _set_n(prim)
     fig, axes = plt.subplots(len(SETS), 1, figsize=(17, 16), sharex=True, sharey=True)
     for ax, s in zip(axes, SETS):
-        st.shade_odor(ax, 10.0)
         ax.axvline(0, color=st.TEXT, lw=1)
+        ax.axvline(10.0, color=st.TEXT2, lw=1, ls="--")                 # odor window = two edge lines, no tinted shade
         for fam in ("per", "abdomen", "both"):
             d = tr[(tr["sensitivity_set"] == s) & (tr["family"] == fam)].sort_values("center_s")
-            ax.fill_between(d["center_s"], d["ba_lo"], d["ba_hi"], color=FAMILY_COLOR[fam], alpha=0.18, lw=0)
+            if fam == "both":                                           # the one bootstrap band; the others are lines
+                ax.fill_between(d["center_s"], d["ba_lo"], d["ba_hi"], color=FAMILY_COLOR[fam], alpha=0.18, lw=0)
             ax.plot(d["center_s"], d["ba"], color=FAMILY_COLOR[fam], lw=1.8, marker=FAMILY_MARK[fam], ms=4)
         d = tr[(tr["sensitivity_set"] == s) & (tr["family"] == "both")].sort_values("center_s")
         ok = d["null_lo"].notna()
@@ -1183,24 +1214,25 @@ def fig_time_resolved(tr: pd.DataFrame):
         st.style_axes(ax)
     axes[-1].set_xlabel("time from odor onset (s), centre of the 1 s window")
     leg = _legend_handles([
-        ("line", "PER only (band: 95 % fly bootstrap)", dict(color=st.PER, marker="o")),
+        ("line", "PER only", dict(color=st.PER, marker="o")),
         ("line", "abdomen only", dict(color=st.ABD, marker="s")),
         ("line", "PER + abdomen", dict(color=st.BOTH, marker="D")),
+        ("patch", "PER + abdomen: 95 % fly bootstrap band", dict(facecolor=st.BOTH, alpha=0.18)),
         ("patch", "within-fly permutation null, 95 % (PER + abdomen)", dict(facecolor=st.NULL, alpha=0.5)),
-        ("patch", "odor, first 10 s", dict(facecolor=st.ODOR_SHADE)),
+        ("line", "odor on at 0 s (solid), off at 10 s (dashed; first 10 s of the odor only)", dict(color=st.TEXT2, ls="--")),
         ("line", "chance (1/8)", dict(color=st.TEXT2, ls=":"))])
-    fig.legend(handles=leg, loc="lower center", ncol=3, frameon=False, fontsize=9, bbox_to_anchor=(0.5, 0.035))
-    fig.subplots_adjust(left=0.07, right=0.98, top=0.84, bottom=0.13, hspace=0.35)
+    fig.legend(handles=leg, loc="lower center", ncol=3, frameon=False, fontsize=9, bbox_to_anchor=(0.5, 0.025))
+    fig.subplots_adjust(left=0.07, right=0.98, top=0.84, bottom=0.14, hspace=0.35)
     _header(fig, "When the odor becomes decodable",
             "Logistic decoder on 1 s windows of the rest-relative signals, without the −2..0 s re-baseline, so the curve before "
             "0 s is what the pre-odor state alone predicts. Fly-grouped folds (2 repeats); 95 % fly bootstrap; null = within-fly "
-            "permutation (100). Descriptive. Panels: Odor10sP testing + Sensitivity pre / post / both (D1).", ORDER_CAPTION)
+            "permutation (100). Only the PER + abdomen curve carries a bootstrap band. Descriptive. Panels: Odor10sP testing + Sensitivity pre / post / both (D1).", ORDER_CAPTION)
     return fig
 
 
-def fig_subsets(sub: pd.DataFrame):
+def fig_subsets(sub: pd.DataFrame, prim: pd.DataFrame):
     """Q7: balanced accuracy of the primary decoder within each cohort and phase (descriptive)."""
-    ns = _set_n(sub)
+    ns = _set_n(prim)
     style = {"odor10sp": (st.GROUP["odor10sp"], None, "starved, Odor10sP testing"),
              "sensitivity_pre": (st.GROUP["sensitivity"], "//", "unstarved, pre-test"),
              "sensitivity_post": (st.GROUP["sensitivity"], "..", "unstarved, post-test")}
@@ -1210,11 +1242,13 @@ def fig_subsets(sub: pd.DataFrame):
         for x, r in d.iterrows():
             col, hatch, name = style[r["subset"]]
             under = bool(r["underpowered"])
-            ax.bar(x, r["ba"], width=0.7, color="#d0d0d0" if under else col, edgecolor="white" if hatch else col,
-                   hatch=hatch, lw=1, zorder=2)
-            if not under:
-                ax.add_patch(plt.Rectangle((x - 0.42, r["null_lo"]), 0.84, r["null_hi"] - r["null_lo"], color=st.NULL,
-                                           alpha=0.55, lw=0, zorder=2.5))
+            if under:                                        # hollow dashed outline: cannot be mistaken for the null
+                ax.bar(x, r["ba"], width=0.7, facecolor="white", edgecolor=st.TEXT2, ls="--", lw=1.4, zorder=2)
+            else:
+                ax.bar(x, r["ba"], width=0.7, color=col, edgecolor="white" if hatch else col, hatch=hatch, lw=1, zorder=2)
+            if not under:                                    # the null is a strip beside the bar, never over it
+                ax.add_patch(plt.Rectangle((x + 0.38, r["null_lo"]), 0.12, r["null_hi"] - r["null_lo"], color=st.NULL,
+                                           alpha=0.8, lw=0, zorder=1))
                 ax.errorbar(x, r["ba"], yerr=[[r["ba"] - r["ci_lo"]], [r["ci_hi"] - r["ba"]]], color=st.TEXT, capsize=4, zorder=3)
             txt = f"underpowered (n = {int(r['n_trials'])})" if under else f"{r['ba']:.3f}\n{_fmt_p(r['p_holm'])}"
             ax.text(x, (r["ba"] if under else r["ci_hi"]) + 0.012, txt, ha="center", va="bottom", fontsize=9, color=st.TEXT)
@@ -1231,8 +1265,8 @@ def fig_subsets(sub: pd.DataFrame):
         ("patch", "starved (Odor10sP testing)", dict(facecolor=st.GROUP["odor10sp"])),
         ("patch", "unstarved, pre-test (hatched //)", dict(facecolor=st.GROUP["sensitivity"], edgecolor="white", hatch="//")),
         ("patch", "unstarved, post-test (dotted ..)", dict(facecolor=st.GROUP["sensitivity"], edgecolor="white", hatch="..")),
-        ("patch", "grey = underpowered, no p", dict(facecolor="#d0d0d0")),
-        ("patch", "within-fly permutation null, 95 %", dict(facecolor=st.NULL, alpha=0.5)),
+        ("patch", "dashed hollow bar = underpowered, no p", dict(facecolor="white", edgecolor=st.TEXT2, ls="--")),
+        ("patch", "grey strip beside each bar = within-fly permutation null, 95 %", dict(facecolor=st.NULL, alpha=0.8)),
         ("line", "chance (1/8)", dict(color=st.TEXT2, ls=":"))])
     fig.legend(handles=leg, loc="lower center", ncol=3, frameon=False, fontsize=9, bbox_to_anchor=(0.5, 0.03))
     fig.subplots_adjust(left=0.05, right=0.99, top=0.76, bottom=0.2, wspace=0.08)
@@ -1244,10 +1278,10 @@ def fig_subsets(sub: pd.DataFrame):
     return fig
 
 
-def fig_mean_traces(mt: pd.DataFrame):
+def fig_mean_traces(mt: pd.DataFrame, prim: pd.DataFrame):
     """Q8: what the decoder sees, abdomen tip distance (median) and PER (mean) per odor and set (twin axes)."""
     odors = list(dict.fromkeys(mt["odor"]))
-    ns = _set_n(mt)
+    ns = _set_n(prim)
     a_lo, a_hi = float(mt["abd_lo"].min()), float(mt["abd_hi"].max())
     p_lo, p_hi = float(mt["per_lo"].min()), float(mt["per_hi"].max())
     pad = lambda lo, hi: (lo - 0.05 * (hi - lo), hi + 0.05 * (hi - lo))
@@ -1294,7 +1328,7 @@ def fig_mean_traces(mt: pd.DataFrame):
     return fig
 
 
-def fig_heldout(h: pd.DataFrame, conf: pd.DataFrame):
+def fig_heldout(h: pd.DataFrame, conf: pd.DataFrame, prim=None):
     """Q9: cross-validated vs transferred accuracy on the 7 odors shared with 3Oct July."""
     shared = list(dict.fromkeys(conf["true_odor"]))
     K = len(shared)
@@ -1367,10 +1401,11 @@ def fig_heldout(h: pd.DataFrame, conf: pd.DataFrame):
 def figure_builders(out_dir) -> dict:
     out_dir = Path(out_dir)
 
-    def wrap(fn, *tables):
+    def wrap(fn, *tables, extra_prim=True):
         def make():
             with plt.rc_context(_RC):
-                return fn(*[_csv(out_dir, t) for t in tables])
+                return fn(*[_csv(out_dir, t) for t in tables],
+                          *([_csv(out_dir, "Q_primary.csv")] if extra_prim and "Q_primary.csv" not in tables else []))
         return make
     b = {FIGURES[0]: wrap(fig_accuracy, "Q_decoders.csv", "Q_primary.csv"),
          FIGURES[1]: wrap(fig_paired, "Q_paired_differences.csv", "Q_primary.csv"),
@@ -1381,7 +1416,7 @@ def figure_builders(out_dir) -> dict:
          FIGURES[6]: wrap(fig_subsets, "Q_ba_by_subset.csv"),
          FIGURES[7]: wrap(fig_mean_traces, "Q_mean_traces_by_odor.csv")}
     if all((out_dir / t).exists() for t in HELDOUT_TABLES):
-        b[HELDOUT_FIGURE] = wrap(fig_heldout, *HELDOUT_TABLES)
+        b[HELDOUT_FIGURE] = wrap(fig_heldout, *HELDOUT_TABLES, extra_prim=False)
     return b
 
 

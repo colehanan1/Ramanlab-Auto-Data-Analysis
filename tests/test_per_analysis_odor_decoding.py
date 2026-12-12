@@ -888,3 +888,105 @@ def test_all_runs_build_analyze_plot_in_order(monkeypatch, tmp_path):
         monkeypatch.setattr(pod, name, lambda name=name, **k: calls.append(name) or [])
     pod.main(["all", "--data-dir", str(tmp_path), "--out-dir", str(tmp_path)])
     assert calls == ["build", "analyze", "plot"]
+
+
+# ---- Analyses review round 2: figure defects ----------------------------------------------------------
+import re
+import shutil
+import matplotlib.colors as mcolors
+
+_N_RE = re.compile(r"n = (\d+) trials, (\d+) flies")
+
+def _fig(analyzed, idx):
+    _, o = analyzed
+    fig = pod.figure_builders(o)[pod.FIGURES[idx]]()
+    return fig, o
+
+def _prim_n(o):
+    p = pd.read_csv(o / "Q_primary.csv").groupby("sensitivity_set")[["n_trials", "n_flies"]].first()
+    return {s: (int(p.loc[s, "n_trials"]), int(p.loc[s, "n_flies"])) for s in cd.SENSITIVITY_SETS}
+
+def test_panel_headers_state_each_sets_n_from_q_primary(analyzed):        # r2 item 1
+    _, o = analyzed
+    want = _prim_n(o)
+    for idx, reps in ((0, 1), (1, 1), (2, 3), (3, 1), (4, 1), (5, 1), (6, 1)):
+        fig, _ = _fig(analyzed, idx)
+        got = [tuple(map(int, _N_RE.search(ax.get_title(loc="left")).groups())) for ax in fig.axes
+               if _N_RE.search(ax.get_title(loc="left"))]
+        exp = [want[s] for s in cd.SENSITIVITY_SETS for _ in range(reps)]
+        assert got == exp, (pod.FIGURES[idx], got, exp)
+        plt.close(fig)
+    fig, _ = _fig(analyzed, 7)
+    got = [tuple(map(int, _N_RE.search(t.get_text()).groups())) for t in fig.texts if " · " in t.get_text()]
+    assert got == [want[s] for s in cd.SENSITIVITY_SETS]
+    plt.close(fig)
+
+def test_q1_bars_show_the_estimate_the_null_was_scored_against(analyzed, tmp_path):      # r2 item 2
+    _, o = analyzed
+    for f in o.glob("Q_*.csv"):
+        shutil.copy(f, tmp_path / f.name)
+    dec = pd.read_csv(tmp_path / "Q_decoders.csv")
+    dec["ba_perm_folds"] = dec["ba_perm_folds"] + 0.0123          # make the two estimates unmistakable
+    dec.to_csv(tmp_path / "Q_decoders.csv", index=False)
+    prim = pd.read_csv(tmp_path / "Q_primary.csv")
+    fig = pod.figure_builders(tmp_path)[pod.FIGURES[0]]()
+    labels = [t.get_text() for ax in fig.axes for t in ax.texts]
+    plotted = set(pod.FAMILY_VARIANT.values()) | {f"pre_{f}_logistic" for f in pod.FAMILY_VARIANT} | {
+        "both_binned_logistic_batchcv", "pre_both_logistic_batchcv", "position_logistic", "position_protocol_logistic",
+        "batch_logistic", "batch_position_logistic", pod.POSITION_NULL}
+    for r in dec[dec["sensitivity_set"].eq("pre") & dec["variant"].isin(plotted)].itertuples():
+        shown = r.ba_perm_folds if np.isfinite(r.null_lo) and np.isfinite(r.ba_perm_folds) else r.ba
+        if r.variant == pod.POSITION_NULL:
+            shown = float(prim[prim["sensitivity_set"].eq("pre") & prim["key"].eq("beyond_position")]["estimate"].iloc[0])
+        assert f"{shown:.3f}" in labels, (r.variant, shown)
+    plt.close(fig)
+
+def test_q1_explains_the_star_and_q2_uses_plain_words(analyzed):          # r2 items 6, 7
+    fig, _ = _fig(analyzed, 0)
+    assert any("★ = primary decoder" in t.get_text() for t in fig.legends[0].get_texts())
+    plt.close(fig)
+    fig, _ = _fig(analyzed, 1)
+    labs = [t.get_text() for t in fig.axes[0].get_yticklabels()]
+    assert len(labs) == 11 and not [l for l in labs if "_" in l or "both" in l or "logistic)" not in l and "xgboost" not in l and "primary" not in l]
+    assert set(pod.COMPARISON_LABELS) == {c[0] for c in pod.COMPARISONS}
+    plt.close(fig)
+
+def test_q7_null_never_covers_a_bar_and_underpowered_is_not_grey_null(analyzed):    # r2 item 3
+    fig, _ = _fig(analyzed, 6)
+    null_rgb = mcolors.to_rgb(st.NULL)
+    for ax in fig.axes:
+        bars = [p for p in ax.patches if abs(p.get_width() - 0.7) < 1e-9]
+        nulls = [p for p in ax.patches if p not in bars and mcolors.to_rgb(p.get_facecolor()[:3]) == null_rgb]
+        assert bars and nulls
+        for n in nulls:
+            for b in bars:
+                assert n.get_x() >= b.get_x() + b.get_width() - 1e-9 or n.get_x() + n.get_width() <= b.get_x() + 1e-9
+        assert not [b for b in bars if mcolors.to_hex(b.get_facecolor()) == "#d0d0d0"]
+    plt.close(fig)
+
+def test_q4_null_is_shaded_only_between_its_two_limits(analyzed):         # r2 item 4
+    fig, _ = _fig(analyzed, 3)
+    for ax in fig.axes[:3]:
+        assert not ax.patches                                         # no full-height axvspan
+        assert ax.collections                                         # the null_lo..null_hi band
+    plt.close(fig)
+
+def test_q3_colorbar_label_is_inside_the_figure_in_text_ink_and_scale_is_capped(analyzed):   # r2 item 5
+    fig, _ = _fig(analyzed, 2)
+    fig.canvas.draw()
+    box = fig.bbox
+    for t in fig.findobj(matplotlib.text.Text):
+        if t.get_visible() and t.get_text().strip():
+            e = t.get_window_extent()
+            assert box.x0 - 1 <= e.x0 and e.x1 <= box.x1 + 1 and box.y0 - 1 <= e.y0 and e.y1 <= box.y1 + 1, t.get_text()
+            assert mcolors.to_hex(t.get_color()) != mcolors.to_hex(st.BOTH), t.get_text()
+    assert fig.axes[0].images[0].get_clim() == (0.0, 0.4)
+    assert "0.4" in fig.axes[-1].get_ylabel()
+    plt.close(fig)
+
+def test_q6_only_the_combined_curve_has_a_band_and_the_odor_window_is_neutral(analyzed):   # r2 item 8
+    fig, _ = _fig(analyzed, 5)
+    for ax in fig.axes:
+        assert len(ax.collections) <= 2                               # combined bootstrap band + null band
+        assert not [p for p in ax.patches if mcolors.to_hex(p.get_facecolor()) == st.ODOR_SHADE]
+    plt.close(fig)
