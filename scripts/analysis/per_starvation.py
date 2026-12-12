@@ -707,6 +707,24 @@ def _underpowered_notes(ax, cells) -> None:
                 transform=ax.transAxes, ha="right", va="bottom", fontsize=FONT, color=st.TEXT2)
 
 
+def fmt_p(p: float, *, p_min: float) -> str:
+    """A p value with its floor: never ``0.00``; a p at the smallest value the test can give prints as ``\u2264 p_min``."""
+    if not np.isfinite(p):
+        return "n/a"
+    if np.isfinite(p_min) and p <= p_min * (1 + 1e-9):
+        return f"\u2264 {p_min:.3g}"
+    return f"{p:.2f}" if p >= 0.1 else f"{p:.2g}"
+
+
+def _null_line(ax, measure: str) -> None:
+    """A labelled zero line for the one signed-difference measure (its reading is above vs below 0)."""
+    if measure != "evoked_abd_change":
+        return
+    ax.axhline(0, color=st.NULL, lw=1.0, zorder=1)
+    ax.annotate("no change", xy=(0.01, 0), xycoords=("axes fraction", "data"), xytext=(0, 2),
+                textcoords="offset points", ha="left", va="bottom", fontsize=FONT, color=st.TEXT2)
+
+
 def _label_hours(ax, bottom: bool) -> None:
     ax.set_xlim(-3, 33)
     ax.set_xticks(list(sv.LEVELS))
@@ -786,7 +804,18 @@ def fig_design(units: pd.DataFrame, removal: pd.DataFrame):
     return fig
 
 
-def fig_measure(levels, sessions, tests, measure, views, *, note):
+def _calibration_text(calibration) -> str:
+    """Why the sessions-pooled p is not to be trusted: its false-positive rate in the simulated null (T1_calibration.csv)."""
+    base = "sessions-pooled p ignores date, anti-conservative"
+    if calibration is None or not len(calibration):
+        return base + "; "
+    c = calibration.set_index("scenario")
+    if "null" not in c.index:
+        return base + "; "
+    return (f"{base} (false positives {100 * float(c.loc['null', 'reject_unstratified']):.1f} % under the null); ")
+
+
+def fig_measure(levels, sessions, tests, measure, views, *, note, calibration=None):
     info = sv.MEASURE_INFO[measure]
     lv = levels[levels["measure"] == measure]
     ss = sessions[sessions["measure"] == measure]
@@ -799,6 +828,7 @@ def fig_measure(levels, sessions, tests, measure, views, *, note):
             ax = axes[i, j]
             st.style_axes(ax)
             ax.set_ylim(ylo, yhi)
+            _null_line(ax, measure)
             _label_hours(ax, bottom=i == 2)
             head = f"{SET_TITLE[s]} · {v.replace('_', ' ')}"
             if not views.get(v):
@@ -823,24 +853,27 @@ def fig_measure(levels, sessions, tests, measure, views, *, note):
                 how = "exact" if bool(a["exact"]) else "Monte Carlo"
                 lines.append(f"ρ = {a['rho']:.2f} (95 % CI {a['rho_lo']:.2f} to {a['rho_hi']:.2f}); "
                              + st.n_text(int(a["n_trials"]), int(a["n_flies"])))
-                lines.append(f"exploratory p: within date {a['p']:.2f} ({how} over {int(a['n_distinct'])} assignments, "
-                             f"smallest possible {a['p_min']:.3g})"
-                             + (f"; sessions pooled {b['p']:.2f}" if b is not None else ""))
+                lines.append(f"exploratory p: within date {fmt_p(a['p'], p_min=a['p_min'])} ({how} over "
+                             f"{int(a['n_distinct'])} assignments, smallest possible {a['p_min']:.3g})")
+                if b is not None:
+                    lines.append(f"exploratory p, sessions pooled {fmt_p(b['p'], p_min=b['p_min'])} "
+                                 "(ignores date, anti-conservative)")
             ax.set_title("\n".join(lines), loc="left", fontsize=FONT)
     for ax in axes[:, 0]:
         ax.set_ylabel(_wrap(f"{info.label} ({info.unit})", 34), fontsize=FONT)
-    fig.subplots_adjust(top=0.855, bottom=0.075, left=0.08, right=0.99, hspace=0.62, wspace=0.06)
+    fig.subplots_adjust(top=0.855, bottom=0.075, left=0.08, right=0.99, hspace=0.7, wspace=0.06)
     fig.legend([Line2D([], [], marker="o", color=st.TEXT), Line2D([], [], color=st.TEXT2, lw=1.0),
                 Line2D([], [], color=st.TEXT2, lw=1.0, ls=":"), Line2D([], [], marker="o", color=st.TEXT2, ls="none")],
                ["pooled level mean, 95 % CI (flies resampled)", "session mean, day window",
                 "session mean, evening", "underpowered level (no CI)"],
                loc="lower center", ncol=4, frameon=False, fontsize=FONT, bbox_to_anchor=(0.5, 0.0))
     view, pooled = _pooled_n(levels, measure, views)
-    sub = ("points = pooled trial means with fly-bootstrap 95 % CI; ticks = session means (solid day window, dotted "
-           "evening); greyed = underpowered; descriptive, no confirmatory test (every p exploratory); Pre-exposure = "
-           "before any IAA exposure, Post-exposure = after 6 IAA exposures; "
-           + (f"{note} (all-hours column); " if note else "")
-           + f"{view.replace('_', ' ')} pooled {pooled} in total")
+    sub = ("points = pooled trial means, fly-bootstrap 95 % CI; ticks = session means (solid day, dotted "
+           "evening); greyed = underpowered; descriptive, no confirmatory test (every p exploratory); Pre-/Post-exposure = "
+           "before/after 6 IAA exposures; "
+           + _calibration_text(calibration)
+           + (f"{note}; " if note else "")
+           + f"{view.replace('_', ' ')} pooled {pooled}")
     _header(fig, f"Does {info.noun} change with hours starved?", sub)
     return fig
 
@@ -867,6 +900,8 @@ def fig_summary(tests, counts, views, *, note):
                     va="center", fontsize=FONT, color=st.TEXT2)
             continue
         ax.axvline(0, color=st.NULL, lw=1.0, zorder=1)
+        ax.annotate("no trend", xy=(0, 1.0), xycoords=("data", "axes fraction"), xytext=(3, -2),
+                    textcoords="offset points", ha="left", va="top", fontsize=FONT, color=st.TEXT2)
         for i, m in enumerate(sv.MEASURES):
             for s in sv.SETS:
                 r = rows[(v, s, m)]
@@ -897,16 +932,14 @@ def _series_n(pl: pd.DataFrame) -> str:
     return st.n_text(int(s["n_trials"].sum()), int(s["n_flies"].sum()))
 
 
-def _draw_placement(ax, rows: pd.DataFrame, *, label_weak: bool) -> list:
+def _draw_placement(ax, rows: pd.DataFrame, *, label_weak: bool, measure: str = "") -> list:
     """The series levels and the placed groups of one panel; returns the underpowered cells."""
     weak = []
+    _null_line(ax, measure)
     sl = rows[rows["kind"] == "series_level"].sort_values("x_hours")
     ax.plot(sl["x_hours"], sl["mean"], color=st.TEXT2, lw=0.8, zorder=1)
     for r in sl.itertuples(index=False):
         _point(ax, r.x_hours, r.mean, r.lo, r.hi, color=st.TEXT, powered=bool(r.powered), ms=6)
-        if r.name in ("24 h", "30 h"):
-            ax.annotate(r.name, (r.x_hours, r.mean), xytext=(0, -9), textcoords="offset points", ha="center",
-                        va="top", fontsize=FONT, color=st.TEXT2)
         if not r.powered:
             weak.append((r.x_hours, CELL_SHORT[r.name], r.n_flies, r.n_trials))
     for r in rows[rows["kind"] == "placed"].itertuples(index=False):
@@ -948,16 +981,15 @@ def _t3_sub(pl: pd.DataFrame, note: str, *, by_odor: bool) -> str:
     ser = _series_n(pl)
     has3 = bool((pl["name"] == "3oct_july").any())
     tested = "Odor10sP and 3Oct July were" if has3 else "Odor10sP was"
-    base = ("pooled means with fly-bootstrap 95 % CI; first 10 s of odor; "
-            + ("odor is a stratum (each group vs 24 h, odor by odor; all odors pools trials); each panel "
-               "lists its n (trials/flies)" if by_odor else
-               "the shared odors pooled (one odor at a time: T3_by_odor_*); markers at one hour are nudged sideways")
-            + f"; reference = series post-test, {view}"
+    base = ("pooled means, fly-bootstrap 95 % CI, first 10 s of odor; "
+            + ("each odor a stratum; panels list n (trials/flies)" if by_odor else
+               "shared odors pooled (per odor: T3_by_odor_*); markers nudged sideways")
+            + f"; vs series post-test, {view}"
             + (f", {note}" if note else "")
-            + "; descriptive, no tests; "
-            + f"{tested} tested after training, so Pre-exposure is starved-after-training vs unstarved-naive; "
-            + "series "
-            + (f"{ser} over all shared odors" if by_odor else ser))
+            + "; descriptive; series 1 h level also inside the Sensitivity markers (same flies, so 1 h agreement "
+            + "is partly one set); "
+            + f"{tested} tested after training (Pre-exposure: starved vs unstarved); series "
+            + (f"{ser}, all shared odors" if by_odor else ser))
     return base
 
 
@@ -977,11 +1009,11 @@ def fig_placement(placement, odor_table, *, note):
     for ax, m in zip(axes.ravel(), ms):
         st.style_axes(ax)
         rows = a[a["measure"] == m]
-        _draw_placement(ax, rows, label_weak=False)
+        _draw_placement(ax, rows, label_weak=True, measure=m)
         ax.set_title(sv.MEASURE_INFO[m].label, loc="left", fontsize=FONT)
         ax.set_ylabel(sv.MEASURE_INFO[m].unit, fontsize=FONT)
         _label_hours(ax, bottom=True)
-        lo, hi = _ylim(list(rows[["mean", "lo", "hi"]].to_numpy().ravel()))
+        lo, hi = _ylim(list(rows[["mean", "lo", "hi"]].to_numpy().ravel()), int((~rows["powered"].astype(bool)).sum()))
         ax.set_ylim(lo, hi)
     for ax in axes.ravel()[len(ms):]:
         ax.set_visible(False)
@@ -1005,7 +1037,7 @@ def fig_placement_by_odor(placement, measure, *, note):
     for ax, o in zip(axes.ravel(), panels):
         st.style_axes(ax)
         rows = pl[pl["odor"] == o]
-        _draw_placement(ax, rows, label_weak=True)
+        _draw_placement(ax, rows, label_weak=True, measure=measure)
         ax.set_title("all odors" if o == "all" else cd.ODOR_LABELS[o], loc="left", fontsize=FONT)
         ax.set_ylim(ylo, yhi)
         _label_hours(ax, bottom=True)
@@ -1206,9 +1238,11 @@ def figures(out_dir: Path) -> Iterator[tuple[str, "matplotlib.figure.Figure"]]:
     meta = json.loads((out_dir / "T_run_meta.json").read_text())
     views = {v: bool(meta["views"].get(v)) for v in sv.VIEWS}
     note = time_of_day_note(removal)
+    calib = (pd.read_csv(out_dir / "T1_calibration.csv", keep_default_na=False)   # the scenario "null" is not NaN
+             if (out_dir / "T1_calibration.csv").exists() else None)
     yield "T1_design.png", fig_design(units, removal)
     for m in sv.MEASURES:
-        yield f"T1_{m}.png", fig_measure(levels, sessions, tests, m, views, note=note)
+        yield f"T1_{m}.png", fig_measure(levels, sessions, tests, m, views, note=note, calibration=calib)
     yield "T1_summary.png", fig_summary(tests, counts, views, note=note)
     placement, odor_set = rd("T3_placement.csv"), rd("T3_odor_set.csv")
     yield "T3_placement.png", fig_placement(placement, odor_set, note=note)

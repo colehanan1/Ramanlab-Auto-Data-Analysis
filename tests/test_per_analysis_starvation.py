@@ -915,3 +915,89 @@ def test_t2_trace_figure_puts_per_on_a_twin_axis(tmp_path):
     assert len(f.axes) == 4                                               # trained, control and their PER twins
     assert any("PER" in a.get_ylabel() for a in f.axes)
     plt.close(f)
+
+
+# ------------------------------------------------------------------------------ Analyses review round 2 (figures)
+def _ax_texts(ax):
+    return [t.get_text() for t in ax.texts]
+
+
+def test_placement_figure_labels_the_underpowered_level_and_drops_the_in_plot_hour_labels(tmp_path):
+    r = _analyzed(tmp_path)
+    f = ps.fig_placement(r["T3_placement"], r["T3_odor_set"], note=NOTE)
+    panels = [a for a in f.axes if a.get_title(loc="left")]
+    assert panels
+    for a in panels:                                               # s4.1 floor label in every panel; no clutter label
+        assert any(s.startswith("30 h: underpowered (n = 7 flies, 49 trials)") for s in _ax_texts(a)), a.get_title(loc="left")
+        assert not {"24 h", "30 h"} & set(_ax_texts(a))
+    plt.close(f)
+    pl = r["T3_placement"]
+    f = ps.fig_placement_by_odor(pl, sv.PRIMARY_MEASURE, note=NOTE)
+    for a in f.axes:
+        assert not {"24 h", "30 h"} & set(_ax_texts(a))
+    plt.close(f)
+
+
+def test_exploratory_p_is_never_printed_as_zero_and_pooled_p_is_flagged_anticonservative(tmp_path):
+    assert ps.fmt_p(1 / 10001, p_min=1 / 10001) == "≤ 0.0001"
+    assert ps.fmt_p(0.0004, p_min=1 / 10001) == "0.0004"
+    assert ps.fmt_p(0.0512, p_min=1 / 10001) == "0.051"
+    assert ps.fmt_p(0.5, p_min=0.5) == "≤ 0.5" and ps.fmt_p(1.0, p_min=0.5) == "1.00"
+    r = _analyzed(tmp_path)
+    counts = pd.read_csv(tmp_path / "out" / "T1_level_counts.csv")
+    t = r["T1_trend_tests"].copy()
+    t.loc[~t["stratified"].astype(bool), "p"] = 1 / 10001            # a Monte Carlo p at its floor
+    t.loc[~t["stratified"].astype(bool), "p_min"] = 1 / 10001
+    fig = ps.fig_measure(r["T1_levels"], r["T1_sessions"], t, "pre_frac_moving", {"day_window": True, "all_hours": True},
+                         note=NOTE, calibration=r["T1_calibration"])
+    txt = " ".join(_texts(fig))
+    p_lines = [ln for s_ in _texts(fig) for ln in s_.splitlines() if ln.startswith("exploratory p")]
+    assert p_lines and not any(re.search(r"\b0\.00\b(?!\d)", ln) for ln in p_lines)
+    assert any("sessions pooled \u2264 0.0001" in ln for ln in p_lines)
+    assert "ignores date" in txt and "anti-conservative" in txt
+    null = r["T1_calibration"].set_index("scenario").loc["null", "reject_unstratified"]
+    assert f"{100 * null:.1f} %" in txt
+    plt.close(fig)
+
+
+def test_null_and_zero_lines_are_drawn_and_labelled(tmp_path):
+    r = _analyzed(tmp_path)
+    views = {"day_window": True, "all_hours": True}
+    fig = ps.fig_measure(r["T1_levels"], r["T1_sessions"], r["T1_trend_tests"], "evoked_abd_change", views, note=NOTE)
+    assert all("no change" in _ax_texts(a) for a in fig.axes[:6])
+    plt.close(fig)
+    fig = ps.fig_measure(r["T1_levels"], r["T1_sessions"], r["T1_trend_tests"], "pre_frac_moving", views, note=NOTE)
+    assert not any("no change" in _ax_texts(a) for a in fig.axes)
+    plt.close(fig)
+    counts = pd.read_csv(tmp_path / "out" / "T1_level_counts.csv")
+    fig = ps.fig_summary(r["T1_trend_tests"], counts, views, note=NOTE)
+    assert all("no trend" in _ax_texts(a) for a in fig.axes)
+    plt.close(fig)
+    f = ps.fig_placement(r["T3_placement"], r["T3_odor_set"], note=NOTE)
+    ev = [a for a in f.axes if a.get_title(loc="left") == sv.MEASURE_INFO["evoked_abd_change"].label]
+    assert len(ev) == 1 and "no change" in _ax_texts(ev[0])
+    plt.close(f)
+    f = ps.fig_placement_by_odor(r["T3_placement"], "evoked_abd_change", note=NOTE)
+    assert all("no change" in _ax_texts(a) for a in f.axes if a.get_visible())
+    plt.close(f)
+
+
+def test_t3_caption_says_the_one_hour_level_is_inside_the_sensitivity_markers(tmp_path):
+    r = _analyzed(tmp_path)
+    f = ps.fig_placement(r["T3_placement"], r["T3_odor_set"], note=NOTE)
+    sub = f.t_header[1]
+    assert "1 h level" in sub and "also inside" in sub and "Sensitivity" in sub
+    assert len(sub) < 900
+    plt.close(f)
+    f = ps.fig_placement_by_odor(r["T3_placement"], sv.PRIMARY_MEASURE, note=NOTE)
+    assert "also inside" in f.t_header[1]
+    plt.close(f)
+
+
+def test_every_t1_measure_figure_quotes_the_null_false_positive_rate_from_the_csv(tmp_path):
+    r = _analyzed(tmp_path)                                    # figures() reads T1_calibration.csv back: "null" must survive
+    null = r["T1_calibration"].set_index("scenario").loc["null", "reject_unstratified"]
+    got = {n: f.t_header[1] for n, f in ps.figures(tmp_path / "out") if n.startswith("T1_") and n not in
+           ("T1_design.png", "T1_summary.png")}
+    assert got and all(f"false positives {100 * null:.1f} % under the null" in s for s in got.values())
+    plt.close("all")
