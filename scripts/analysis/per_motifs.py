@@ -1349,9 +1349,12 @@ def fig_p6(inp):
     fig_style.style_axes(ax)
     # 5 planted
     ax = fig.add_subplot(gs[1, 1])
-    ax.bar(range(len(pl)), pl["ari"], color=fig_style.TEXT2, width=0.6)
+    ax.bar(range(len(pl)), pl["ari"], color=fig_style.TEXT2, width=0.5)
+    ax.set_xlim(-0.5, max(len(pl), 2) - 0.5)
     ax.axhline(0.8, color=fig_style.TEXT, ls="--", lw=1)
-    ax.text(len(pl) - 0.5, 0.81, "acceptance (ARI 0.8)", ha="right", va="bottom", fontsize=fig_style.FONT_MIN, color=fig_style.TEXT)
+    # in the white gap between the first two bar slots, just above the line: never on a bar, never past the frame
+    ax.text(0.5, 0.82, "acceptance\nARI ≥ 0.8", ha="center", va="bottom", fontsize=fig_style.FONT_MIN,
+            color=fig_style.TEXT)
     for i, v in enumerate(pl["ari"]):
         ax.text(i, v / 2, f"{v:.2f}", ha="center", color="white", fontsize=fig_style.FONT_MIN)
     ax.set_xticks(range(len(pl)))
@@ -1511,8 +1514,27 @@ def _n_line(d: pd.DataFrame, key: str, sets: bool) -> str:
     return "\n".join(textwrap.wrap("n trials (flies): " + " · ".join(parts), 50))
 
 
-P8_WINDOWS = (("before", "3 s before odor"), ("onset_0_3", "first 3 s of odor"), ("during_3_10", "3–10 s of odor"),
-              ("shift_onset_minus_before", "shift: onset − before"))
+def _before_s() -> float:
+    """Length of the contrast table's ``before`` window: every usable frame before odor (7.75 s), not 3 s."""
+    return -float(cd.T[motif_usage.window_masks(10.0)["before"]].min())
+
+
+_BEFORE = f"{_before_s():g}"
+P8_WINDOWS = (("before", f"{_BEFORE} s before odor (−{_BEFORE} to 0 s)"), ("onset_0_3", "first 3 s of odor"),
+              ("during_3_10", "3–10 s of odor"), (motif_usage.SHIFT, f"shift: first 3 s of odor − {_BEFORE} s before"))
+CAP_N_CONTRAST = ("n trials (flies) of every side and Sensitivity set in each panel title; "
+                  "full n in P_usage_contrasts.csv.")
+
+
+def _contrast_holm(con: pd.DataFrame) -> str:
+    """The contrast table's one Holm family (spec 18.6): its size, its members and what it does to the smallest p."""
+    p = pd.to_numeric(con["p"], errors="coerce")
+    tested = con[np.isfinite(p)]
+    if tested.empty:
+        return "no row was testable, so no Holm"
+    best = tested.loc[p[np.isfinite(p)].idxmin()]
+    return (f"one Holm over all {len(tested)} testable rows of P_usage_contrasts.csv (every comparison, window, odor, "
+            f"motif and Sensitivity set), so the smallest p, {_fmt_p(best['p'])}, has Holm p {_fmt_p(best['p_holm'])}")
 
 
 def _p8_rows(con):
@@ -1539,11 +1561,12 @@ def fig_p8(inp):
     K = len(mt)
     lab = _motif_labels(mt, 30)
     mids = list(range(K))
+    batch = bool((pooled["perm_unit"] == "batch").any()) if "perm_unit" in pooled else False
     fig = _fig(22, 1.9 + 0.62 * K * len(rows) * 0.9 + 3.0, "Do starved and unstarved flies use the motifs differently? Contrasts by window",
-               "Difference in the share of frames in each motif between the two sides, shared odors only, first 10 s of odor; all-odor rows use an odor-stratified "
-               "statistic (per-odor differences averaged over the shared odors); bars = 95 % bootstrap over flies; Holm within each table. "
-               "Each panel title: n trials (flies) of every side and of each Sensitivity set; full n in P_usage_contrasts.csv.",
-               _caps(CAP_CONTRAST, CAP_UNDER, "Date confound: all starved flies Dec, all unstarved Nov.",
+               "Difference in the share of frames per motif between the two sides: mean of the per-odor differences over the shared "
+               "odors, first 10 s of odor; bars = 95 % bootstrap over flies; p = fly-level permutation"
+               + (" (3Oct July trained vs control: batch-level)" if batch else "") + "; " + _contrast_holm(con) + ".",
+               _caps(CAP_CONTRAST, CAP_N_CONTRAST, CAP_UNDER, "Date confound: all starved flies Dec, all unstarved Nov.",
                      (CAP_JULY + " 3Oct July trained vs control is a " + motif_usage.BATCH_NOTE
                       + ", with its minimum detectable difference (MDD) in the panel title.") if july_rows else ""),
                top=0.88, bottom=0.12)
@@ -1582,8 +1605,8 @@ def fig_p9(inp):
     con, mt, trials = inp["P_usage_contrasts"], inp["P_motifs"], inp["trials"]
     omap = trials.drop_duplicates("odor").set_index("odor")["odor_label"].to_dict()
     cmp_ = [c for c in ("odor10sp_vs_unstarved", "3oct_july_vs_unstarved") if (con["comparison"] == c).any()]
-    wins = (("before", "3 s before odor"), ("onset_0_3", "first 3 s of odor"),
-            ("shift_onset_minus_before", "shift: onset − before"))
+    wins = tuple((w, wn) for w, wn in P8_WINDOWS if w != "during_3_10")     # one source for the window labels
+    wl = dict(wins)
     sub = con[(con["comparison"].isin(cmp_)) & (con["odor"] != motif_usage.POOLED_ODORS) & (con["window"].isin([w for w, _ in wins]))]
     odors = sorted(sub["odor"].unique(), key=lambda o: (omap.get(o, o), o))
     nor, nc = _odor_grid(len(odors))
@@ -1594,12 +1617,13 @@ def fig_p9(inp):
     july_on = any(c.startswith("3oct") for c in cmp_)
     nrow = len(rows) * nor
     fig = _fig(5.4 * nc + 3.0, 0.5 * K * nrow + 4.0, "Is the difference between starved and unstarved flies the same for every shared odor?",
-               "Difference in the share of frames in each motif, by shared odor (one panel each), unstarved − starved; windows: 3 s before odor, first 3 s of odor and "
-               "their shift; bars = 95 % bootstrap over flies; Holm within the table; underpowered cells grey. Each panel title: n trials (flies) of every side and Sensitivity set."
-               + (" 3Oct July flies appear against the same three Sensitivity sets." if july_on else ""),
-               _caps(CAP_CONTRAST, CAP_UNDER, "Trained vs control by odor is in P_usage_contrasts.csv only"
+               "Unstarved − starved difference in the share of frames per motif, one panel per shared odor; windows: "
+               f"{wl['before']}, {wl['onset_0_3']} and their shift; bars = 95 % bootstrap over flies; p = fly-level permutation; "
+               + _contrast_holm(con) + ".",
+               _caps(CAP_CONTRAST, CAP_N_CONTRAST, CAP_UNDER, "Trained vs control by odor is in P_usage_contrasts.csv only"
                      + ("; its 3Oct rows are a " + motif_usage.BATCH_NOTE + "." if july_on else "."),
-                     CAP_JULY if july_on else ""), top=0.9, bottom=0.1)
+                     CAP_JULY if july_on else "",
+                     "3Oct July flies appear against the same three Sensitivity sets." if july_on else ""), top=0.9, bottom=0.1)
     gs = fig.add_gridspec(nrow, nc, left=0.185, right=0.99, top=fig._p_top - 0.02, bottom=fig._p_bottom + 0.04,
                           hspace=0.95, wspace=0.08)
     xlim = _xlim_from([sub], pad_right=1.1)
@@ -1616,7 +1640,7 @@ def fig_p9(inp):
             ax.set_yticklabels([lab[m] for m in mids] if j == 0 else [])
             if j > 0:
                 ax.tick_params(labelleft=False)
-            ax.set_title(f"{omap.get(o, o)} · {'Odor10sP' if c.startswith('odor10') else '3Oct July'} · {wn}\n"
+            ax.set_title(f"{omap.get(o, o)} · {'Odor10sP' if c.startswith('odor10') else '3Oct July'}\n{wn}\n"
                          + _n_line(d, c, True), loc="left", fontsize=9.5)
     _set_legend(fig, 0.04)
     return fig
@@ -1668,7 +1692,9 @@ def fig_p10(inp):
                                 fontsize=fig_style.FONT_MIN, color=fig_style.TEXT)
         ax.set_ylim(S - 0.4, -0.6)
         ax.set_yticks(range(len(stable_ids)))
-        ax.set_yticklabels([lab[m] for m in stable_ids] if q % nc == 0 else [])
+        # sharey: all panels share one tick formatter, so the labels are written once for every panel and
+        # hidden on the inner columns; writing [] there would blank the first column too
+        ax.set_yticklabels([lab[m] for m in stable_ids])
         if q % nc:
             ax.tick_params(labelleft=False)
         ax.set_xlim(*xlim)

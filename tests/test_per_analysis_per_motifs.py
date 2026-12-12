@@ -10,6 +10,7 @@ from sklearn.cluster import KMeans
 from sklearn.decomposition import PCA
 
 from per_analysis import coupling_data as cd
+from per_analysis import motif_usage
 from per_analysis import motifs
 from per_analysis import tuck_review as tr
 from scripts.analysis import per_motifs as cli
@@ -428,9 +429,9 @@ def test_p2_has_no_unkeyed_family_swatch(inputs):
     assert not [p for a in fig.axes for p in a.patches if getattr(p, "get_width", lambda: 1)() == 0.05]
 
 
-def test_p9_has_before_window_and_wraps_odors(inputs):                     # item 5
+def test_p9_has_before_window_and_wraps_odors(inputs):                     # item 5 (window length: r3 item 2)
     fig = cli.FIGURES["P9_contrast_by_odor.png"](inputs)
-    assert "3 s before odor" in _axes_titles(fig)
+    assert "7.75 s before odor" in _axes_titles(fig)
     assert fig.get_figwidth() <= 26
     cols = {round(a.get_position().x0, 3) for a in fig.axes if a.get_visible() and a.has_data()}
     assert len(cols) <= 4
@@ -452,6 +453,15 @@ def test_p10_marks_holm_survivors_and_wraps(inputs):                       # ite
     assert fig.get_figwidth() <= 26
     cols = {round(a.get_position().x0, 3) for a in fig.axes if a.get_visible() and a.has_data()}
     assert len(cols) <= 4
+    fig.canvas.draw()                                                       # r3 item 1: sharey shares one formatter
+    vis = [a for a in fig.axes if a.get_visible() and a.has_data()]
+    left = min(round(a.get_position().x0, 3) for a in vis)
+    stable = [int(m) for m in inputs["P_motifs"].loc[inputs["P_motifs"]["stable"].astype(bool), "motif"]]
+    for ax in [a for a in vis if round(a.get_position().x0, 3) == left]:
+        lab = [t.get_text() for t in ax.get_yticklabels()]                 # visible labels only
+        assert len(lab) == len(stable) and all(s.strip() for s in lab), lab
+        for m in stable:
+            assert any(s.startswith(f"{m} ·") for s in lab), (m, lab)
 
 
 def test_no_figure_text_uses_the_null_grey(inputs):                        # item 8
@@ -460,3 +470,40 @@ def test_no_figure_text_uses_the_null_grey(inputs):                        # ite
         bad = {t.get_text() for t in fig.findobj(Text)
                if t.get_text().strip() and to_hex(t.get_color()) == to_hex(fig_style.NULL)}
         assert not bad, (name, sorted(bad)[:3])
+
+
+# --- Analyses review round 3 -------------------------------------------------------------------
+def test_p8_p9_name_the_whole_before_window_and_the_holm_family(inputs):  # r3 item 2
+    # The contrast table's `before` is every usable frame before odor: the trace starts at -10 s and its first
+    # 90 frames (2.25 s at 40 fps) are edge frames, so it is [-7.75, 0) s, not the primary test's 3 s.
+    t = cd.T[motif_usage.window_masks(10.0)["before"]]
+    assert t.min() == -7.75 and t.max() < 0.0
+    con = inputs["P_usage_contrasts"]
+    tested = con[np.isfinite(con["p"].astype(float))]
+    best = tested.loc[tested["p"].astype(float).idxmin()]
+    for name in ("P8_usage_contrasts.png", "P9_contrast_by_odor.png"):
+        fig = cli.FIGURES[name](inputs)
+        titles, txt = _axes_titles(fig), _texts(fig)
+        assert "7.75 s before odor (−7.75 to 0 s)" in titles, name
+        assert "first 3 s of odor − 7.75 s before" in titles, name
+        assert "3 s before odor" not in txt, name
+        assert "fly-level permutation" in txt, name
+        assert f"one Holm over all {len(tested)} testable rows of P_usage_contrasts.csv" in txt, name
+        assert "every comparison, window, odor, motif and Sensitivity set" in txt, name
+        assert f"smallest p, {best['p']:.2g}, has Holm p {best['p_holm']:.2g}" in txt, name
+        assert "Holm within" not in txt, name
+
+
+def test_p6_acceptance_label_sits_in_white_space(inputs):                  # r3 item 3
+    fig = cli.FIGURES["P6_validation.png"](inputs)
+    fig.canvas.draw()
+    ax = next(a for a in fig.axes if a.get_title(loc="left") == "Planted motifs")
+    lab = [t for t in ax.texts if "acceptance" in t.get_text()]
+    assert len(lab) == 1
+    bb, box = lab[0].get_window_extent(), ax.get_window_extent()
+    assert box.x0 <= bb.x0 and bb.x1 <= box.x1 and box.y0 <= bb.y0 and bb.y1 <= box.y1, "label leaves the axes"
+    assert ax.patches
+    for p in ax.patches:
+        assert not bb.overlaps(p.get_window_extent()), "label sits on a bar"
+    y_line = ax.transData.transform((0.0, 0.8))[1]
+    assert bb.y0 >= y_line or bb.y1 <= y_line, "label straddles the acceptance line"
