@@ -226,6 +226,21 @@ def _extent(inputs: dict, cids: list[str], win) -> tuple[tuple[float, float], tu
 
 # --- portrait, companion and correlogram ----------------------------------------------------------------
 
+LABEL_GIDS = ("time_label", "direct_label", "delay_label")   # placement order: time labels first
+_LABEL_BOX = dict(boxstyle="round,pad=0.15", fc="white", ec="none", alpha=0.88)
+
+
+def _path_label(ax, text: str, xy, path_line, *, text_color: str, line_color: str, gid: str):
+    """A label naming a whole path (a direct label or a pure-delay label): text ink on a white box, joined by a thin
+    leader in the path's colour to a point of ``path_line``; ``place_labels`` picks that point and the offset."""
+    a = ax.annotate(text, xy, xytext=(0, 0), textcoords="offset points", fontsize=st.FONT_MIN, color=text_color,
+                    ha="center", va="center", zorder=7, bbox=dict(_LABEL_BOX),
+                    arrowprops=dict(arrowstyle="-", color=line_color, lw=0.8, shrinkA=0, shrinkB=2))
+    a.set_gid(gid)
+    a.r_path = path_line                                   # read by place_labels: the anchor may sit anywhere on it
+    return a
+
+
 def draw_portrait(ax, inputs: dict, cid: str, win, *, ls: str = "-", direct_label: str | None = None,
                   delay_label: str | None = None, tag: str = "") -> None:
     z, cell = inputs["z"], inputs["cells"].loc[cid]
@@ -237,7 +252,7 @@ def draw_portrait(ax, inputs: dict, cid: str, win, *, ls: str = "-", direct_labe
     alpha = float(np.clip(3 / n_fl, 0.025, 0.1))                      # the single flies are context, not the story
     for fx, fy in zip(z["fly_x"][fl], z["fly_y"][fl]):
         ax.plot(fx[w], fy[w], color=color, lw=0.5, alpha=alpha, ls=ls, gid="fly", zorder=1)
-    ax.plot(x, y, color=color, lw=2, ls=ls, gid="mean", zorder=3)
+    mean_line, = ax.plot(x, y, color=color, lw=2, ls=ls, gid="mean", zorder=3)
     k = np.abs((t - win[0]) / pp.DOT_STEP_S - np.round((t - win[0]) / pp.DOT_STEP_S)) < 1e-6
     ax.plot(x[k], y[k], color=color, ls="none", marker="o", ms=4.2, mfc="white", mec=color, mew=1.0, gid="dots",
             zorder=4)                                                 # white dots with a path-coloured rim: visible on the path
@@ -245,24 +260,23 @@ def draw_portrait(ax, inputs: dict, cid: str, win, *, ls: str = "-", direct_labe
         fin = np.flatnonzero(np.isfinite(x) & np.isfinite(y))
         if fin.size:
             kx = fin[np.argmax(np.abs(y[fin] - y[fin[0]]))]
-            dl = ax.annotate(direct_label, (x[kx], y[kx]), xytext=(-34, -18) if direct_label == "trained" else (8, 10),
-                             textcoords="offset points", fontsize=st.FONT_MIN, color=st.TEXT, zorder=6)
-            dl.set_gid("direct_label")
+            _path_label(ax, direct_label, (x[kx], y[kx]), mean_line, text_color=st.TEXT, line_color=color,
+                        gid="direct_label")
     if not powered:
         ax.text(0.03, 0.97, f"{pp.LEVEL_WORDS.get(cell['level'], cell['level'])}: {cell['note']}"
                 if cell["level"] != "all" else cell["note"], transform=ax.transAxes, ha="left", va="top",
                 fontsize=st.FONT_MIN, color=st.TEXT2)
         return
     pre = f"{tag} " if tag else ""
-    for tl in pp.LABEL_TIMES_S:                                       # time labels: marker + text + leader line
-        j = np.flatnonzero(np.abs(t - tl) < 1e-6)
+    for tl in pp.LABEL_TIMES_S:            # time labels: marker + text + leader; the colour sits on the rim and leader,
+        j = np.flatnonzero(np.abs(t - tl) < 1e-6)                      # the text stays in a text ink (§18)
         if j.size and np.isfinite(x[j[0]]) and np.isfinite(y[j[0]]):
             ax.plot([x[j[0]]], [y[j[0]]], color=color, ls="none", marker="o", ms=8, mfc="white", mec=color, mew=1.8, gid="tmark",
                     zorder=5)
             lab = ax.annotate(f"{pre}{tl:g} s", (x[j[0]], y[j[0]]), xytext=(6, 6), textcoords="offset points",
-                              fontsize=st.FONT_MIN, color=color if powered else st.TEXT2, zorder=7,
+                              fontsize=st.FONT_MIN, color=st.TEXT, zorder=7,
                               fontstyle="italic" if ls != "-" else "normal", ha="center", va="center",
-                              bbox=dict(boxstyle="round,pad=0.15", fc="white", ec="none", alpha=0.88),
+                              bbox=dict(_LABEL_BOX),
                               arrowprops=dict(arrowstyle="-", color=color, lw=0.8, shrinkA=0, shrinkB=4))
             lab.set_gid("time_label")
     dt = float(t[1] - t[0]) if len(t) > 1 else 0.025
@@ -283,68 +297,186 @@ def draw_portrait(ax, inputs: dict, cid: str, win, *, ls: str = "-", direct_labe
                                  ec=color, lw=0.9, ls=ls, gid="ellipse", zorder=2))
     if _has_delay(cell, z, i):                                         # filter-only control
         dx, dy = z["delay_x"][i], z["y_mean"][i][_window(inputs, pp.AREA_WIN_S)]
-        ax.plot(dx, dy, color=st.TEXT2, ls=":", lw=1.2, gid="delay", zorder=2)
+        delay_line, = ax.plot(dx, dy, color=st.TEXT2, ls=":", lw=1.2, gid="delay", zorder=2)
         if delay_label is not None:
             fin = np.flatnonzero(np.isfinite(dx) & np.isfinite(dy))
             if fin.size:
                 kd = fin[np.argmax(np.abs(dy[fin] - dy[fin[0]]))]
-                tx = ax.annotate(delay_label, (dx[kd], dy[kd]), xytext=(6, -12) if ls == "-" else (6, -24), textcoords="offset points",
-                                 fontsize=st.FONT_MIN, color=st.TEXT2, zorder=6)
-                tx.set_gid("delay_label")
+                _path_label(ax, delay_label, (dx[kd], dy[kd]), delay_line, text_color=st.TEXT2, line_color=st.TEXT2,
+                            gid="delay_label")
 
 
-def place_time_labels(fig) -> None:
-    """Nudge every portrait's time labels off the paths, the markers and each other (leader lines stay attached).
+_PATH_GIDS = ("mean", "delay")                       # the drawn paths no label may cover
+_R_TIME_PT = (13, 22, 33, 46, 62, 82)                 # time label: distances (pt) from its marker
+_R_PATH_PT = (10, 18, 28, 40, 55, 75, 100, 130)       # direct / pure-delay label: distances from its path point
+_ANGLES = np.radians(np.arange(0, 360, 15))
+_N_ANCHORS = 40                                       # candidate points along a direct or pure-delay label's path
 
-    Greedy, in time order, per portrait: each label takes the offset (direction x distance) whose box covers the
-    fewest path samples, direct labels and already placed labels, then stays closest to its marker.
+
+def _drawn_points(xy: np.ndarray, step: float) -> np.ndarray:
+    """Display points every ``step`` px along each drawn segment of a polyline, plus its samples. A segment that
+    touches a NaN sample is not drawn, so no point is made across a gap."""
+    xy = np.asarray(xy, float).reshape(-1, 2)
+    ok = np.isfinite(xy).all(axis=1)
+    seg = ok[:-1] & ok[1:]
+    a, b = xy[:-1][seg], xy[1:][seg]
+    if not len(a):
+        return xy[ok]
+    n = np.maximum(1, np.ceil(np.hypot(*(b - a).T) / step)).astype(int)
+    idx = np.repeat(np.arange(len(a)), n)
+    frac = (np.arange(int(n.sum())) - np.repeat(np.cumsum(n) - n, n)) / np.repeat(n, n)
+    return np.vstack([a[idx] + frac[:, None] * (b - a)[idx], xy[ok]])
+
+
+class _Counts:
+    """How many display points fall in a box, for many boxes at once: an integral image of 1-px cells over the axes
+    and a margin (a cell partly inside the box counts, so the count errs towards "covered")."""
+
+    def __init__(self, axb, pts, margin: int = 80):
+        self.ox, self.oy = float(np.floor(axb.x0)) - margin, float(np.floor(axb.y0)) - margin
+        self.nx, self.ny = int(np.ceil(axb.width)) + 2 * margin + 1, int(np.ceil(axb.height)) + 2 * margin + 1
+        pts = np.asarray(pts, float).reshape(-1, 2)
+        pts = pts[np.isfinite(pts).all(axis=1)]
+        ix, iy = np.floor(pts[:, 0] - self.ox).astype(int), np.floor(pts[:, 1] - self.oy).astype(int)
+        ok = (ix >= 0) & (ix < self.nx) & (iy >= 0) & (iy < self.ny)
+        h = np.zeros((self.ny, self.nx))
+        np.add.at(h, (iy[ok], ix[ok]), 1.0)
+        self.s = np.zeros((self.ny + 1, self.nx + 1))
+        self.s[1:, 1:] = h.cumsum(0).cumsum(1)
+
+    def __call__(self, x0, y0, x1, y1) -> np.ndarray:
+        c0 = np.clip(np.floor(np.asarray(x0, float) - self.ox).astype(int), 0, self.nx)
+        c1 = np.clip(np.ceil(np.asarray(x1, float) - self.ox).astype(int), 0, self.nx)
+        r0 = np.clip(np.floor(np.asarray(y0, float) - self.oy).astype(int), 0, self.ny)
+        r1 = np.clip(np.ceil(np.asarray(y1, float) - self.oy).astype(int), 0, self.ny)
+        s = self.s
+        return s[r1, c1] - s[r0, c1] - s[r1, c0] + s[r0, c0]
+
+
+def _n_crossings(p: np.ndarray, q: np.ndarray, segs: np.ndarray) -> np.ndarray:
+    """For each segment p[i]-q[i], how many of ``segs`` (rows x0, y0, x1, y1) it properly crosses."""
+    if not len(segs):
+        return np.zeros(len(p))
+    a, b, c, d = p[:, None, :], q[:, None, :], segs[None, :, :2], segs[None, :, 2:]
+
+    def side(u, v, w):
+        return np.sign((v[..., 0] - u[..., 0]) * (w[..., 1] - u[..., 1]) - (v[..., 1] - u[..., 1]) * (w[..., 0] - u[..., 0]))
+
+    return ((side(a, b, c) * side(a, b, d) < 0) & (side(c, d, a) * side(c, d, b) < 0)).sum(axis=1)
+
+
+def _line_px(ax, line) -> np.ndarray:
+    return ax.transData.transform(np.column_stack([line.get_xdata(), line.get_ydata()]).astype(float))
+
+
+def _label_order(t) -> tuple:
+    try:
+        when = float(t.get_text().rsplit(" ", 2)[-2]) if t.get_gid() == "time_label" else 0.0
+    except (IndexError, ValueError):
+        when = 0.0
+    return LABEL_GIDS.index(t.get_gid()), when
+
+
+def place_labels(fig) -> None:
+    """Place every portrait's labels clear of the paths, the markers, the arrowheads, the leader lines and each
+    other, inside the axes; each keeps a leader line to its anchor.
+
+    Order: the time labels in time order, then the direct labels ("trained"), then the pure-delay labels. A time
+    label is anchored at its marker; a direct or pure-delay label may be anchored at any of ``_N_ANCHORS`` points of
+    its own path. Greedy: among anchors, distances and directions, each label takes the box that covers the fewest
+    path points, markers, arrowheads and placed leaders, overlaps no placed label or other text, stays inside the
+    axes and keeps its own leader out of placed labels; ties go to the shortest leader, and for a path label to the
+    stretch of its path farthest from the other paths (so the leader cannot point at two lines).
     """
     fig.canvas.draw()
     rend = fig.canvas.get_renderer()
     ppp = fig.dpi / 72.0
+    m_path, m_mark, m_lead, gap = 2.6 * ppp, 5.0 * ppp, 1.0 * ppp, 1.0 * ppp
+    f_lead = np.linspace(0.1, 0.9, 9)
     for ax in (a for a in fig.axes if a.get_gid() == "portrait" and a.get_visible()):
-        labels = [t for t in ax.texts if t.get_gid() == "time_label"]
+        labels = [t for t in ax.texts if t.get_gid() in LABEL_GIDS]
         if not labels:
             continue
-        pts = []
-        for ln in ax.get_lines():
-            if ln.get_gid() in ("mean", "delay"):
-                xy = np.column_stack([ln.get_xdata(), ln.get_ydata()]).astype(float)
-                xy = xy[np.isfinite(xy).all(axis=1)]
-                if len(xy) > 1:                                                   # densify so a gap is not a hole
-                    seg = [np.linspace(xy[i], xy[i + 1], 4, endpoint=False) for i in range(len(xy) - 1)]
-                    xy = np.vstack(seg + [xy[-1:]])
-                if len(xy):
-                    pts.append(ax.transData.transform(xy))
-        mk = [ax.transData.transform(np.column_stack([ln.get_xdata(), ln.get_ydata()]))
-              for ln in ax.get_lines() if ln.get_gid() == "tmark"]
-        P = np.vstack(pts + mk) if (pts or mk) else np.empty((0, 2))
-        fixed = [Text.get_window_extent(t, rend) for t in ax.texts if t.get_gid() in ("direct_label", "delay_label")]
         axb = ax.get_window_extent(rend)
-        placed: list = list(fixed)
-        pad = 3.0 * ppp / 1.4
-        for lab in sorted(labels, key=lambda t: float(t.get_text().rsplit(" ", 2)[-2])):
-            anchor = ax.transData.transform(lab.xy)
-            ext = Text.get_window_extent(lab, rend)          # the text alone, not its leader line
+        paths = [ln for ln in ax.get_lines() if ln.get_gid() in _PATH_GIDS]
+        dense = {id(ln): _drawn_points(_line_px(ax, ln), 1.0) for ln in paths}
+        on_path = _Counts(axb, np.vstack([np.empty((0, 2)), *dense.values()]))
+        per_path = {k: _Counts(axb, v) for k, v in dense.items()}
+        marks = [_line_px(ax, ln) for ln in ax.get_lines() if ln.get_gid() == "tmark"]
+        for a in (t for t in ax.texts if t.get_gid() == "arrow"):       # an arrowhead: points along its axis
+            tip, tail = ax.transData.transform(np.array([a.xy, a.xyann], float))
+            u = (tip - tail) / max(float(np.hypot(*(tip - tail))), 1e-9)
+            marks.append(tip - np.outer(np.array([0.0, 4.8, 9.6]) * ppp, u))
+        on_mark = _Counts(axb, np.vstack([np.empty((0, 2)), *marks]))
+        placed = [tuple(Text.get_window_extent(t, rend).extents) for t in ax.texts      # other text: fixed
+                  if t.get_gid() not in (*LABEL_GIDS, "arrow") and t.get_visible() and t.get_text().strip()]
+        leads = np.empty((0, 2))
+        on_lead = _Counts(axb, leads)
+        lead_segs: list = []
+        pad = (1.35 + 1.0) * ppp                         # the white box (pad 0.15 x 9 pt) and a 1 pt gap
+        for lab in sorted(labels, key=_label_order):
+            ext = Text.get_window_extent(lab, rend)      # the text alone, not its leader line
             w, h = ext.width + 2 * pad, ext.height + 2 * pad
-            best = None
-            for r in (13, 22, 33, 46, 62, 82):
-                for ang in range(0, 360, 20):
-                    ux, uy = np.cos(np.radians(ang)), np.sin(np.radians(ang))
-                    cx = anchor[0] + ux * r * ppp + ux * w / 2
-                    cy = anchor[1] + uy * r * ppp + uy * h / 2
-                    x0, x1, y0, y1 = cx - w / 2, cx + w / 2, cy - h / 2, cy + h / 2
-                    on = int(((P[:, 0] > x0) & (P[:, 0] < x1) & (P[:, 1] > y0) & (P[:, 1] < y1)).sum()) if len(P) else 0
-                    ov = sum(max(0.0, min(x1, b.x1) - max(x0, b.x0)) * max(0.0, min(y1, b.y1) - max(y0, b.y0))
-                             for b in placed)
-                    out = max(0.0, axb.x0 - x0) + max(0.0, x1 - axb.x1) + max(0.0, axb.y0 - y0) + max(0.0, y1 - axb.y1)
-                    score = 60.0 * on + 0.5 * ov + 40.0 * out + 0.6 * r
-                    if best is None or score < best[0]:
-                        best = (score, cx, cy, (x0, y0, x1, y1))
-            _, cx, cy, (x0, y0, x1, y1) = best
-            lab.xyann = ((cx - anchor[0]) / ppp, (cy - anchor[1]) / ppp)
-            from matplotlib.transforms import Bbox
-            placed.append(Bbox([[x0, y0], [x1, y1]]))
+            path = getattr(lab, "r_path", None)
+            if lab.get_gid() == "time_label" or path is None:
+                anc_px = ax.transData.transform(np.array([lab.xy], float))
+                anc_xy, radii = np.array([lab.xy], float), _R_TIME_PT
+                amb = np.zeros(1)
+            else:
+                xy = np.column_stack([path.get_xdata(), path.get_ydata()]).astype(float)
+                fin = np.flatnonzero(np.isfinite(xy).all(axis=1))
+                fin = fin[np.unique(np.linspace(0, len(fin) - 1, min(_N_ANCHORS, len(fin))).round().astype(int))]
+                anc_xy = np.vstack([np.asarray(lab.xy, float)[None, :], xy[fin]])
+                anc_px = ax.transData.transform(anc_xy)
+                inside = ((anc_px[:, 0] >= axb.x0) & (anc_px[:, 0] <= axb.x1) & (anc_px[:, 1] >= axb.y0)
+                          & (anc_px[:, 1] <= axb.y1))
+                anc_xy, anc_px, radii = anc_xy[inside], anc_px[inside], _R_PATH_PT
+                e = 6.0 * ppp                            # other paths within 6 pt of the anchor make the leader ambiguous
+                amb = sum((c(anc_px[:, 0] - e, anc_px[:, 1] - e, anc_px[:, 0] + e, anc_px[:, 1] + e)
+                           for k, c in per_path.items() if k != id(path)), np.zeros(len(anc_px)))
+                if not len(anc_px):
+                    continue
+            A = np.repeat(np.arange(len(anc_px)), len(radii) * len(_ANGLES))
+            R = np.tile(np.repeat(np.asarray(radii, float), len(_ANGLES)), len(anc_px))
+            ux = np.tile(np.cos(_ANGLES), len(anc_px) * len(radii))
+            uy = np.tile(np.sin(_ANGLES), len(anc_px) * len(radii))
+            cx = anc_px[A, 0] + ux * R * ppp + ux * w / 2
+            cy = anc_px[A, 1] + uy * R * ppp + uy * h / 2
+            x0, x1, y0, y1 = cx - w / 2, cx + w / 2, cy - h / 2, cy + h / 2
+            hit = (on_path(x0 - m_path, y0 - m_path, x1 + m_path, y1 + m_path)
+                   + 30.0 * on_mark(x0 - m_mark, y0 - m_mark, x1 + m_mark, y1 + m_mark)
+                   + on_lead(x0 - m_lead, y0 - m_lead, x1 + m_lead, y1 + m_lead))
+            out = (np.clip(axb.x0 + 2 - x0, 0, None) + np.clip(x1 - axb.x1 + 2, 0, None)
+                   + np.clip(axb.y0 + 2 - y0, 0, None) + np.clip(y1 - axb.y1 + 2, 0, None))
+            ov = np.zeros(len(cx))
+            cross = np.zeros(len(cx))
+            if placed:
+                B = np.array(placed, float)
+                ox = np.clip(np.minimum(x1[:, None], B[None, :, 2] + gap) - np.maximum(x0[:, None], B[None, :, 0] - gap),
+                             0, None)
+                oy = np.clip(np.minimum(y1[:, None], B[None, :, 3] + gap) - np.maximum(y0[:, None], B[None, :, 1] - gap),
+                             0, None)
+                ov = (ox * oy).sum(axis=1)
+                sx = anc_px[A, 0][:, None] + f_lead[None, :] * (cx - anc_px[A, 0])[:, None]       # the leader
+                sy = anc_px[A, 1][:, None] + f_lead[None, :] * (cy - anc_px[A, 1])[:, None]
+                cross = ((sx[..., None] > B[:, 0]) & (sx[..., None] < B[:, 2]) & (sy[..., None] > B[:, 1])
+                         & (sy[..., None] < B[:, 3])).any(axis=2).sum(axis=1)
+            tangle = _n_crossings(anc_px[A], np.column_stack([cx, cy]), np.array(lead_segs, float).reshape(-1, 4))
+            # priorities: inside the axes, then off the placed labels, then off the data, then a short leader that
+            # crosses no placed label and, unless that costs > 60 pt of leader, no other leader
+            score = 1e6 * out + 1e4 * ov / 25.0 + 1e3 * hit + 5e3 * cross + 60.0 * tangle + R + 2.0 * amb[A]
+            k = int(np.argmin(score))
+            a_px = anc_px[A[k]]
+            lab.xy = (float(anc_xy[A[k], 0]), float(anc_xy[A[k], 1]))
+            lab.xyann = ((cx[k] - a_px[0]) / ppp, (cy[k] - a_px[1]) / ppp)
+            lab.update_positions(rend)                   # its text transform is relative to xy: refresh it now
+            box = (x0[k], y0[k], x1[k], y1[k])
+            placed.append(box)
+            lead_segs.append((a_px[0], a_px[1], cx[k], cy[k]))
+            seg = _drawn_points(np.array([a_px, [cx[k], cy[k]]]), 2.0)                 # its leader, outside its box
+            seg = seg[~((seg[:, 0] >= box[0]) & (seg[:, 0] <= box[2]) & (seg[:, 1] >= box[1]) & (seg[:, 1] <= box[3]))]
+            leads = np.vstack([leads, seg])
+            on_lead = _Counts(axb, leads)
 
 
 def _portrait_axes(ax, cid: str, xl, yl, *, first_col: bool = True) -> None:
@@ -808,7 +940,7 @@ def _draw_r6(inputs: dict):
 
 def draw(fig_id: str, inputs: dict):
     fig = _draw(fig_id, inputs)
-    place_time_labels(fig)
+    place_labels(fig)
     return fig
 
 

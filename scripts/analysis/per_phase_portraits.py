@@ -273,7 +273,7 @@ def _units(r: pd.DataFrame, unit: str) -> np.ndarray:
     return r["fly_id"].astype(str).to_numpy()
 
 
-TEST_METHOD = "unit_bootstrap_v2"      # a cached test of another method (the old label permutation) is recomputed
+TEST_METHOD = "unit_bootstrap_v3"      # a cached test of another method is recomputed (v2: batch tests reused fly draws)
 
 
 def run_test(contrast: pp.Contrast) -> dict:
@@ -308,9 +308,12 @@ def run_test(contrast: pp.Contrast) -> dict:
     x, y, t = S["abd"][rows], S["per"][rows], S["t"]
     if contrast.kind == "between":
         key = "lead_area_reps" if contrast.statistic == "lead_area" else "lead_narea_reps"
+        # the cells' own replicates are whole-FLY draws: reused only when the test's unit is the fly. A batch
+        # contrast (3Oct July trained vs control, batch nested in group) lets between_area_test draw whole batches.
+        reps = (dict(reps_a=np.asarray(ra[key], float), reps_b=np.asarray(rb[key], float))
+                if contrast.unit == "fly" else {})
         res = pp.between_area_test(x, y, units, labels, t=t, a=contrast.cell_a, b=contrast.cell_b,
-                                   n_perm=params.n_boot, seed=seed, statistic=contrast.statistic,
-                                   reps_a=np.asarray(ra[key], float), reps_b=np.asarray(rb[key], float))
+                                   n_perm=params.n_boot, seed=seed, statistic=contrast.statistic, **reps)
         lo, hi = res["d_lo"], res["d_hi"]
     else:
         strata = (sub["fly_id"].astype(str) + "/" + sub["phase"].astype(str)).to_numpy()

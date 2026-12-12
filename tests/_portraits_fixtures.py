@@ -34,12 +34,13 @@ def synth_flies(n_flies, n_trials, lag_s, seed, amp_x=0.8, amp_y=1.0, t=None):
     return np.array(X), np.array(Y), np.array(F)
 
 
-def trials_table(*, n_flies=16, reps=2, with_3oct=False, n_flies_3oct=16):
+def trials_table(*, n_flies=16, reps=2, with_3oct=False, n_flies_3oct=16, oct_flies_per_batch=2):
     """A coupling_trials-like table, sorted by trial_key like the real one.
     odor10sp: fly i trained when i is even, testing, odors [IAA, IAA, hexanol, 3-octanol, paraffin] * reps.
     sensitivity: pretest and testing, odors [IAA, hexanol, 3-octanol, linalool, paraffin] * reps.
     One iaa_starve_series testing row. Each cohort's first fly gets one extra has_abdomen=False testing row.
-    with_3oct: fly i in batch july_{10 + i // 2}_batch_1, trained when (i // 2) is even, testing odors
+    with_3oct: fly i in batch july_{10 + i // k}_batch_1 (k = oct_flies_per_batch, default 2) as fly
+    number i % k + 1, trained when (i // k) is even, testing odors
     [IAA, hexanol, 3-octanol, 3-octanol] once, carrying the July tokens in odor_raw (acv, hexanol, 3-octonol;
     F1), plus one more fly with has_abdomen False on every trial (a PER-only fly, F4).
     odor_label = cd.ODOR_LABELS[odor]. responded = even trial_pos, tuck_onset = trial_pos % 3 == 0 ("boolean"
@@ -66,10 +67,11 @@ def trials_table(*, n_flies=16, reps=2, with_3oct=False, n_flies_3oct=16):
     fly("iaa_starve_series", "IAA-Sensitivity-24-1", "october_08_batch_1", 1, "series", True, "new", 30.0,
         [("testing", [IAA], True)], False)
     if with_3oct:
+        k = oct_flies_per_batch
         for i in range(n_flies_3oct + 1):                      # the last fly: no usable abdomen on any trial
-            tr = (i // 2) % 2 == 0
-            fly("3oct_july", f"3Oct-{'Training' if tr else 'Control'}-24-0.1", f"july_{10 + i // 2}_batch_1",
-                i % 2 + 1, "trained" if tr else "control", True, "old", 30.0,
+            tr = (i // k) % 2 == 0
+            fly("3oct_july", f"3Oct-{'Training' if tr else 'Control'}-24-0.1", f"july_{10 + i // k}_batch_1",
+                i % k + 1, "trained" if tr else "control", True, "old", 30.0,
                 [("testing", [IAA, HEX, OCT, OCT], i < n_flies_3oct)], i == 0,
                 raw={IAA: "acv", HEX: "hexanol", OCT: "3-octonol"})
     df = pd.DataFrame(rows)
@@ -86,7 +88,7 @@ def trials_table(*, n_flies=16, reps=2, with_3oct=False, n_flies_3oct=16):
 FAST = ["--workers", "1", "--n-boot", "200", "--n-perm", "199", "--n-shuffle", "3"]
 
 
-def make_layer(*, with_3oct=False, n_flies=16, n_flies_3oct=16, seed=0):
+def make_layer(*, with_3oct=False, n_flies=16, n_flies_3oct=16, oct_flies_per_batch=2, seed=0):
     """(trials, traces): trials_table(...) plus per_eu and abd_dist over T, float32.
     PER = sign * b * bump(T - j) + N(0, 0.02), sign = -1 for odor10sp (a PER dip) and +1 otherwise.
     abdomen = 0.5 + 0.8 * a * bump(T - j - lag) + N(0, 0.02). The lag is planted on responded trials only:
@@ -97,7 +99,8 @@ def make_layer(*, with_3oct=False, n_flies=16, n_flies_3oct=16, seed=0):
     lead -0.137, "PER leads"; Sensitivity arms lead +0.10 to +0.11, "abdomen leads"; 3Oct lead -0.022, CI
     includes 0; responder correlograms peak at +0.200 / -0.200 s, above the 3-draw null; every primary
     contrast p = 0.005; responder splits on lead_narea p = 0.005; 3Oct batch-level test p = 0.70.)"""
-    trials = trials_table(n_flies=n_flies, with_3oct=with_3oct, n_flies_3oct=n_flies_3oct)
+    trials = trials_table(n_flies=n_flies, with_3oct=with_3oct, n_flies_3oct=n_flies_3oct,
+                          oct_flies_per_batch=oct_flies_per_batch)
     lag_of, sign_of = {"odor10sp": 0.2, "sensitivity": -0.2}, {"odor10sp": -1.0}
     per = np.empty((len(trials), T.size), np.float32)
     abd = np.empty_like(per)

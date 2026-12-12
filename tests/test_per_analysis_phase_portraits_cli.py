@@ -249,6 +249,55 @@ def test_3oct_cells_and_the_batch_level_test_appear_only_with_3oct_rows(roots):
     pd.testing.assert_frame_equal(wpool.drop(index="3oct_july"), ppool)
 
 
+def _delayed(row, k):
+    """row shifted k samples later (k < 0: earlier), NaN where no sample moves in."""
+    out = np.full_like(row, np.nan)
+    if k > 0:
+        out[k:] = row[:-k]
+    elif k < 0:
+        out[:k] = row[-k:]
+    else:
+        out[:] = row
+    return out
+
+
+def test_3oct_trained_vs_control_resamples_whole_batches(tmp_path):   # Analyses review round 3, item 1; spec §17 T2
+    """Every July batch is all-trained or all-control, so the 3Oct test must bootstrap whole batches.
+
+    Planted: 4 batches of 4 flies per arm; each batch delays its flies' PER by its own amount (+0.6, +0.2, -0.2,
+    -0.6 s), so the flies of a batch move together. The cells' own replicates resample 16 flies per arm as if
+    independent and give too narrow a CI; resampling the 4 whole batches per arm gives one about 1.8x wider
+    (sqrt(4 flies per batch), times the plug-in factors sqrt(3/4) / sqrt(15/16)). The PER is pooled by the mean,
+    so the planted effect is linear in the drawn mix (a median-pooled abdomen would snap to one mode)."""
+    trials, traces = make_layer(with_3oct=True, n_flies_3oct=32, oct_flies_per_batch=4)
+    per = traces["per_eu"].copy()
+    oct_ = trials["cohort"].eq("3oct_july").to_numpy()
+    for group in ("trained", "control"):
+        batches = sorted(trials.loc[oct_ & trials["group"].eq(group).to_numpy(), "batch"].unique())
+        for k, batch in enumerate(batches):                 # a 5th trained batch holds only the PER-only fly
+            for i in np.flatnonzero(oct_ & trials["batch"].eq(batch).to_numpy()):
+                per[i] = _delayed(per[i], (24, 8, -8, -24, 0)[k])
+    root = tmp_path / "r"
+    with pytest.MonkeyPatch.context() as mp:
+        install(mp, trials, {**traces, "per_eu": per}, layer_dir=root / "layer")
+        assert run_cli(root, "build") == 0 and run_cli(root, "analyze") == 0
+    tests = read(root / "R_phase_portraits" / "R_area_tests.csv").set_index("test_id")
+    cache = root / "_data" / "R_cache"
+
+    def cell_reps_ci(a, b):                     # the CI the two cells' own (whole-fly) replicates give
+        ra, rb = (cli._load_cell(cache / f"cell_{cli._sha1(c)[:16]}.npz", c)["lead_area_reps"] for c in (a, b))
+        return pp.ci_from_reps(np.asarray(ra, float) - np.asarray(rb, float))[:2]
+
+    b = tests.loc["3oct_july_trained_vs_control"]
+    lo, hi = cell_reps_ci(b["cell_a"], b["cell_b"])
+    assert b["unit"] == "batch" and (b["n_units_a"], b["n_units_b"]) == (4, 4)
+    assert b["n_flies_a"] == b["n_flies_b"] == 16
+    assert b["d_hi"] - b["d_lo"] > 1.4 * (hi - lo), (b["d_lo"], b["d_hi"], lo, hi)
+    f = tests.loc["odor10sp_trained_vs_control"]            # a fly-unit contrast keeps the cells' own replicates
+    lo, hi = cell_reps_ci(f["cell_a"], f["cell_b"])
+    assert f["unit"] == "fly" and np.allclose([f["d_lo"], f["d_hi"]], [lo, hi], rtol=1e-5)
+
+
 def test_analyze_with_two_workers_matches_one_worker(roots, tmp_path):
     root = tmp_path / "r"
     shutil.copytree(roots["plain"], root)
@@ -467,34 +516,88 @@ def test_animate_writes_an_mp4(roots, tmp_path, monkeypatch):
     assert seen == {"ids": ids, "path": root / "R_phase_portraits" / "R7_trajectory_animation.mp4"}
 
 
+TEXT_INKS = {to_hex(st.TEXT), to_hex(st.TEXT2)}
+LABEL_GIDS = ("time_label", "delay_label", "direct_label")
+
+
+def _drawn_path_px(ax, per_segment: int = 8) -> np.ndarray:
+    """Display points along every drawn path (cell trajectories, pure-delay loops): the samples plus points on each
+    drawn segment (a segment touching a NaN is not drawn), so a box a segment crosses between samples is caught."""
+    pts = [np.empty((0, 2))]
+    f = np.linspace(0.0, 1.0, per_segment, endpoint=False)[None, :, None]
+    for ln in ax.get_lines():
+        if ln.get_gid() not in ("mean", "delay"):
+            continue
+        xy = ax.transData.transform(np.column_stack([ln.get_xdata(), ln.get_ydata()]).astype(float))
+        ok = np.isfinite(xy).all(axis=1)
+        seg = ok[:-1] & ok[1:]
+        a, b = xy[:-1][seg], xy[1:][seg]
+        pts += [xy[ok], (a[:, None, :] + f * (b - a)[:, None, :]).reshape(-1, 2)]
+    return np.vstack(pts)
+
+
 @pytest.mark.parametrize("fig_id", ["R1", "R3", "R3b", "R4", "R5", "R6"])
-def test_time_labels_do_not_overlap_each_other_or_leave_the_axes(roots, fig_id):   # Analyses review round 2, item 3
+def test_time_labels_do_not_overlap_each_other_or_leave_the_axes(roots, fig_id):   # Analyses review rounds 2 and 3
+    """Time, pure-delay and direct labels: in a text ink (the series colour stays on the marker rim and the leader
+    line), joined to their path by a leader line, clear of each other, inside the axes, and the pure-delay and
+    direct labels clear of every drawn path."""
     fig = figs.draw(fig_id, figs.plot_inputs(roots["with3"]))
     try:
+        fig.canvas.draw()                                     # measure the layout as drawn
         rend = fig.canvas.get_renderer()
-        n = 0
+        n, n_end = 0, 0
         for ax in (a for a in fig.axes if a.get_gid() == "portrait" and a.get_visible()):
-            labs = [t for t in ax.texts if t.get_gid() == "time_label"]
-            if not labs:                                                            # an underpowered panel
+            labs = [t for t in ax.texts if t.get_gid() in LABEL_GIDS]
+            if not any(t.get_gid() == "time_label" for t in labs):                  # an underpowered panel
                 continue
+            for t in labs:                                                          # §18: text in text inks
+                assert to_hex(t.get_color()) in TEXT_INKS, (fig_id, t.get_text(), to_hex(t.get_color()))
+                assert t.arrow_patch is not None, (fig_id, t.get_text())
+            rims = {to_hex(ln.get_markeredgecolor()) for ln in ax.get_lines() if ln.get_gid() == "tmark"}
+            assert all(to_hex(t.arrow_patch.get_edgecolor()) in rims for t in labs if t.get_gid() == "time_label")
             boxes = [Text.get_window_extent(t, rend) for t in labs]            # the text alone, not its leader line
-            n += len(boxes)
+            n += sum(t.get_gid() == "time_label" for t in labs)
             for i in range(len(boxes)):
                 for j in range(i + 1, len(boxes)):
                     assert not boxes[i].overlaps(boxes[j]), (fig_id, labs[i].get_text(), labs[j].get_text())
             axb = ax.get_window_extent(rend)
             assert all(b.x0 >= axb.x0 - 2 and b.x1 <= axb.x1 + 2 and b.y0 >= axb.y0 - 2 and b.y1 <= axb.y1 + 2
                        for b in boxes)
+            P = _drawn_path_px(ax)
+            for t, b in zip(labs, boxes):                                           # §18.5: no label on a path
+                if t.get_gid() == "time_label":
+                    continue
+                n_end += 1
+                inside = (P[:, 0] > b.x0) & (P[:, 0] < b.x1) & (P[:, 1] > b.y0) & (P[:, 1] < b.y1)
+                assert not inside.any(), (fig_id, ax.get_label(), t.get_text(), int(inside.sum()))
             marks = [ln for ln in ax.get_lines() if ln.get_gid() == "tmark"]       # dots, labelled markers, arrows
-            assert len(marks) == len(labs) and all(ln.get_markerfacecolor() == "white" for ln in marks)
+            assert len(marks) == sum(t.get_gid() == "time_label" for t in labs)
+            assert all(ln.get_markerfacecolor() == "white" for ln in marks)
             dots = [ln for ln in ax.get_lines() if ln.get_gid() == "dots"]
             assert all(ln.get_markerfacecolor() == "white" and ln.get_markersize() >= 4 for ln in dots)
             arrows = [t for t in ax.texts if t.get_gid() == "arrow"]
             assert arrows and all(t.arrow_patch.get_mutation_scale() >= 20 and t.arrow_patch.get_path_effects()
                                   for t in arrows)
         assert n >= 5
+        assert (n_end > 0) == (fig_id in figs.OVERLAY)                    # only the overlays carry end labels
     finally:
         plt.close(fig)
+
+
+def test_label_placement_geometry_helpers():                               # Analyses review round 3, item 2
+    from matplotlib.transforms import Bbox
+    pts = np.array([[10.5, 10.5], [10.5, 10.5], [60.2, 40.7], [99.9, 49.9], [150.0, 25.0]])   # the last: off grid
+    count = figs._Counts(Bbox([[0, 0], [100, 50]]), pts, margin=10)
+    got = count(np.array([0.0, 50.0, 0.0]), np.array([0.0, 30.0, 0.0]), np.array([20.0, 70.0, 100.0]),
+                np.array([20.0, 45.0, 50.0]))
+    assert got.tolist() == [2, 1, 4]
+    p = np.array([[0.0, 0.0], [0.0, 0.0], [0.0, 5.0]])
+    q = np.array([[10.0, 10.0], [10.0, 0.0], [10.0, 5.0]])
+    segs = np.array([[0.0, 10.0, 10.0, 0.0], [20.0, 0.0, 20.0, 10.0]])   # the other diagonal; a far vertical
+    assert figs._n_crossings(p, q, segs).tolist() == [1, 0, 1]          # an end touching a segment is no crossing
+    d = figs._drawn_points(np.array([[0, 0], [4, 0], [np.nan, np.nan], [10, 0], [10, 3]], float), 1.0)
+    assert not ((d[:, 0] > 4) & (d[:, 0] < 10)).any()                   # nothing across the NaN gap
+    assert {(0, 0), (1, 0), (2, 0), (3, 0), (4, 0), (10, 0), (10, 1), (10, 2), (10, 3)} == {tuple(r) for r in d}
 
 
 def test_overlay_time_labels_name_their_level(roots):
