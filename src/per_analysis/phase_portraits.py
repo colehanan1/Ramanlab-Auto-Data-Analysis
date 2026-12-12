@@ -357,42 +357,60 @@ def _label_check(labels, a, b):
     return labels
 
 
+def boot_p_two_sided(reps) -> tuple[float, int]:
+    """Percentile-bootstrap p of "difference = 0": twice the smaller tail of the finite replicates (+1 smoothing).
+
+    It reads the same replicates as ``ci_from_reps``, so p < 0.05 exactly when the 95 % interval excludes 0
+    (up to the smoothing); the two can never disagree.
+    """
+    r = np.asarray(reps, float).ravel()
+    r = r[np.isfinite(r)]
+    if r.size == 0:
+        return float("nan"), 0
+    lo = (1 + np.sum(r <= 0)) / (1 + r.size)
+    hi = (1 + np.sum(r >= 0)) / (1 + r.size)
+    return float(min(1.0, 2.0 * min(lo, hi))), int(r.size)
+
+
+def _group_lead_reps(x, y, units, t, statistic, n_boot, seed) -> np.ndarray:
+    b = cell_bootstrap(x, y, units, t=t, n_boot=n_boot, seed=seed)
+    s = excursion_sign(pooled_mean(y), t)
+    return (s if np.isfinite(s) else 1.0) * b["area" if statistic == "lead_area" else "narea"]
+
+
 def between_area_test(x, y, units, labels, *, t, a, b, n_perm: int = N_PERM, seed: int = 0,
-                      statistic: str = "lead_area") -> dict:
-    """Permute the group labels of whole units (flies or batches); statistic = lead(A) - lead(B)."""
+                      statistic: str = "lead_area", reps_a=None, reps_b=None) -> dict:
+    """Between-group difference lead(A) - lead(B) with an independent whole-unit bootstrap of each group.
+
+    A label permutation of the unstudentized difference rejects too often when the groups differ in size
+    and in spread (the smaller, wider group sets the variance but the permutation null pools them), so the
+    inference is the independent fly (or batch) bootstrap of each group: ``d_reps = reps_a - reps_b``,
+    percentile CI ``d_lo, d_hi`` and the matching bootstrap p.  ``n_perm`` is the number of bootstrap draws
+    per group; ``reps_a`` / ``reps_b`` (sign-corrected lead replicates, e.g. a cell's own) replace them.
+    """
     _geometry(statistic)
     x, y, t = np.asarray(x, float), np.asarray(y, float), np.asarray(t, float)
     labels = _label_check(labels, a, b)
-    uniq, inv = np.unique(np.asarray(units).astype(str), return_inverse=True)
+    units = np.asarray(units).astype(str)
     is_a = labels == str(a)
-    n_a_tr = np.bincount(inv, weights=is_a.astype(float), minlength=len(uniq))
-    n_tr = np.bincount(inv, minlength=len(uniq))
+    n_a_tr = np.bincount(np.unique(units, return_inverse=True)[1], weights=is_a.astype(float))
+    n_tr = np.bincount(np.unique(units, return_inverse=True)[1])
     if ((n_a_tr > 0) & (n_a_tr < n_tr)).any():
         raise ValueError("a unit carries both labels")
-    unit_a = n_a_tr > 0
-    n_ua = int(unit_a.sum())
     lw = window_frames(t, LEAD_WIN_S)
     t_l, xl, yl = t[lw], x[:, lw], y[:, lw]
     est_a = float(lead(statistic, pooled_median(xl[is_a]), pooled_mean(yl[is_a]), t_l))
     est_b = float(lead(statistic, pooled_median(xl[~is_a]), pooled_mean(yl[~is_a]), t_l))
     d = est_a - est_b
-    rng = np.random.default_rng(seed)
-
-    def chunks():
-        left = n_perm
-        while left > 0:
-            m = min(_PERM_CHUNK, left)
-            ranks = np.argsort(rng.random((m, len(uniq))), axis=1)
-            L = np.zeros((m, len(uniq)), bool)
-            np.put_along_axis(L, ranks[:, :n_ua], True, axis=1)
-            yield L
-            left -= m
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", RuntimeWarning)
-        dstar = _perm_engine(xl, yl, inv, len(uniq), chunks(), statistic, t_l)
-    p, nv = _p_two_sided(d, dstar)
-    return {"est_a": est_a, "est_b": est_b, "d": float(d), "p": p, "n_valid": nv,
-            "n_units_a": n_ua, "n_units_b": int(len(uniq) - n_ua)}
+    if reps_a is None:
+        reps_a = _group_lead_reps(x[is_a], y[is_a], units[is_a], t, statistic, n_perm, seed)
+    if reps_b is None:
+        reps_b = _group_lead_reps(x[~is_a], y[~is_a], units[~is_a], t, statistic, n_perm, seed + 7919)
+    d_reps = np.asarray(reps_a, float) - np.asarray(reps_b, float)
+    p, nv = boot_p_two_sided(d_reps)
+    lo, hi, _ = ci_from_reps(d_reps)
+    return {"est_a": est_a, "est_b": est_b, "d": float(d), "p": p, "n_valid": nv, "d_lo": lo, "d_hi": hi,
+            "n_units_a": int(len(np.unique(units[is_a]))), "n_units_b": int(len(np.unique(units[~is_a])))}
 
 
 def permute_within(strata, is_a, n_perm: int, seed: int) -> np.ndarray:
@@ -637,6 +655,9 @@ def plan_cells(r: pd.DataFrame) -> list[Cell]:
     return cells
 
 
+FAMILY_3OCT = "3oct_exploratory"
+
+
 @dataclass(frozen=True)
 class Contrast:
     test_id: str
@@ -656,6 +677,8 @@ def plan_contrasts(cells: list[Cell]) -> list[Contrast]:
 
     def add(test_id, table, family, kind, unit, stat, a, b):
         if a in ids and b in ids:
+            if test_id.startswith("3oct_july"):                    # RULING R5: its own exploratory Holm family
+                family = FAMILY_3OCT
             out.append(Contrast(test_id, table, family, kind, unit, stat, a, b))
 
     coh = lambda a: f"cohort|{a}|all|pooled"

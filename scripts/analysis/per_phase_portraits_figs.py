@@ -26,6 +26,8 @@ from matplotlib.lines import Line2D  # noqa: E402
 from matplotlib.patches import Ellipse, Patch  # noqa: E402
 from matplotlib.transforms import ScaledTranslation  # noqa: E402
 import matplotlib.transforms  # noqa: E402
+import matplotlib.patheffects as pe  # noqa: E402
+from matplotlib.text import Text  # noqa: E402
 
 from per_analysis import coupling_data as cd  # noqa: E402
 from per_analysis import fig_style as st  # noqa: E402
@@ -37,14 +39,17 @@ FIGURES = {"R1": "R1_starved_vs_unstarved.png", "R2": "R2_area_summary.png",
            "R6": "R6_by_odor_small_multiples.png"}
 PORTRAIT_X = "abdomen tip distance (eye widths)"
 PORTRAIT_Y = "PER (eye widths)"
-R_GIDS = ("mean", "fly", "dots", "delay", "signal", "xcorr", "null")   # gids of every Line2D R draws
+R_GIDS = ("mean", "fly", "dots", "tmark", "delay", "signal", "xcorr", "null")   # gids of every Line2D R draws
 
 TEXT_COLS = ("cell_id", "split", "arm", "cohort", "sset", "level", "odors", "label", "sense", "control_note", "note")
 _GUARDED = (pp.SENSES[3], pp.SENSES[4])
 _STYLE = {"solid": "-", "dashed": "--"}
 _MINUS = "−"
+LEVEL_TAG = {"trained": "trained", "control": "control", "responder": "resp.", "non_responder": "no resp.",
+             "onset_tuck": "tuck", "no_onset_tuck": "no tuck"}     # prefix of an overlay's time labels
 
 # split -> (R2 group header, group order)
+ZOOM_SPLITS = ("cohort", "check")          # R2: the primary question's rows get their own x-scale
 R2_GROUPS = {"cohort": "cohort", "check": "checks", "training": "training", "responded": "PER response",
              "tuck": "onset tuck", "odor": "by odor"}
 R_TEST_ID = {"R3": "odor10sp_trained_vs_control", "R3b": "3oct_july_trained_vs_control"}
@@ -222,41 +227,54 @@ def _extent(inputs: dict, cids: list[str], win) -> tuple[tuple[float, float], tu
 # --- portrait, companion and correlogram ----------------------------------------------------------------
 
 def draw_portrait(ax, inputs: dict, cid: str, win, *, ls: str = "-", direct_label: str | None = None,
-                  delay_label: str | None = None) -> None:
+                  delay_label: str | None = None, tag: str = "") -> None:
     z, cell = inputs["z"], inputs["cells"].loc[cid]
     i, w = z["row"][cid], _window(inputs, win)
     t, x, y = z["t"][w], z["x_median"][i][w], z["y_mean"][i][w]
     color, powered = color_of(cell), bool(cell["powered"])
     fl = z["fly_cell"] == i
     n_fl = max(int(fl.sum()), 1)
-    alpha = float(np.clip(6 / n_fl, 0.04, 0.25))
+    alpha = float(np.clip(3 / n_fl, 0.025, 0.1))                      # the single flies are context, not the story
     for fx, fy in zip(z["fly_x"][fl], z["fly_y"][fl]):
-        ax.plot(fx[w], fy[w], color=color, lw=0.6, alpha=alpha, ls=ls, gid="fly", zorder=1)
+        ax.plot(fx[w], fy[w], color=color, lw=0.5, alpha=alpha, ls=ls, gid="fly", zorder=1)
     ax.plot(x, y, color=color, lw=2, ls=ls, gid="mean", zorder=3)
     k = np.abs((t - win[0]) / pp.DOT_STEP_S - np.round((t - win[0]) / pp.DOT_STEP_S)) < 1e-6
-    ax.plot(x[k], y[k], color=color, ls="none", marker="o", ms=2.6, gid="dots", zorder=4)
+    ax.plot(x[k], y[k], color=color, ls="none", marker="o", ms=4.2, mfc="white", mec=color, mew=1.0, gid="dots",
+            zorder=4)                                                 # white dots with a path-coloured rim: visible on the path
     if direct_label is not None:
         fin = np.flatnonzero(np.isfinite(x) & np.isfinite(y))
         if fin.size:
             kx = fin[np.argmax(np.abs(y[fin] - y[fin[0]]))]
-            ax.annotate(direct_label, (x[kx], y[kx]), xytext=(-34, -18) if direct_label == "trained" else (8, 10), textcoords="offset points",
-                        fontsize=st.FONT_MIN, color=st.TEXT, zorder=6)
+            dl = ax.annotate(direct_label, (x[kx], y[kx]), xytext=(-34, -18) if direct_label == "trained" else (8, 10),
+                             textcoords="offset points", fontsize=st.FONT_MIN, color=st.TEXT, zorder=6)
+            dl.set_gid("direct_label")
     if not powered:
         ax.text(0.03, 0.97, f"{pp.LEVEL_WORDS.get(cell['level'], cell['level'])}: {cell['note']}"
                 if cell["level"] != "all" else cell["note"], transform=ax.transAxes, ha="left", va="top",
                 fontsize=st.FONT_MIN, color=st.TEXT2)
         return
-    for tl in pp.LABEL_TIMES_S:                                       # time labels
+    pre = f"{tag} " if tag else ""
+    for tl in pp.LABEL_TIMES_S:                                       # time labels: marker + text + leader line
         j = np.flatnonzero(np.abs(t - tl) < 1e-6)
         if j.size and np.isfinite(x[j[0]]) and np.isfinite(y[j[0]]):
-            ax.annotate(f"{tl:g} s", (x[j[0]], y[j[0]]), xytext=(5, 5), textcoords="offset points",
-                        fontsize=st.FONT_MIN, color=st.TEXT2, zorder=6)
-    for ta in pp.ARROW_TIMES_S:                                       # arrowheads, sample -> next sample
+            ax.plot([x[j[0]]], [y[j[0]]], color=color, ls="none", marker="o", ms=8, mfc="white", mec=color, mew=1.8, gid="tmark",
+                    zorder=5)
+            lab = ax.annotate(f"{pre}{tl:g} s", (x[j[0]], y[j[0]]), xytext=(6, 6), textcoords="offset points",
+                              fontsize=st.FONT_MIN, color=color if powered else st.TEXT2, zorder=7,
+                              fontstyle="italic" if ls != "-" else "normal", ha="center", va="center",
+                              bbox=dict(boxstyle="round,pad=0.15", fc="white", ec="none", alpha=0.88),
+                              arrowprops=dict(arrowstyle="-", color=color, lw=0.8, shrinkA=0, shrinkB=4))
+            lab.set_gid("time_label")
+    dt = float(t[1] - t[0]) if len(t) > 1 else 0.025
+    half = max(1, int(round(0.125 / dt)))                             # a visible stretch of the path: ±0.125 s
+    for ta in pp.ARROW_TIMES_S:                                       # arrowheads on the direction of travel
         j = np.flatnonzero(np.abs(t - ta) < 1e-6)
-        if j.size and j[0] + 1 < len(t) and np.isfinite([x[j[0]], y[j[0]], x[j[0] + 1], y[j[0] + 1]]).all():
-            a = ax.annotate("", xy=(x[j[0] + 1], y[j[0] + 1]), xytext=(x[j[0]], y[j[0]]),
-                            arrowprops=dict(arrowstyle="-|>", color=color, lw=1, mutation_scale=13, shrinkA=0,
-                                            shrinkB=0), zorder=5)
+        if j.size and j[0] - half >= 0 and j[0] + half < len(t) and np.isfinite(
+                [x[j[0] - half], y[j[0] - half], x[j[0] + half], y[j[0] + half]]).all():
+            a = ax.annotate("", xy=(x[j[0] + half], y[j[0] + half]), xytext=(x[j[0] - half], y[j[0] - half]),
+                            arrowprops=dict(arrowstyle="-|>", color=color, lw=1.4, mutation_scale=24, shrinkA=0,
+                                            shrinkB=0), zorder=6)
+            a.arrow_patch.set_path_effects([pe.Stroke(linewidth=3.6, foreground="white"), pe.Normal()])
             a.set_gid("arrow")
     for kk in range(z["ell_center"].shape[1]):                         # 95 % fly-bootstrap ellipses
         c0, a0 = z["ell_center"][i, kk], z["ell_axes"][i, kk]
@@ -273,6 +291,60 @@ def draw_portrait(ax, inputs: dict, cid: str, win, *, ls: str = "-", direct_labe
                 tx = ax.annotate(delay_label, (dx[kd], dy[kd]), xytext=(6, -12) if ls == "-" else (6, -24), textcoords="offset points",
                                  fontsize=st.FONT_MIN, color=st.TEXT2, zorder=6)
                 tx.set_gid("delay_label")
+
+
+def place_time_labels(fig) -> None:
+    """Nudge every portrait's time labels off the paths, the markers and each other (leader lines stay attached).
+
+    Greedy, in time order, per portrait: each label takes the offset (direction x distance) whose box covers the
+    fewest path samples, direct labels and already placed labels, then stays closest to its marker.
+    """
+    fig.canvas.draw()
+    rend = fig.canvas.get_renderer()
+    ppp = fig.dpi / 72.0
+    for ax in (a for a in fig.axes if a.get_gid() == "portrait" and a.get_visible()):
+        labels = [t for t in ax.texts if t.get_gid() == "time_label"]
+        if not labels:
+            continue
+        pts = []
+        for ln in ax.get_lines():
+            if ln.get_gid() in ("mean", "delay"):
+                xy = np.column_stack([ln.get_xdata(), ln.get_ydata()]).astype(float)
+                xy = xy[np.isfinite(xy).all(axis=1)]
+                if len(xy) > 1:                                                   # densify so a gap is not a hole
+                    seg = [np.linspace(xy[i], xy[i + 1], 4, endpoint=False) for i in range(len(xy) - 1)]
+                    xy = np.vstack(seg + [xy[-1:]])
+                if len(xy):
+                    pts.append(ax.transData.transform(xy))
+        mk = [ax.transData.transform(np.column_stack([ln.get_xdata(), ln.get_ydata()]))
+              for ln in ax.get_lines() if ln.get_gid() == "tmark"]
+        P = np.vstack(pts + mk) if (pts or mk) else np.empty((0, 2))
+        fixed = [Text.get_window_extent(t, rend) for t in ax.texts if t.get_gid() in ("direct_label", "delay_label")]
+        axb = ax.get_window_extent(rend)
+        placed: list = list(fixed)
+        pad = 3.0 * ppp / 1.4
+        for lab in sorted(labels, key=lambda t: float(t.get_text().rsplit(" ", 2)[-2])):
+            anchor = ax.transData.transform(lab.xy)
+            ext = Text.get_window_extent(lab, rend)          # the text alone, not its leader line
+            w, h = ext.width + 2 * pad, ext.height + 2 * pad
+            best = None
+            for r in (13, 22, 33, 46, 62, 82):
+                for ang in range(0, 360, 20):
+                    ux, uy = np.cos(np.radians(ang)), np.sin(np.radians(ang))
+                    cx = anchor[0] + ux * r * ppp + ux * w / 2
+                    cy = anchor[1] + uy * r * ppp + uy * h / 2
+                    x0, x1, y0, y1 = cx - w / 2, cx + w / 2, cy - h / 2, cy + h / 2
+                    on = int(((P[:, 0] > x0) & (P[:, 0] < x1) & (P[:, 1] > y0) & (P[:, 1] < y1)).sum()) if len(P) else 0
+                    ov = sum(max(0.0, min(x1, b.x1) - max(x0, b.x0)) * max(0.0, min(y1, b.y1) - max(y0, b.y0))
+                             for b in placed)
+                    out = max(0.0, axb.x0 - x0) + max(0.0, x1 - axb.x1) + max(0.0, axb.y0 - y0) + max(0.0, y1 - axb.y1)
+                    score = 60.0 * on + 0.5 * ov + 40.0 * out + 0.6 * r
+                    if best is None or score < best[0]:
+                        best = (score, cx, cy, (x0, y0, x1, y1))
+            _, cx, cy, (x0, y0, x1, y1) = best
+            lab.xyann = ((cx - anchor[0]) / ppp, (cy - anchor[1]) / ppp)
+            from matplotlib.transforms import Bbox
+            placed.append(Bbox([[x0, y0], [x1, y1]]))
 
 
 def _portrait_axes(ax, cid: str, xl, yl, *, first_col: bool = True) -> None:
@@ -353,7 +425,7 @@ def _make_figure(fig_w: float, rows: list[float], *, ncols: int, col_w: float, g
     fig_w = max(fig_w, 11.5)
     foot = _wrap(footer, int(fig_w * 11))
     n_foot = foot.count("\n") + 1
-    bottom_in = 0.25 + 0.17 * n_foot + (0.55 if with_key else 0.0) + 0.15
+    bottom_in = 0.25 + 0.17 * n_foot + (0.8 if with_key else 0.0) + 0.15
     body = sum(rows)
     n_sub = len(textwrap.wrap(subtitle, int(fig_w * 11)))
     c = 0.3 + 0.17 * n_sub + 0.75                      # subtitle sits at 0.945 of the height; titles need 0.75 in
@@ -372,16 +444,21 @@ def _key(fig, y_frac: float, fig_w: float) -> None:
     handles = [Line2D([0], [0], color=st.TEXT, lw=2),
                Line2D([0], [0], color=st.TEXT, lw=0.8, alpha=0.4),
                Line2D([0], [0], color=st.TEXT2, lw=1.2, ls=":"),
-               Patch(fill=False, ec=st.TEXT, lw=0.9)]
-    labels = ["cell trajectory: abdomen median vs PER mean", "thin lines: single flies (display only)",
+               Patch(fill=False, ec=st.TEXT, lw=0.9),
+               Line2D([0], [0], color=st.TEXT, lw=1.2, marker="o", ms=4.2, mfc="white", mec=st.TEXT, mew=1.0),
+               Line2D([0], [0], color=st.TEXT, lw=0, marker="o", ms=8, mfc="white", mec=st.TEXT, mew=1.8)]
+    labels = ["cell trajectory: abdomen median vs PER mean; arrowheads show the direction of travel",
+              "thin lines: single flies (display only)",
               "dotted grey: pure-delay loop (filter-only control)",
-              "ellipses: 95 % fly-bootstrap regions at 0.5, 1, 2, 5 s"]
-    fig.legend(handles, labels, loc="lower left", bbox_to_anchor=(0.01, y_frac), ncol=4 if fig_w > 18 else 2,
+              "ellipses: 95 % fly-bootstrap regions at 0.5, 1, 2, 5 s",
+              "small white dots on the path: every 0.25 s",
+              "large white dots with a label: 0, 1, 2, 5, 10 s after odor onset"]
+    fig.legend(handles, labels, loc="lower left", bbox_to_anchor=(0.01, y_frac), ncol=3 if fig_w > 18 else 2,
                frameon=False, fontsize=st.FONT_MIN)
 
 
-SUB_PATH = ("abdomen: median across trials; PER: mean across trials; no smoothing. Paths run from −2 s, dots every "
-            "0.25 s; ellipses are 95 % fly-bootstrap regions. Lead = loop area over 0–10 s × PER deflection "
+SUB_PATH = ("abdomen: median across trials; PER: mean across trials; no smoothing. Paths run from −2 s, white dots every "
+            "0.25 s, larger labelled dots at 0, 1, 2, 5, 10 s, arrowheads for the direction; ellipses are 95 % fly-bootstrap regions. Lead = loop area over 0–10 s × PER deflection "
             "sign: > 0 abdomen leads, < 0 PER leads. n is given per panel.")
 SUB_FOREST = ("abdomen: median across trials; PER: mean across trials; no smoothing. Lead = loop area over 0–10 s "
               "× PER deflection sign: > 0 abdomen leads, < 0 PER leads. Bars are 95 % fly-bootstrap CIs, open "
@@ -413,9 +490,9 @@ def footer_text(fig_id: str, inputs: dict, *, correlogram: bool = True) -> str:
         parts.append("3Oct July: glue: July, old glue vs Nov–Dec, new glue" +
                      ("; trained vs control is batch-confounded." if fig_id == "R3b" else "."))
     if fig_id == "R3b":
-        parts.append("batch-confounded: every July batch is all-trained or all-control, so the test permutes batches.")
+        parts.append("batch-confounded: every July batch is all-trained or all-control, so the test bootstraps whole batches.")
     if fig_id == "R3":
-        parts.append("Odor10sP trained vs control: fly-level permutation; both arms are post-training testing rows.")
+        parts.append("Odor10sP trained vs control: independent fly bootstrap of each arm; both arms are post-training testing rows.")
     if correlogram:
         parts.append(CORR_NOTE)
     return " ".join(parts)
@@ -519,7 +596,7 @@ def _draw_overlay(fig_id: str, inputs: dict, title: str):
             word = pp.LEVEL_WORDS[c["level"]]
             draw_portrait(ax, inputs, cid, win, ls=_STYLE[style],
                           direct_label=c["level"] if colors_note and c["level"] in ("trained", "control") else None,
-                          delay_label=f"pure delay, {word}")
+                          delay_label=f"pure delay, {word}", tag=LEVEL_TAG[c["level"]])
         _portrait_axes(ax, arm, xl, yl, first_col=k == 0)
         ax.set_title(_wrap(_arm_title(arm), 48), fontsize=10, color=st.TEXT)
         trans = ax.transAxes + ScaledTranslation(0, -44 / 72, fig.dpi_scale_trans)
@@ -572,8 +649,11 @@ def _pair_texts(inputs: dict) -> dict[str, list[str]]:
             if not np.isfinite(r["p"]):
                 line = f"vs {short(a)}: not tested ({r['note']})"
             else:
+                oct_ = r.get("family", "") == pp.FAMILY_3OCT
+                fam = (f"exploratory 3Oct July family, {int((df['family'] == pp.FAMILY_3OCT).sum())} tests" if oct_ else
+                       f"{name} table, {len(df) - int((df['family'] == pp.FAMILY_3OCT).sum()) if 'family' in df else len(df)} tests")
                 line = (f"vs {short(a)}: {stat} d = {_num(r['d'])}, p = {r['p']:.3g}, Holm p = {r['p_holm']:.3g} "
-                        f"(Holm within the {name} table, {len(df)} tests)")
+                        f"(Holm within the {fam})")
                 if r["note"]:
                     line += " · not a lead difference"
             out.setdefault(b, []).append(line)
@@ -601,24 +681,29 @@ def _draw_r2(inputs: dict):
         labels[cid] = row_label(c)
     total = y + 1.5
     row_in = 0.27
-    fig_w, fig_h = 31.0, total * row_in + 3.6
+    fig_w, fig_h = 34.0, total * row_in + 3.6
     fig = plt.figure(figsize=(fig_w, fig_h), facecolor="white")
-    top_in, bot_in = 0.055 * fig_h + 1.5, 0.8
-    gs = fig.add_gridspec(1, 3, width_ratios=[3.4, 3.4, 8.2], wspace=0.05, left=9.2 / fig_w, right=0.995,
+    top_in, bot_in = 0.055 * fig_h + 1.5, 1.3
+    gs = fig.add_gridspec(1, 4, width_ratios=[3.2, 3.4, 3.4, 8.2], wspace=0.05, left=9.2 / fig_w, right=0.995,
                           top=1 - top_in / fig_h, bottom=bot_in / fig_h)
     st.figure_header(fig, "Which moves first, the abdomen or the PER, in each cohort and split?", SUB_FOREST,
                      width=int(fig_w * 11))
     foot = _wrap(footer_text("R2", inputs, correlogram=False), int(fig_w * 11))
     fig.text(0.01, 0.004, foot, ha="left", va="bottom", fontsize=st.FONT_MIN, color=st.TEXT2)
-    axl = fig.add_subplot(gs[0, 0])
-    axr = fig.add_subplot(gs[0, 1], sharey=axl)
-    axt = fig.add_subplot(gs[0, 2], sharey=axl)
+    axz = fig.add_subplot(gs[0, 0])
+    axl = fig.add_subplot(gs[0, 1], sharey=axz)
+    axr = fig.add_subplot(gs[0, 2], sharey=axz)
+    axt = fig.add_subplot(gs[0, 3], sharey=axz)
     cids = list(ys)
-    for ax, (est, lo, hi, dl, ttl) in zip((axl, axr), (
-            ("lead_area", "lead_area_lo", "lead_area_hi", "lead_area_delay", "lead area (eye widths²)"),
+    primary_rows = [cid for cid in cids if cells.loc[cid, "split"] in ZOOM_SPLITS]
+    for ax, (est, lo, hi, dl, ttl) in zip((axz, axl, axr), (
+            ("lead_area", "lead_area_lo", "lead_area_hi", "lead_area_delay",
+             "lead area (eye widths²), own zoomed scale:\ncohort and checks rows only"),
+            ("lead_area", "lead_area_lo", "lead_area_hi", "lead_area_delay",
+             "lead area (eye widths²), scale shared by every row"),
             ("lead_narea", "lead_narea_lo", "lead_narea_hi", None, "lead shape (normalized lead area)"))):
         vals = []
-        for cid in cids:
+        for cid in (primary_rows if ax is axz else cids):
             c = cells.loc[cid]
             yy = ys[cid]
             if not bool(c["powered"]):
@@ -639,7 +724,7 @@ def _draw_r2(inputs: dict):
                             fontsize=st.FONT_MIN, color=st.TEXT2)
         v = np.array([x for x in vals if np.isfinite(x)] + [0.0])
         span = float(v.max() - v.min()) or 1.0
-        pad = span * (0.45 if ax is axl else 0.1)
+        pad = span * (0.45 if ax is not axr else 0.1)
         ax.set_xlim(float(v.min()) - span * 0.1, float(v.max()) + pad)
         ax.axvline(0, color=st.TEXT, lw=0.9, zorder=2)
         tr = ax.get_xaxis_transform()
@@ -652,11 +737,13 @@ def _draw_r2(inputs: dict):
         ax.set_xlabel(ttl, fontsize=st.FONT_MIN)
         st.style_axes(ax)
         ax.xaxis.grid(True, color=st.GRID, lw=0.6)
-    axl.set_yticks([ys[c] for c in cids])
-    axl.set_yticklabels([labels[c] for c in cids], fontsize=st.FONT_MIN)
-    axr.tick_params(labelleft=False)
-    axl.set_ylim(total, 0)
-    blend = matplotlib.transforms.blended_transform_factory(fig.transFigure, axl.transData)
+    axz.set_yticks([ys[c] for c in cids])
+    axz.set_yticklabels([labels[c] for c in cids], fontsize=st.FONT_MIN)
+    for a_ in (axl, axr):
+        a_.tick_params(labelleft=False)
+    axz.set_ylim(total, 0)
+    axz.set_gid("zoom")
+    blend = matplotlib.transforms.blended_transform_factory(fig.transFigure, axz.transData)
     for yy, name in heads:
         fig.text(0.004, yy, name, transform=blend, ha="left", va="center", fontsize=st.FONT_MIN + 1,
                  fontweight="bold", color=st.TEXT)
@@ -720,6 +807,12 @@ def _draw_r6(inputs: dict):
 # --- public ----------------------------------------------------------------------------------------------
 
 def draw(fig_id: str, inputs: dict):
+    fig = _draw(fig_id, inputs)
+    place_time_labels(fig)
+    return fig
+
+
+def _draw(fig_id: str, inputs: dict):
     if fig_id == "R1":
         return _draw_r1(inputs)
     if fig_id == "R2":

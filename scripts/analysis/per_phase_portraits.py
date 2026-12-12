@@ -273,12 +273,15 @@ def _units(r: pd.DataFrame, unit: str) -> np.ndarray:
     return r["fly_id"].astype(str).to_numpy()
 
 
+TEST_METHOD = "unit_bootstrap_v2"      # a cached test of another method (the old label permutation) is recomputed
+
+
 def run_test(contrast: pp.Contrast) -> dict:
     S = _STATE
     path = S["cache"] / f"test_{_sha1(contrast.test_id)[:16]}.json"
     try:
         cached = json.loads(path.read_text())
-        if cached.get("test_id") == contrast.test_id:
+        if cached.get("test_id") == contrast.test_id and cached.get("method") == TEST_METHOD:
             return cached
     except (OSError, ValueError):
         pass
@@ -289,7 +292,7 @@ def run_test(contrast: pp.Contrast) -> dict:
     rows = np.concatenate([rows_a, rows_b])
     labels = np.array([contrast.cell_a] * len(rows_a) + [contrast.cell_b] * len(rows_b))
     sub = S["r"].iloc[rows]
-    out = dict(test_id=contrast.test_id, n_trials_a=int(ra["n_trials"]), n_flies_a=int(ra["n_flies"]),
+    out = dict(test_id=contrast.test_id, method=TEST_METHOD, n_trials_a=int(ra["n_trials"]), n_flies_a=int(ra["n_flies"]),
                n_trials_b=int(rb["n_trials"]), n_flies_b=int(rb["n_flies"]), per_dir_a=float(ra["per_dir"]),
                per_dir_b=float(rb["per_dir"]), est_a=_NAN, est_b=_NAN, d=_NAN, d_lo=_NAN, d_hi=_NAN, p=_NAN,
                n_perm_valid=0, n_mixed_units=_NAN)
@@ -304,10 +307,11 @@ def run_test(contrast: pp.Contrast) -> dict:
     params, seed = S["params"], seed_of(contrast.test_id)
     x, y, t = S["abd"][rows], S["per"][rows], S["t"]
     if contrast.kind == "between":
-        res = pp.between_area_test(x, y, units, labels, t=t, a=contrast.cell_a, b=contrast.cell_b,
-                                   n_perm=params.n_perm, seed=seed, statistic=contrast.statistic)
         key = "lead_area_reps" if contrast.statistic == "lead_area" else "lead_narea_reps"
-        lo, hi, _ = pp.ci_from_reps(np.asarray(ra[key], float) - np.asarray(rb[key], float))
+        res = pp.between_area_test(x, y, units, labels, t=t, a=contrast.cell_a, b=contrast.cell_b,
+                                   n_perm=params.n_boot, seed=seed, statistic=contrast.statistic,
+                                   reps_a=np.asarray(ra[key], float), reps_b=np.asarray(rb[key], float))
+        lo, hi = res["d_lo"], res["d_hi"]
     else:
         strata = (sub["fly_id"].astype(str) + "/" + sub["phase"].astype(str)).to_numpy()
         res = pp.within_area_test(x, y, strata, labels, t=t, a=contrast.cell_a, b=contrast.cell_b,
@@ -456,7 +460,11 @@ def cmd_analyze(a) -> int:
     cells_df = _cells_frame(cells, results)
     tests_all = _test_rows(contrasts, test_res, cell_res, cell_label)
     tab = np.array([c.table for c in contrasts])
-    tests = _holm_col(tests_all[tab == "tests"].reset_index(drop=True))
+    main_t = tests_all[(tab == "tests") & (tests_all["family"] != pp.FAMILY_3OCT).to_numpy()]
+    oct_t = tests_all[(tab == "tests") & (tests_all["family"] == pp.FAMILY_3OCT).to_numpy()]
+    # RULING R5: 3Oct July is its own exploratory Holm family; it never moves another test's Holm p
+    tests = pd.concat([_holm_col(main_t.reset_index(drop=True)), _holm_col(oct_t.reset_index(drop=True))],
+                      ignore_index=True)
     by_odor = _holm_col(tests_all[tab == "by_odor"].reset_index(drop=True))
     prim_tests = _holm_col(tests_all[tab == "primary"].reset_index(drop=True))
 

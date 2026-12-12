@@ -236,7 +236,11 @@ def test_3oct_cells_and_the_batch_level_test_appear_only_with_3oct_rows(roots):
     assert len(wt) == 25 and len(read(w_out / "R_primary.csv")) == 8 and len(read(p_out / "R_primary.csv")) == 7
     same = wc[wc["cell_id"].isin(pc["cell_id"])].reset_index(drop=True)
     pd.testing.assert_frame_equal(same, pc)                             # adding 3Oct changes no other number
-    pd.testing.assert_frame_equal(wt.loc[pt.index].drop(columns="p_holm"), pt.drop(columns="p_holm"))
+    pd.testing.assert_frame_equal(wt.loc[pt.index], pt)                 # p_holm included: 3Oct is its own Holm family
+    oct_ids = [i for i in wt.index if i.startswith("3oct_july")]
+    assert set(wt.loc[oct_ids, "family"]) == {pp.FAMILY_3OCT} and not (pt["family"] == pp.FAMILY_3OCT).any()
+    ok = wt.loc[oct_ids, "p"].dropna()
+    assert (wt.loc[ok.index, "p_holm"] >= ok).all() and wt.loc[ok.index, "p_holm"].le(1).all()
     assert (w_out / "R_area_by_odor.csv").read_bytes() == (p_out / "R_area_by_odor.csv").read_bytes()
     wpool, ppool = (read(o / "R_pool_counts.csv").set_index("arm") for o in (w_out, p_out))
     j = wpool.loc["3oct_july"]                                          # review item 7: the PER-only fly (F4)
@@ -461,3 +465,61 @@ def test_animate_writes_an_mp4(roots, tmp_path, monkeypatch):
     monkeypatch.setattr(figs, "render_animation", lambda i, c, p, **k: seen.update(ids=c, path=p) or 1)
     assert run_cli(root, "animate") == 0
     assert seen == {"ids": ids, "path": root / "R_phase_portraits" / "R7_trajectory_animation.mp4"}
+
+
+@pytest.mark.parametrize("fig_id", ["R1", "R3", "R3b", "R4", "R5", "R6"])
+def test_time_labels_do_not_overlap_each_other_or_leave_the_axes(roots, fig_id):   # Analyses review round 2, item 3
+    fig = figs.draw(fig_id, figs.plot_inputs(roots["with3"]))
+    try:
+        rend = fig.canvas.get_renderer()
+        n = 0
+        for ax in (a for a in fig.axes if a.get_gid() == "portrait" and a.get_visible()):
+            labs = [t for t in ax.texts if t.get_gid() == "time_label"]
+            if not labs:                                                            # an underpowered panel
+                continue
+            boxes = [Text.get_window_extent(t, rend) for t in labs]            # the text alone, not its leader line
+            n += len(boxes)
+            for i in range(len(boxes)):
+                for j in range(i + 1, len(boxes)):
+                    assert not boxes[i].overlaps(boxes[j]), (fig_id, labs[i].get_text(), labs[j].get_text())
+            axb = ax.get_window_extent(rend)
+            assert all(b.x0 >= axb.x0 - 2 and b.x1 <= axb.x1 + 2 and b.y0 >= axb.y0 - 2 and b.y1 <= axb.y1 + 2
+                       for b in boxes)
+            marks = [ln for ln in ax.get_lines() if ln.get_gid() == "tmark"]       # dots, labelled markers, arrows
+            assert len(marks) == len(labs) and all(ln.get_markerfacecolor() == "white" for ln in marks)
+            dots = [ln for ln in ax.get_lines() if ln.get_gid() == "dots"]
+            assert all(ln.get_markerfacecolor() == "white" and ln.get_markersize() >= 4 for ln in dots)
+            arrows = [t for t in ax.texts if t.get_gid() == "arrow"]
+            assert arrows and all(t.arrow_patch.get_mutation_scale() >= 20 and t.arrow_patch.get_path_effects()
+                                  for t in arrows)
+        assert n >= 5
+    finally:
+        plt.close(fig)
+
+
+def test_overlay_time_labels_name_their_level(roots):
+    fig = figs.draw("R5", figs.plot_inputs(roots["plain"]))
+    try:
+        for ax in (a for a in fig.axes if a.get_gid() == "portrait" and a.get_visible()):
+            labs = {t.get_text() for t in ax.texts if t.get_gid() == "time_label"}
+            assert {"tuck 0 s", "no tuck 0 s", "tuck 10 s", "no tuck 10 s"} <= labs
+    finally:
+        plt.close(fig)
+
+
+def test_r2_draws_the_primary_rows_on_their_own_zoomed_scale(roots):
+    inputs = figs.plot_inputs(roots["plain"])
+    fig = figs.draw("R2", inputs)
+    try:
+        zoom = [a for a in fig.axes if a.get_gid() == "zoom"]
+        assert len(zoom) == 1 and "own zoomed scale" in zoom[0].get_xlabel()
+        shared = [a for a in fig.axes if "shared by every row" in a.get_xlabel()]
+        assert len(shared) == 1
+        cells = inputs["cells"]
+        prim = cells[cells["split"].isin(figs.ZOOM_SPLITS) & cells["powered"].astype(bool)]
+        lo, hi = zoom[0].get_xlim()
+        assert (prim["lead_area_lo"] >= lo).all() and (prim["lead_area_hi"] <= hi).all() and lo < 0 < hi
+        # the zoom scale is set by those rows alone, so it is narrower than the shared one unless a split cell is as small
+        assert (hi - lo) <= (shared[0].get_xlim()[1] - shared[0].get_xlim()[0]) + 1e-9
+    finally:
+        plt.close(fig)

@@ -212,6 +212,39 @@ def test_between_area_test_finds_a_planted_difference_and_holds_its_size():
     assert np.mean(np.array(ps) < 0.05) <= 0.09                     # scratch: 0.045
 
 
+def _flies_with_lag_spread(n_flies, sd, seed, n_trials=6):
+    """n_flies flies, each with its own abdomen lag ~ N(0.2, sd): same mean lead, a chosen between-fly spread."""
+    r = np.random.default_rng(seed)
+    X, Y, F = [], [], []
+    for i in range(n_flies):
+        x, y, _ = synth_flies(1, n_trials, float(r.normal(0.2, sd)), seed=int(r.integers(1e9)))
+        X.append(x); Y.append(y); F += [f"f{i}"] * n_trials
+    return np.vstack(X), np.vstack(Y), np.array(F)
+
+
+def test_between_area_test_holds_its_size_with_unequal_n_and_unequal_spread():   # Analyses review round 2, item 1
+    """8 wide flies against 40 tight ones, one true mean: the old label-permutation test rejected ~30 % at 5 %."""
+    ps = []
+    for i in range(60):
+        Xa, Ya, Fa = _flies_with_lag_spread(8, 0.25, 10 * i)
+        Xb, Yb, Fb = _flies_with_lag_spread(40, 0.02, 10 * i + 1)
+        r = pp.between_area_test(np.vstack([Xa, Xb]), np.vstack([Ya, Yb]), np.r_[Fa, np.char.add("b", Fb)],
+                                 np.r_[np.repeat("A", len(Fa)), np.repeat("B", len(Fb))],
+                                 t=TS, a="A", b="B", n_perm=199, seed=i)
+        ps.append(r["p"])
+    assert np.mean(np.array(ps) < 0.05) <= 0.07                       # scratch: 0.04 new, 0.30 permutation
+
+
+def test_between_area_p_and_ci_agree():                               # the p reads the replicates the CI reads
+    reps = np.random.default_rng(0).normal(0.3, 0.1, 4000)
+    p, n = pp.boot_p_two_sided(reps)
+    lo, hi, _ = pp.ci_from_reps(reps)
+    assert n == 4000 and p < 0.05 and lo > 0
+    p2, _ = pp.boot_p_two_sided(reps - 0.3)
+    lo2, hi2, _ = pp.ci_from_reps(reps - 0.3)
+    assert p2 > 0.9 and lo2 < 0 < hi2
+
+
 def test_between_lead_narea_ignores_the_per_direction():            # review item 1, test (2)
     Xa, Ya, Fa = synth_flies(8, 10, -0.2, seed=31)                    # same timing (the abdomen 0.2 s first) ...
     Xb, Yb, Fb = synth_flies(8, 10, -0.2, seed=32, amp_y=-1.0)        # ... but group B's PER dips
