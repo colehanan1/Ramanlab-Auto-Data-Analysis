@@ -657,10 +657,13 @@ def test_fallback_p_label_sits_below_every_drawn_line(layout, plot_rc):
 
 
 @pytest.mark.parametrize("layout", ["L1", "L3", "narrow"])
-@pytest.mark.parametrize("start, stop, side", [(-1.5, 0.0, "right"), (1.0, 3.0, "left")])
+@pytest.mark.parametrize("start, stop, side", [(-1.5, 0.0, "right"), (2.4, 3.0, "left")])
 def test_p_label_beside_the_bar_clears_the_bottom_spine(layout, start, stop, side, plot_rc):
     # review round 3, check of the redrawn PNGs: a label centred on a bar at 3 % of the axes height reached 2.8 px below
-    # the axes, and its white box blanked the bottom spine and the tick under it (L1 abd_down, pre and pooled panels)
+    # the axes, and its white box blanked the bottom spine and the tick under it (L1 abd_down, pre and pooled panels).
+    # The left-of-bar case starts at 2.4 s: a label left of a bar from 1.0 s would cross the event-onset line, so it
+    # now goes above the bar (test_p_label_keeps_off_the_event_onset_line); 2.4 s leaves room left of the bar and
+    # right of 0 s for the widest (narrow-figure) label, 2.24 s with its box
     z = np.zeros(201)
     key = ("abd_down", "groups", "sensitivity_pre", "all", "per_eu")
     fig, ax, txt = _label_case(layout, key, {"observed": (z, z - 1, z + 1)}, 0.045, start, stop)
@@ -671,4 +674,36 @@ def test_p_label_beside_the_bar_clears_the_bottom_spine(layout, start, stop, sid
     bar = [ln for ln in ax.lines if ln.get_gid() == "significance_bar"][0]
     bar_y = bar.get_transform().transform(bar.get_xydata())[:, 1]
     assert bar_y.min() - bar.get_linewidth() / 2 * fig.dpi / 72 >= spine_top
+    plt.close("all")
+
+
+@pytest.mark.parametrize("layout", ["L1", "L3", "narrow"])
+@pytest.mark.parametrize("start, stop", [(-2.0, -0.35), (0.075, 2.275), (1.35, 2.275), (0.05, 3.0)])
+def test_p_label_keeps_off_the_event_onset_line(layout, start, stop, plot_rc):
+    # review round 3, check of the redrawn PNGs: a label beside a bar that ends just before 0 s (L1 abd_down, -2.0 to
+    # -0.35 s) or starts just after it (L3 tuck onset window, L2 extension control, L1 extension post) put its white box
+    # over the foot of the event-onset line in 12 panels. The label keeps off that line, and stays inside the axes,
+    # above the bottom spine, off the bar and below the data.
+    z = np.zeros(201)
+    key = ("abd_down", "groups", "sensitivity_pre", "all", "per_eu")
+    fig, ax, txt = _label_case(layout, key, {"observed": (z, z - 1, z + 1)}, 0.0285, start, stop)
+    lab = txt.get_bbox_patch().get_window_extent()
+    box = ax.get_window_extent()
+    onset = [ln for ln in ax.lines if ln.get_gid() is None and np.allclose(np.asarray(ln.get_xdata(), float), 0.0)]
+    assert len(onset) == 1                                           # the event-onset line, x = 0 s
+    x_on = ax.transData.transform((0.0, 0.0))[0]
+    half = onset[0].get_linewidth() / 2 * fig.dpi / 72
+    assert lab.x1 <= x_on - half or lab.x0 >= x_on + half
+    assert box.x0 <= lab.x0 and lab.x1 <= box.x1
+    assert lab.y0 >= box.y0 + ax.spines["bottom"].get_linewidth() / 2 * fig.dpi / 72
+    bar = [ln for ln in ax.lines if ln.get_gid() == "significance_bar"][0]
+    bxy = bar.get_transform().transform(bar.get_xydata())
+    bw = bar.get_linewidth() / 2 * fig.dpi / 72
+    assert (lab.x1 <= bxy[:, 0].min() or lab.x0 >= bxy[:, 0].max()
+            or lab.y0 >= bxy[:, 1].max() + bw or lab.y1 <= bxy[:, 1].min() - bw)      # not on the bar
+    obs = [ln for ln in ax.lines if ln.get_gid() == "observed"][0]
+    assert lab.y1 < obs.get_transform().transform(obs.get_xydata())[:, 1].min()
+    band = np.concatenate([co.get_transform().transform(pa.vertices)[:, 1] for co in ax.collections
+                           for pa in co.get_paths()])
+    assert lab.y1 < band.min()
     plt.close("all")

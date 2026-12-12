@@ -673,8 +673,10 @@ def _bar_transform(ax, lift: float = 0.0):
 
 
 def _place_p_label(ax, v) -> None:
-    """The p_holm label beside the significance bar where its measured width fits inside the axes (right, else left);
-    otherwise in a lane just above the bar's right end, which ``_set_ylim`` keeps below every line."""
+    """The p_holm label beside the significance bar (right, else left); else in a lane just above the bar, flush with
+    its right end, else its left end; else above the axes' right end. A spot is taken only where the label's white box,
+    measured from its text, stays inside the axes and off the event-onset line at 0 s. ``_set_ylim`` keeps every line
+    above the label."""
     txt = ax.text(0.0, 0.0, _fmt_p(v.p_holm), transform=_bar_transform(ax), fontsize=9, va="center", ha="left",
                   color="black", zorder=5, gid="significance_label",
                   bbox=dict(facecolor="white", edgecolor="none", alpha=0.9, pad=_LABEL_PAD))
@@ -682,12 +684,19 @@ def _place_p_label(ax, v) -> None:
     sec = (x1 - x0) / ax.bbox.width                                  # seconds per display pixel
     pad = _LABEL_PAD * ax.figure.dpi / 72 * sec
     box = txt.get_window_extent().width * sec + 2 * pad              # the label with its white box, in s
-    if v.best_stop_s + _LABEL_GAP + box <= x1 - _LABEL_GAP:
-        txt.set_x(v.best_stop_s + _LABEL_GAP + pad)
-    elif v.best_start_s - _LABEL_GAP - box >= x0 + _LABEL_GAP:
-        txt.set(x=v.best_start_s - _LABEL_GAP - pad, ha="right")
-    else:
-        txt.set(x=x1 - _LABEL_GAP - pad, ha="right", va="bottom", transform=_bar_transform(ax, _LABEL_LIFT))
+    lo, hi = x0 + _LABEL_GAP, x1 - _LABEL_GAP
+    spots = [(v.best_stop_s + _LABEL_GAP, "left", False),            # (left edge of the box in s, ha, above the bar)
+             (v.best_start_s - _LABEL_GAP - box, "right", False),
+             (min(v.best_stop_s, hi) - box, "right", True),
+             (max(v.best_start_s, lo), "left", True)]
+
+    def free(a: float) -> bool:                                      # inside the axes and clear of the onset line
+        return lo <= a and a + box <= hi and (a + box <= -_LABEL_GAP or a >= _LABEL_GAP)
+
+    a, ha, above = next((s for s in spots if free(s[0])), (hi - box, "right", True))
+    txt.set(x=a + pad if ha == "left" else a + box - pad, ha=ha)
+    if above:
+        txt.set(va="bottom", transform=_bar_transform(ax, _LABEL_LIFT))
 
 
 def _label_top(ax) -> float:
