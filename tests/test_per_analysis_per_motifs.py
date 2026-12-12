@@ -513,3 +513,19 @@ def test_p8_date_confound_caption_states_the_real_dates(inputs):           # Cri
     txt = _texts(cli.FIGURES["P8_usage_contrasts.png"](_without_3oct(inputs)))
     assert "all starved flies Dec" not in txt and "all unstarved Nov" not in txt
     assert "Odor10sP 24 Nov" in txt and "8 Dec" in txt and "Sensitivity 9 Oct" in txt and "12 Nov" in txt
+
+
+def test_p9_date_confound_caption_states_the_real_dates(inputs):           # Critic review round 2, item 2
+    txt = _texts(cli.FIGURES["P9_contrast_by_odor.png"](_without_3oct(inputs)))
+    assert "all starved flies Dec" not in txt
+    assert "Odor10sP 24 Nov" in txt and "8 Dec" in txt and "Sensitivity 9 Oct" in txt and "12 Nov" in txt
+
+
+def test_p6_explains_heldout_failure_refit_counts_and_scan_colour(inputs):  # Critic review round 2, item 4
+    ho, sh = inputs["P_heldout_usage"], inputs["P_shuffle_control"]
+    txt = _texts(cli.FIGURES["P6_validation.png"](inputs))
+    n_match = int((ho["m80_partner"] >= 0).sum())
+    assert f"only {n_match} of {len(ho)} reference motifs matched" in txt and "unmatched" in txt
+    for _, r in sh.iterrows():
+        assert f"{int(r['n_refits'])} refits" in txt
+    assert "colour = ARI vs the production setting" in txt

@@ -1281,7 +1281,7 @@ def fig_p6(inp):
                f"Evaluated on {fig_style.n_text(int(st['n_trials']), int(st['n_flies']))}; per-panel n in the axis labels and CSVs.",
                "Held-out flies: 20 % of the fitted flies kept out of the 80 % refit. Planted-motif test: synthetic data with known motifs; acceptance ARI ≥ 0.8.",
                top=0.85, bottom=0.09)
-    gs = fig.add_gridspec(2, 3, top=fig._p_top, bottom=fig._p_bottom, left=0.07, right=0.98, hspace=0.45, wspace=0.28)
+    gs = fig.add_gridspec(2, 3, top=fig._p_top, bottom=fig._p_bottom, left=0.07, right=0.95, hspace=0.45, wspace=0.28)
     # 1 Jaccard per motif
     ax = fig.add_subplot(gs[0, 0])
     rng = np.random.default_rng(0)
@@ -1325,7 +1325,9 @@ def fig_p6(inp):
             a3.text(x, v, f"{v:.2f}" if np.isfinite(v) else "n/a", ha="center", va="bottom", fontsize=fig_style.FONT_MIN,
                     color=fig_style.TEXT)
         a3.set_xticks([0, 1])
-        a3.set_xticklabels(["real", "250 ms\nchunk-shuffled\ncontrol"], fontsize=fig_style.FONT_MIN)
+        nref = {v: int(sh.loc[sh["variant"] == v, "n_refits"].iloc[0]) for v in ("real", "chunk-shuffled")}
+        a3.set_xticklabels([f"real\n{nref['real']}\nrefits", f"shuffled\n{nref['chunk-shuffled']}\nrefits"],
+                           fontsize=fig_style.FONT_MIN)
         a3.set_xlabel("\n".join(__import__("textwrap").wrap(name, 16)))
         a3.set_ylim(0, max(max(v for v in vals if np.isfinite(v)), 1e-3) * 1.2)
         if i == 0:
@@ -1344,6 +1346,12 @@ def fig_p6(inp):
     t0 = ho.iloc[0]
     ax.text(0.03, 0.97, f"TVD reference vs 80 % refit = {t0['tvd_ref_vs_80']:.3f}\nTVD held-out vs train = {t0['tvd_heldout_vs_train']:.3f}",
             transform=ax.transAxes, va="top", fontsize=fig_style.FONT_MIN, color=fig_style.TEXT)
+    matched = ho[ho["m80_partner"] >= 0]
+    n80 = int(inp["P_run_parameters"].set_index("parameter")["value"].get("n_80", len(matched))) if {"parameter", "value"} <= set(inp["P_run_parameters"].columns) else len(matched)
+    note = (f"80 % refit found {n80} motifs; only {len(matched)} of {len(ho)} reference motifs matched "
+            f"(Jaccard {', '.join(f'{v:.3f}' for v in matched['jaccard_ref_vs_80'])}); the rest are unmatched and not drawn.")
+    ax.text(0.03, 0.80, "\n".join(__import__("textwrap").wrap(note, 44)), transform=ax.transAxes, va="top",
+            fontsize=fig_style.FONT_MIN, color=fig_style.TEXT)
     ax.text(0.97, 0.03, "identity line", transform=ax.transAxes, ha="right", fontsize=fig_style.FONT_MIN, color=fig_style.TEXT2)
     ax.set_xlabel(f"usage by the reference fit, held-out flies ({fig_style.n_text(int(t0['n_trials_heldout']), int(t0['n_flies_heldout']))})")
     ax.set_ylabel("usage by the 80 % refit, same flies")
@@ -1388,6 +1396,10 @@ def fig_p6(inp):
     ax.set_xlabel("minimum cluster size (fraction of sampled frames)")
     ax.set_ylabel("HDBSCAN min samples")
     ax.set_title("Parameter scan (outlined = production)", loc="left", fontsize=10)
+    cax = ax.inset_axes([1.03, 0.0, 0.04, 1.0])
+    cb = fig.colorbar(im, cax=cax)
+    cb.set_label("colour = ARI vs the production setting", fontsize=fig_style.FONT_MIN)
+    cb.ax.tick_params(labelsize=fig_style.FONT_MIN)
     return fig
 
 
@@ -1622,7 +1634,7 @@ def fig_p9(inp):
                "Unstarved − starved difference in the share of frames per motif, one panel per shared odor; windows: "
                f"{wl['before']}, {wl['onset_0_3']} and their shift; bars = 95 % bootstrap over flies; p = fly-level permutation; "
                + _contrast_holm(con) + ".",
-               _caps(CAP_CONTRAST, CAP_N_CONTRAST, CAP_UNDER, "Trained vs control by odor is in P_usage_contrasts.csv only"
+               _caps(CAP_CONTRAST, CAP_N_CONTRAST, CAP_UNDER, CAP_DATES, "Trained vs control by odor is in P_usage_contrasts.csv only"
                      + ("; its 3Oct rows are a " + motif_usage.BATCH_NOTE + "." if july_on else "."),
                      CAP_JULY if july_on else "",
                      "3Oct July flies appear against the same three Sensitivity sets." if july_on else ""), top=0.9, bottom=0.1)
