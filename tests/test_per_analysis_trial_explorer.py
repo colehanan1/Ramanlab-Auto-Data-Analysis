@@ -1,4 +1,5 @@
 import json
+import re
 import urllib.parse
 import numpy as np, pandas as pd, pytest
 from per_analysis import coupling_data as cd, trial_explorer as te
@@ -64,6 +65,18 @@ def test_facets_list_values_labels_and_counts(data):
     assert {x["value"]: x["n_trials"] for x in f["cohort"]} == {"odor10sp": 30, "sensitivity": 6}
     assert {x["value"]: x["label"] for x in f["cohort"]}["odor10sp"] == cd.COHORTS["odor10sp"].label
     assert {x["value"]: x["n_trials"] for x in f["responded"]} == {"yes": 12, "no": 18, "unscored": 6}
+
+def test_labels_and_caveats_the_page_shows_carry_no_month_tag(data):       # Fix1212: "(Dec)" / "(Nov)" were false
+    month = re.compile(r"\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\b")   # batch folders are lowercase
+    f = te.facets(data)
+    assert {x["value"]: x["label"] for x in f["cohort"]} == {"odor10sp": "Starved · Odor10sP",
+                                                             "sensitivity": "Unstarved · Sensitivity"}
+    every = np.ones(len(data.trials), bool)
+    shown = [x["label"] for items in f.values() for x in items]
+    for p in (te.list_payload(data, every), te.group_payload(data, every)):
+        shown += [p["sens_set"]["label"], *p.get("caveats", [])]
+    assert len(shown) > 10 and not [s for s in shown if month.search(str(s))]
+
 
 def test_list_payload_counts_trials_flies_cohorts_and_phases(data):
     p = te.list_payload(data, te.filter_mask(data, {"phase": {"testing"}}))
