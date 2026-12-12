@@ -806,10 +806,6 @@ _ORDER_CAPTION_HEAD = ("Fixed odor order: IAA is Odor10sP trials 1 and 9; paraff
                        "last post-test. Batch-mates share that order, hence the whole-batch bars.")
 
 
-def _md(d) -> str:
-    return pd.Timestamp(d).strftime("%m-%d")
-
-
 def order_caption(trials: pd.DataFrame | None = None) -> str:
     """The footer's order + date note; the dates come from the trial table (Q_trials), never a literal."""
     if trials is None or not len(trials):
@@ -819,8 +815,8 @@ def order_caption(trials: pd.DataFrame | None = None) -> str:
     if o.empty or s.empty:
         return _ORDER_CAPTION_HEAD
     shared = set(o.dt.normalize()) & set(s.dt.normalize())
-    return (f"{_ORDER_CAPTION_HEAD} Date: starved Odor10sP {o.min():%Y-%m-%d} to {_md(o.max())}, unstarved Sensitivity "
-            f"{s.min():%Y-%m-%d} to {_md(s.max())} ("
+    return (f"{_ORDER_CAPTION_HEAD} Date: starved Odor10sP {cd.date_range_text(trials, 'odor10sp')}, unstarved "
+            f"Sensitivity {cd.date_range_text(trials, 'sensitivity')} ("
             + ("no shared test day" if not shared else f"{len(shared)} shared test day(s)")
             + f"; Sensitivity day-window flies only, {trials.loc[trials['cohort'] == 'sensitivity', 'fly_id'].nunique()} flies).")
 
@@ -1442,7 +1438,7 @@ def fig_heldout(h: pd.DataFrame, conf: pd.DataFrame, prim=None):
             "with 95 % fly bootstrap vs the null; p = Holm over Q_3oct_heldout.csv (6 rows). 3Oct July is never trained on. "
             "Panels: Odor10sP testing + Sensitivity pre / post / both (D1).",
             "3Oct July: old glue, July, starved ~27 h. Its order differs: 3-octanol is fixed at trials 1 and 8, and IAA (the July "
-            "token acv, mapped by the config odor_remap) is random in trials 2-7, so the transfer cannot ride on the Nov-Dec order.")
+            "token acv, mapped by the config odor_remap) is random in trials 2-7, so the transfer cannot ride on the training cohorts' fixed order.")
     return fig
 
 

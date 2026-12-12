@@ -1089,7 +1089,14 @@ def test_order_caption_has_no_false_date_confound():
                            "fly_id": ["a", "b", "c", "d"]})
     cap = pod.order_caption(trials)
     assert "starved Dec, unstarved Nov" not in cap
-    assert "Odor10sP 2026-11-24 to 12-08" in cap and "Sensitivity 2026-10-09 to 11-12" in cap
+    assert "Odor10sP 2026-11-24 to 2026-12-08" in cap and "Sensitivity 2026-10-09 to 2026-11-12" in cap
+    assert cap.count(cd.date_range_text(trials, "odor10sp")) == 1      # the shared helper's text, verbatim
     assert "no shared test day" in cap
     trials.loc[3, "date"] = "2026-11-24"                       # overlapping days must not be called disjoint
     assert "no shared test day" not in pod.order_caption(trials)
+
+
+def test_no_hand_typed_month_tag_in_the_script():
+    """Q9's footer said 'Nov-Dec order': months are not read from the data, so none may be typed."""
+    import inspect
+    assert "Nov-Dec" not in inspect.getsource(pod)
