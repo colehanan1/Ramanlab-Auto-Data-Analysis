@@ -652,23 +652,30 @@ def _draw_panel(ax, idx, tl, trigger, split, group, stratum, signal, *, show_nul
         ax.set_title(f"{head}\n{e} events in {t} trials, {f} flies", loc="left", fontsize=9)
         v = tl.get((trigger, split, group, stratum, signal, "vs_shuffle_null")) if bar else None
         if v is not None and np.isfinite(v.p_holm) and v.p_holm < 0.05 and np.isfinite(v.best_start_s):
-            ax.plot([v.best_start_s, v.best_stop_s], [_BAR_Y, _BAR_Y], transform=ax.get_xaxis_transform(), color="black",
+            ax.plot([v.best_start_s, v.best_stop_s], [0.0, 0.0], transform=_bar_transform(ax), color="black",
                     lw=_BAR_LW, solid_capstyle="butt", zorder=5, gid="significance_bar")
             _place_p_label(ax, v)
     lo, hi = np.nanmin(lows) if np.isfinite(lows).any() else np.nan, np.nanmax(highs) if np.isfinite(highs).any() else np.nan
     return (lo, hi) if np.isfinite(lo) and np.isfinite(hi) else None
 
 
-_BAR_Y, _BAR_LW = 0.03, 4.0          # significance bar: height (axes fraction) and thickness (points)
+_BAR_PT, _BAR_LW = 7.5, 4.0          # significance bar: centre line above the axes bottom, and thickness (points)
 _LABEL_PAD, _LABEL_LIFT = 1.5, 5.0   # p label: white-box margin; lift of its bottom above the bar's centre line (points)
 _LABEL_GAP = 0.05                    # s between a p label and the bar, and between a label and the axes edge
+
+
+def _bar_transform(ax, lift: float = 0.0):
+    """x in seconds; y = 0 is the bar's centre line, ``_BAR_PT`` (+ ``lift``) points above the axes bottom whatever the
+    axes height. The white box of a 9 pt label centred on the bar reaches 6.2 pt below the line, so it clears the
+    bottom spine and the ticks under it (at 3 % of the axes height it covered them)."""
+    from matplotlib.transforms import offset_copy
+    return offset_copy(ax.get_xaxis_transform(), fig=ax.figure, y=_BAR_PT + lift, units="points")
 
 
 def _place_p_label(ax, v) -> None:
     """The p_holm label beside the significance bar where its measured width fits inside the axes (right, else left);
     otherwise in a lane just above the bar's right end, which ``_set_ylim`` keeps below every line."""
-    from matplotlib.transforms import offset_copy
-    txt = ax.text(0.0, _BAR_Y, _fmt_p(v.p_holm), transform=ax.get_xaxis_transform(), fontsize=9, va="center", ha="left",
+    txt = ax.text(0.0, 0.0, _fmt_p(v.p_holm), transform=_bar_transform(ax), fontsize=9, va="center", ha="left",
                   color="black", zorder=5, gid="significance_label",
                   bbox=dict(facecolor="white", edgecolor="none", alpha=0.9, pad=_LABEL_PAD))
     x0, x1 = ax.get_xlim()
@@ -680,8 +687,7 @@ def _place_p_label(ax, v) -> None:
     elif v.best_start_s - _LABEL_GAP - box >= x0 + _LABEL_GAP:
         txt.set(x=v.best_start_s - _LABEL_GAP - pad, ha="right")
     else:
-        txt.set(x=x1 - _LABEL_GAP - pad, ha="right", va="bottom",
-                transform=offset_copy(ax.get_xaxis_transform(), fig=ax.figure, y=_LABEL_LIFT, units="points"))
+        txt.set(x=x1 - _LABEL_GAP - pad, ha="right", va="bottom", transform=_bar_transform(ax, _LABEL_LIFT))
 
 
 def _label_top(ax) -> float:

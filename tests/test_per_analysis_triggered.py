@@ -654,3 +654,21 @@ def test_fallback_p_label_sits_below_every_drawn_line(layout, plot_rc):
     bar_top = bar.get_transform().transform(bar.get_xydata())[:, 1].max() + bar.get_linewidth() / 2 * fig.dpi / 72
     assert lab.y0 >= bar_top                                         # the label sits above the bar, not on it
     plt.close("all")
+
+
+@pytest.mark.parametrize("layout", ["L1", "L3", "narrow"])
+@pytest.mark.parametrize("start, stop, side", [(-1.5, 0.0, "right"), (1.0, 3.0, "left")])
+def test_p_label_beside_the_bar_clears_the_bottom_spine(layout, start, stop, side, plot_rc):
+    # review round 3, check of the redrawn PNGs: a label centred on a bar at 3 % of the axes height reached 2.8 px below
+    # the axes, and its white box blanked the bottom spine and the tick under it (L1 abd_down, pre and pooled panels)
+    z = np.zeros(201)
+    key = ("abd_down", "groups", "sensitivity_pre", "all", "per_eu")
+    fig, ax, txt = _label_case(layout, key, {"observed": (z, z - 1, z + 1)}, 0.045, start, stop)
+    assert (txt.get_ha(), txt.get_va()) == ({"right": "left", "left": "right"}[side], "center")   # beside the bar
+    box = ax.get_window_extent()
+    spine_top = box.y0 + ax.spines["bottom"].get_linewidth() / 2 * fig.dpi / 72
+    assert txt.get_bbox_patch().get_window_extent().y0 >= spine_top
+    bar = [ln for ln in ax.lines if ln.get_gid() == "significance_bar"][0]
+    bar_y = bar.get_transform().transform(bar.get_xydata())[:, 1]
+    assert bar_y.min() - bar.get_linewidth() / 2 * fig.dpi / 72 >= spine_top
+    plt.close("all")
