@@ -802,9 +802,30 @@ FIGURES = ("Q1_decoding_accuracy.png", "Q2_paired_differences.png", "Q3_confusio
 HELDOUT_FIGURE = "Q9_3oct_heldout.png"
 _RC = {"font.size": 10, "axes.titlesize": 10, "axes.labelsize": 10, "legend.fontsize": 9,
        "xtick.labelsize": 9, "ytick.labelsize": 9, "figure.titlesize": 15}
-ORDER_CAPTION = ("Fixed odor order: IAA is Odor10sP trials 1 and 9; paraffin is the first Sensitivity pre-test and the "
-                 "last post-test. Batch-mates share that order, hence the whole-batch bars. Date: starved Dec, "
-                 "unstarved Nov.")
+_ORDER_CAPTION_HEAD = ("Fixed odor order: IAA is Odor10sP trials 1 and 9; paraffin is the first Sensitivity pre-test and the "
+                       "last post-test. Batch-mates share that order, hence the whole-batch bars.")
+
+
+def _md(d) -> str:
+    return pd.Timestamp(d).strftime("%m-%d")
+
+
+def order_caption(trials: pd.DataFrame | None = None) -> str:
+    """The footer's order + date note; the dates come from the trial table (Q_trials), never a literal."""
+    if trials is None or not len(trials):
+        return _ORDER_CAPTION_HEAD
+    d = pd.to_datetime(trials["date"])
+    o, s = d[trials["cohort"] == "odor10sp"], d[trials["cohort"] == "sensitivity"]
+    if o.empty or s.empty:
+        return _ORDER_CAPTION_HEAD
+    shared = set(o.dt.normalize()) & set(s.dt.normalize())
+    return (f"{_ORDER_CAPTION_HEAD} Date: starved Odor10sP {o.min():%Y-%m-%d} to {_md(o.max())}, unstarved Sensitivity "
+            f"{s.min():%Y-%m-%d} to {_md(s.max())} ("
+            + ("no shared test day" if not shared else f"{len(shared)} shared test day(s)")
+            + f"; Sensitivity day-window flies only, {trials.loc[trials['cohort'] == 'sensitivity', 'fly_id'].nunique()} flies).")
+
+
+ORDER_CAPTION = _ORDER_CAPTION_HEAD          # date-free default; plot() replaces it from Q_trials.parquet
 NOT_A_CONTRAST = "pre = starved, after training vs unstarved, naive"
 NULL_NAME = "within-fly permutation null, 95 %"
 
@@ -1295,7 +1316,7 @@ def fig_subsets(sub: pd.DataFrame, prim: pd.DataFrame):
         ("patch", "dashed hollow bar = underpowered, no p", dict(facecolor="white", edgecolor=st.TEXT2, ls="--")),
         ("patch", "grey strip beside each bar = within-fly permutation null, 95 %", dict(facecolor=st.NULL, alpha=0.8)),
         ("line", "chance (1/8)", dict(color=st.TEXT2, ls=":"))])
-    fig.legend(handles=leg, loc="lower center", ncol=3, frameon=False, fontsize=9, bbox_to_anchor=(0.5, 0.03))
+    fig.legend(handles=leg, loc="lower center", ncol=3, frameon=False, fontsize=9, bbox_to_anchor=(0.5, 0.085))
     fig.subplots_adjust(left=0.05, right=0.99, top=0.76, bottom=0.2, wspace=0.08)
     _header(fig, "Decoding accuracy by cohort and test phase (descriptive)",
             "Balanced accuracy of the primary decoder (PER + abdomen, fly-grouped folds) within each cohort and phase, "
@@ -1447,8 +1468,11 @@ def figure_builders(out_dir) -> dict:
     return b
 
 
-def plot(*, out_dir=OUT) -> list:
+def plot(*, out_dir=OUT, data_dir=DATA) -> list:
+    global ORDER_CAPTION
     out_dir = Path(out_dir)
+    q = Path(data_dir) / "Q_trials.parquet"
+    ORDER_CAPTION = order_caption(pd.read_parquet(q, columns=["cohort", "date", "fly_id"]) if q.exists() else None)
     paths = [st.save(make(), out_dir / name) for name, make in figure_builders(out_dir).items()]
     print(f"[plot] {len(paths)} figures → {out_dir}", flush=True)
     return paths
@@ -1476,14 +1500,14 @@ def main(argv=None) -> None:
     if args.cmd == "build":
         build(data_dir=args.data_dir, out_dir=args.out_dir, n_repeats=args.n_repeats, seed=args.seed)
     elif args.cmd == "plot":
-        plot(out_dir=args.out_dir)
+        plot(out_dir=args.out_dir, data_dir=args.data_dir)
     else:
         opts = Opts(**{f.name: getattr(args, f.name, f.default) for f in dataclasses.fields(Opts)})
         if args.cmd == "all":
             build(data_dir=args.data_dir, out_dir=args.out_dir, n_repeats=args.n_repeats, seed=opts.seed)
         analyze(data_dir=args.data_dir, out_dir=args.out_dir, opts=opts)
         if args.cmd == "all":
-            plot(out_dir=args.out_dir)
+            plot(out_dir=args.out_dir, data_dir=args.data_dir)
 
 
 if __name__ == "__main__":

@@ -1079,3 +1079,17 @@ def test_q4_subtitle_says_each_decoder_has_its_own_null_and_names_the_highest(an
     label = rec.loc[par, "odor_label"].iloc[0]
     assert f"(highest: PER only · {label}, up to {top:.2f})" in sub, sub
     plt.close(fig)
+
+
+# ---- Critic review round 2: the footer's date claim comes from the data -----------------------------
+def test_order_caption_has_no_false_date_confound():
+    assert "starved Dec, unstarved Nov" not in pod.ORDER_CAPTION
+    trials = pd.DataFrame({"cohort": ["odor10sp", "odor10sp", "sensitivity", "sensitivity"],
+                           "date": ["2026-11-24", "2026-12-08", "2026-10-09", "2026-11-12"],
+                           "fly_id": ["a", "b", "c", "d"]})
+    cap = pod.order_caption(trials)
+    assert "starved Dec, unstarved Nov" not in cap
+    assert "Odor10sP 2026-11-24 to 12-08" in cap and "Sensitivity 2026-10-09 to 11-12" in cap
+    assert "no shared test day" in cap
+    trials.loc[3, "date"] = "2026-11-24"                       # overlapping days must not be called disjoint
+    assert "no shared test day" not in pod.order_caption(trials)
