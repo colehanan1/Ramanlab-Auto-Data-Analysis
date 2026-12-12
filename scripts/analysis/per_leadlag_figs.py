@@ -247,23 +247,37 @@ def _sensitivity_note(sens: dict) -> str:
 
 
 # --------------------------------------------------------------------------------------------- M2
-def _jitter_text(jrow) -> list[str]:
-    """The observed median beside the interval-jitter null's 95 % range of the median, and the share test."""
+SHARE_LABEL = "share of PER events with an abdomen onset within 100 ms"
+
+
+def _median_null_text(jrow) -> list[str]:
+    """The observed median beside the interval-jitter null's 95 % range of the median."""
     if jrow is None or not bool(jrow["tested"]):
         return ["interval-jitter null: not tested"]
     med, lo, hi = jrow["obs_median_ms"], jrow["null_median_lo_ms"], jrow["null_median_hi_ms"]
+    if not np.isfinite([med, lo, hi]).all():                     # pairs below the floor: the table has no median
+        return [_wrap(f"jitter null: no median ({int(jrow['n_pairs'])} paired events, {int(jrow['n_pair_flies'])} "
+                      f"flies)", 44)]
     where = ("inside" if lo <= med <= hi else
              f"outside by {min(abs(med - lo), abs(med - hi)):.1f} ms")
-    return [_wrap(f"jitter null: 95 % range of the median [{lo:+.0f}, {hi:+.0f}] ms; the median is {where}", 44),
-            _wrap(f"pairs within 100 ms: {100 * jrow['obs_sync']:.0f} % vs null {100 * jrow['null_sync_mean']:.0f} %, "
+    return [_wrap(f"jitter null: 95 % range of the median [{lo:+.0f}, {hi:+.0f}] ms; the median is {where}", 44)]
+
+
+def _share_text(jrow) -> list[str]:
+    """The share test with its own n: every fit-ok PER event of the cell, paired or not, is the denominator."""
+    if jrow is None or not bool(jrow["tested"]):
+        return []
+    return [_wrap(f"{SHARE_LABEL}: {100 * jrow['obs_sync']:.0f} % of {int(jrow['n_events'])} PER events "
+                  f"({int(jrow['n_flies'])} flies) vs null {100 * jrow['null_sync_mean']:.0f} %, "
                   f"p (Holm) {jrow['p_holm']:.2g}", 44)]
 
 
 def _m2_text(row, kind, sens_set, gt, jrow=None) -> str:
-    if bool(row["underpowered"]):
-        return str(row["verdict"])
+    if bool(row["underpowered"]):                                # no median, but the share test has its own n
+        return "\n".join([str(row["verdict"]), *_share_text(jrow)])
     lines = [_ci_text(row["median_ms"], row["ci_lo_ms"], row["ci_hi_ms"]), str(row["verdict"]),
-             f"{int(row['n'])} events, {int(row['n_flies'])} flies", *_jitter_text(jrow)]
+             f"{int(row['n'])} paired events, {int(row['n_flies'])} flies", *_median_null_text(jrow),
+             *_share_text(jrow)]
     if sens_set is not None:
         g = gt[(gt["contrast"] == "starvation") & (gt["sensitivity_set"] == sens_set) & (gt["estimator"] == "A")
                & (gt["kind"] == kind)]
@@ -276,18 +290,52 @@ def _m2_text(row, kind, sens_set, gt, jrow=None) -> str:
     return "\n".join(lines)
 
 
+M2_WIDTH_IN = 19.0
+TEXT_PAD_IN = 0.15        # M2 right-hand text starts this far right of its panel's spine
+TEXT_CLEAR_IN = 0.3       # and ends at least this far left of the next panel's spine or the figure's edge
+ROW_MIN_IN = 1.8          # M2 row pitch: at least this, and the tallest right-hand text block + 0.3 in
+
+
+def _text_extent_in(fig, texts) -> tuple[float, float]:
+    """Width of the widest and height of the tallest of ``texts`` (FS), in inches, in the font this figure draws."""
+    rend = fig.canvas.get_renderer()
+    w = h = 0.0
+    for s in texts:
+        t = fig.text(0, 0, s, fontsize=FS)
+        bb = t.get_window_extent(rend)
+        t.remove()
+        w, h = max(w, bb.width / fig.dpi), max(h, bb.height / fig.dpi)
+    return w, h
+
+
 def fig_primary(inputs: dict) -> plt.Figure:
     prim, dots, jit, gt = inputs["primary"], inputs["pairs"], inputs["jitter"], inputs["group_tests"]
     sets = [s for s in PRIMARY_SETS if (prim["set"] == s).any()]
     n = len(sets)
-    h = 1.5 * n + 4.4
-    fig = plt.figure(figsize=(19, h))
+    notes = {}
+    for kind in KINDS:
+        for s in sets:
+            row = prim[(prim["set"] == s) & (prim["kind"] == kind)].iloc[0]
+            j = jit[(jit["set"] == s) & (jit["kind"] == kind)]
+            notes[s, kind] = _m2_text(row, kind, s.split("_", 1)[1] if s in SENS_SETS else None, gt,
+                                      j.iloc[0] if len(j) else None)
+    width = M2_WIDTH_IN
+    fig = plt.figure(figsize=(width, 10.0))
+    # The right-hand text's length follows the data (3-digit counts) and the font: size the gap after each panel and
+    # the row pitch from the text as this figure draws it, so it never runs into the next panel or the next row.
+    extent = {k: _text_extent_in(fig, [notes[s, k] for s in sets]) for k in KINDS}
+    h = max(ROW_MIN_IN, max(e[1] for e in extent.values()) + 0.3) * n + 4.4
+    fig.set_size_inches(width, h)
     top = _header(fig, "Onset lag per set, each median beside what unrelated movements give (interval-jitter null)",
                   "Estimator A: per-event lag (abdomen onset − PER onset), change-point refined; PER events −10..+10 s around "
                   "odor onset, odors shared by all sets. Diamond = median, 95 % CI (flies resampled, then events); dots = "
-                  "events (axis clipped at ±1000 ms). Grey box = 95 % range of the median under the interval-jitter null "
-                  "(PER onsets jittered within 1 s bins): a median inside it is what coarse timing alone gives.", h)
-    gs = GridSpec(1, 2, figure=fig, top=top - 0.02, bottom=2.6 / h, left=0.17, right=0.83, wspace=0.62)
+                  "paired events (axis clipped at ±1000 ms). Grey box = 95 % range of the median under the interval-jitter "
+                  "null (PER onsets jittered within 1 s bins): a median inside it is what coarse timing alone gives.", h)
+    left_in = 0.17 * width
+    gap_in, right_in = (TEXT_PAD_IN + extent[k][0] + TEXT_CLEAR_IN for k in KINDS)
+    ax_w = (width - left_in - gap_in - right_in) / 2
+    gs = GridSpec(1, 2, figure=fig, top=top - 0.02, bottom=2.6 / h, left=left_in / width, right=1 - right_in / width,
+                  wspace=gap_in / ax_w)
     rng = np.random.default_rng(0)
     axes = []
     for c, kind in enumerate(KINDS):
@@ -317,10 +365,8 @@ def fig_primary(inputs: dict) -> plt.Figure:
                 ax.plot([row["ci_lo_ms"], row["ci_hi_ms"]], [i, i], color=col, lw=2.6, zorder=4)
                 ax.plot(row["median_ms"], i, marker="D", ms=9, color=col, mfc="white" if hollow else col, mew=1.8,
                         zorder=5)
-            sens = s if s in SENS_SETS else None
-            jr = j.iloc[0] if len(j := jit[(jit["set"] == s) & (jit["kind"] == kind)]) else None
-            ax.text(1.03, i, _m2_text(row, kind, sens.split("_", 1)[1] if sens else None, gt, jr),
-                    transform=ax.get_yaxis_transform(), va="center", ha="left", fontsize=FS, color=fst.TEXT)
+            ax.text(1 + TEXT_PAD_IN / ax_w, i, notes[s, kind], transform=ax.get_yaxis_transform(), va="center",
+                    ha="left", fontsize=FS, color=fst.TEXT)
         ax.set_xlim(-1000, 1000)
         ax.set_ylim(n - 0.5, -0.5)
         ax.set_title(f"{kind} onsets", fontsize=11, pad=8)
@@ -339,12 +385,15 @@ def fig_primary(inputs: dict) -> plt.Figure:
     axes[0].set_ylabel("analysis set", fontsize=10)
     plt.setp(axes[1].get_yticklabels(), visible=False)
     fig.text(0.01, 1.15 / h, "\n".join(textwrap.wrap(
-        f"Right-hand text. Jitter null: the share of pairs within 100 ms against the same null, p (Holm) across the "
-        f"{len(jit)} rows of M_jitter_null.csv. Odor10sP − this set: odor-adjusted median difference [95 % CI], "
-        f"fly-level label permutation on ranks, p (Holm) across the {len(gt)} rows of M_group_tests.csv.", 200)),
+        f"Right-hand text. Paired events: PER events with an abdomen onset within ±1 s; they carry the dots, the median "
+        f"and its jitter-null range. Share test: of every fit-ok PER event −10..+10 s, paired or not (its own n, so it "
+        f"runs even where the pairs are too few for a median), the share whose paired abdomen onset lies within 100 ms, "
+        f"against the same jitter null; p (Holm) across the {len(jit)} rows of M_jitter_null.csv. Odor10sP − this set: "
+        f"odor-adjusted median difference [95 % CI], fly-level label permutation on ranks, p (Holm) across the "
+        f"{len(gt)} rows of M_group_tests.csv.", 200)),
         ha="left", va="bottom", fontsize=FS, color=fst.TEXT)
     _footer(fig, h, 0.65)
-    _legend(fig, [Line2D([], [], marker="o", ls="", color=fst.TEXT2, alpha=0.5, ms=5, label="single events"),
+    _legend(fig, [Line2D([], [], marker="o", ls="", color=fst.TEXT2, alpha=0.5, ms=5, label="single paired events"),
                   Line2D([], [], marker="D", ls="-", color=fst.TEXT2, ms=8, lw=2.6,
                          label="median (diamond) and 95 % CI (control-only row: hollow)"),
                   Patch(color=fst.NULL, alpha=0.45, label="interval-jitter null: 95 % range of the median (grey box)"),
@@ -357,6 +406,52 @@ def fig_primary(inputs: dict) -> plt.Figure:
 # --------------------------------------------------------------------------------------------- M3
 SPLIT_TITLE = {"cohort_phase": "Cohort and phase", "training": "Odor10sP: trained vs control",
                "window": "Window around odor onset", "odor": "Odor (shared by all sets)"}
+# the data layer's window codes (cd.window_of) in words; their times come from the table's per_onset_* columns
+WINDOW_WORDS = {"before": "before odor", "onset_0_3": "start of odor", "during": "rest of odor", "after": "after odor"}
+WHOLE_TRACE = (-cd.PRE_S, cd.POST_S)
+
+
+def _span_text(a: float, b: float) -> str:
+    return _minus(f"{float(a):g} to {float(b):g} s")
+
+
+def _row_span(rows: pd.DataFrame) -> tuple[float, float, int]:
+    """The PER-onset span a block of M3 rows counts: (from, to, number of distinct spans)."""
+    a = rows["per_onset_from_s"].to_numpy(float)
+    b = rows["per_onset_to_s"].to_numpy(float)
+    return float(np.nanmin(a)), float(np.nanmax(b)), len(set(zip(a, b)))
+
+
+def _block_header(split: str, rows: pd.DataFrame) -> str:
+    lo, hi, n_spans = _row_span(rows)
+    span = f"PER onsets {_span_text(lo, hi)}"
+    if n_spans > 1:
+        span += ", by window"
+    elif (lo, hi) == WHOLE_TRACE:
+        span += " (whole trace)"
+    return f"{SPLIT_TITLE[split]}\n{span}"
+
+
+def _level_text(split: str, r) -> str:
+    if split != "window":
+        return str(r.level)
+    word = WINDOW_WORDS.get(r.level, str(r.level))
+    ok = np.isfinite([r.per_onset_from_s, r.per_onset_to_s]).all()
+    return f"{word} ({_span_text(r.per_onset_from_s, r.per_onset_to_s)})" if ok else word
+
+
+def _m3_subtitle(cond: pd.DataFrame) -> str:
+    whole = f"the whole trace ({_span_text(*WHOLE_TRACE)})"
+    odor = cond[cond["split"] == "odor"]
+    if len(odor):
+        lo, hi, _ = _row_span(odor)
+        spans = (f"Spans differ by block: the odor rows count PER onsets {_span_text(lo, hi)} from odor onset (as M2), "
+                 f"every other row {whole}, so the odor rows do not add up to the cohort rows.")
+    else:
+        spans = f"Every row counts PER onsets in {whole}."
+    return ("Exploratory splits of estimator A (abdomen − PER onset lag, change-point refined): point = median, bar = "
+            "95 % CI (flies resampled, then events), n paired events and flies beside each row. " + spans +
+            " Unstarved Sensitivity shown as pre, post and pooled (D1).")
 
 
 def fig_by_condition(inputs: dict) -> plt.Figure:
@@ -376,11 +471,7 @@ def fig_by_condition(inputs: dict) -> plt.Figure:
     hi = float(ok["ci_hi_ms"].max()) if len(ok) else 150.0
     pad = 0.08 * max(hi - lo, 100.0)
     xlim = (min(lo - pad, -100.0), max(hi + pad, 100.0))
-    top = _header(fig, "Is the lag the same across cohort, phase, training, window and odor?",
-                  "Exploratory splits of estimator A (abdomen − PER onset lag, change-point refined). Point = median, bar = 95 % CI "
-                  "(flies resampled, then events); grey band = ±50 ms (simultaneous within resolution); hollow = control flies. "
-                  "Cells with < 8 flies or < 20 events get no estimate. n events and flies are written beside each row. "
-                  "Unstarved Sensitivity shown as pre, post and pooled (D1).", h)
+    top = _header(fig, "Is the lag the same across cohort, phase, training, window and odor?", _m3_subtitle(cond), h)
     gs = GridSpec(1, 2, figure=fig, top=top - 0.02, bottom=1.7 / h, left=0.25, right=0.84, wspace=0.55)
     axes = []
     for c, kind in enumerate(KINDS):
@@ -413,10 +504,10 @@ def fig_by_condition(inputs: dict) -> plt.Figure:
     labels = []
     for typ, sp, key in rows:
         if typ == "header":
-            labels.append(SPLIT_TITLE[sp])
+            labels.append(_block_header(sp, cond[cond["split"] == sp]))
         else:
-            lab = _label_of(base[base["split"] == sp], key[0])
-            labels.append(f"{lab}\n{key[1]}")
+            r = base[(base["split"] == sp) & (base["set"] == key[0]) & (base["level"] == key[1])].iloc[0]
+            labels.append(f"{r.label}\n{_level_text(sp, r)}")
     axes[0].set_yticks(range(n))
     axes[0].set_yticklabels(labels, fontsize=FS)
     for t, (typ, _, _) in zip(axes[0].get_yticklabels(), rows):
@@ -427,7 +518,8 @@ def fig_by_condition(inputs: dict) -> plt.Figure:
     _footer(fig, h, 0.65)
     _legend(fig, [Patch(color=fst.NULL, alpha=0.18, label=BAND_LABEL),
                   Line2D([], [], marker="o", ls="-", mfc="white", color=fst.TEXT2, label="hollow = control flies"),
-                  Patch(color=fst.NULL, alpha=0.18, label="grey row = underpowered (no estimate)")], ncol=3, y=0.005)
+                  Patch(color=fst.NULL, alpha=0.18,
+                        label="grey row = underpowered (< 8 flies or < 20 events; no estimate)")], ncol=3, y=0.005)
     return fig
 
 

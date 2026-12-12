@@ -277,7 +277,8 @@ def test_m2_sets_each_median_beside_its_jitter_null_and_names_the_tests(analyzed
     inputs = pl.plot_inputs(pl.paths(analyzed), ["M2"])
     fig = figs.make("M2", inputs)
     text = _text(fig)
-    jit = inputs["jitter"].query("tested")
+    jit = inputs["jitter"].query("tested").dropna(subset=["null_median_lo_ms", "null_median_hi_ms"])  # r3: floor
+    assert len(jit)
     for r in jit.itertuples():
         assert f"[{r.null_median_lo_ms:+.0f}, {r.null_median_hi_ms:+.0f}] ms" in text
     assert "the median is inside" in text or "the median is outside" in text
@@ -313,3 +314,103 @@ def test_m6_states_n_in_every_panel(analyzed):                                  
     for r in c3.itertuples():
         assert f"C3 {int(r.n)} events / {int(r.n_flies)} flies" in ticks, r
     plt.close(fig)
+
+
+# ------------------------------------------------------------------ Analyses review round 3
+SHARE = "share of PER events with an abdomen onset within 100 ms"
+
+
+def test_m2_share_line_names_its_own_denominator(analyzed):                        # Analyses r3 item 1
+    inputs = pl.plot_inputs(pl.paths(analyzed), ["M2"])
+    fig = figs.make("M2", inputs)
+    text = _text(fig)
+    assert "pairs within 100 ms" not in text
+    jit = inputs["jitter"].query("tested")
+    assert len(jit)
+    for r in jit.itertuples():                       # the share's n is the jitter cell's PER events, not the pairs
+        assert (f"{SHARE}: {100 * r.obs_sync:.0f} % of {r.n_events} PER events ({r.n_flies} flies) vs null "
+                f"{100 * r.null_sync_mean:.0f} %") in text, (r.set, r.kind)
+    for r in inputs["primary"].query("not underpowered").itertuples():
+        assert f"{r.n} paired events, {r.n_flies} flies" in text, (r.set, r.kind)
+    plt.close(fig)
+
+
+def test_m2_rows_without_a_median_keep_their_share_test(analyzed):                  # Analyses r3 item 1
+    """A row whose pairs are below the floor (no median, no jitter-null median range) but whose PER events
+    are not still prints its share test, with its own n, and never a NaN."""
+    import re
+    inputs = pl.plot_inputs(pl.paths(analyzed), ["M2"])
+    prim, jit = inputs["primary"].copy(), inputs["jitter"].copy()
+    cell = (prim.set == "odor10sp_control") & (prim.kind == "extension")
+    jcell = (jit.set == "odor10sp_control") & (jit.kind == "extension")
+    assert bool(jit.loc[jcell, "tested"].iloc[0])
+    prim.loc[cell, "underpowered"] = True
+    prim.loc[cell, "verdict"] = "underpowered (n = 8 events, 4 flies)"
+    prim.loc[cell, ["median_ms", "ci_lo_ms", "ci_hi_ms"]] = np.nan
+    jit.loc[jcell, ["n_pairs", "n_pair_flies"]] = [8, 4]
+    jit.loc[jcell, ["obs_median_ms", "null_median_lo_ms", "null_median_hi_ms"]] = np.nan
+    fig = figs.make("M2", dict(inputs, primary=prim, jitter=jit))
+    text = _text(fig)
+    r = jit[jcell].iloc[0]
+    assert "underpowered (n = 8 events, 4 flies)" in text
+    assert f"{SHARE}: {100 * r.obs_sync:.0f} % of {r.n_events} PER events ({r.n_flies} flies)" in text
+    assert not re.search(r"\bnan\b", text, flags=re.IGNORECASE)
+    plt.close(fig)
+
+
+def test_m3_names_each_block_span_and_spells_out_the_windows(analyzed):            # Analyses r3 item 2
+    fig = figs.make("M3", pl.plot_inputs(pl.paths(analyzed), ["M3"]))
+    fig.draw_without_rendering()
+    ticks = [" ".join(t.get_text().split()) for t in fig.axes[0].get_yticklabels()]
+    for header in ("Cohort and phase PER onsets −10 to 35 s (whole trace)",
+                   "Odor10sP: trained vs control PER onsets −10 to 35 s (whole trace)",
+                   "Window around odor onset PER onsets −10 to 35 s, by window",
+                   "Odor (shared by all sets) PER onsets −10 to 10 s"):
+        assert header in ticks, header
+    o10, post = "Starved · Odor10sP (Dec)", "Sensitivity, Post-exposure"
+    for want in (f"{o10} before odor (−10 to 0 s)", f"{o10} start of odor (0 to 3 s)",
+                 f"{o10} rest of odor (3 to 10 s)", f"{o10} after odor (10 to 35 s)",
+                 f"{post} rest of odor (3 to 30 s)", f"{post} after odor (30 to 35 s)"):
+        assert want in ticks, want
+    assert not [t for t in ticks if "onset_0_3" in t or t.split()[-1] in ("before", "during", "after")]
+    head = " ".join(" ".join(t.get_text() for t in fig.texts).split())
+    assert "odor rows count PER onsets −10 to 10 s" in head and "the whole trace (−10 to 35 s)" in head
+    plt.close(fig)
+
+
+def _real_sized_m2_inputs(inputs):
+    """The real data's widest share line (Sensitivity pre tuck: 327 PER events, 135 flies) in every tested row:
+    the fixture's 2-digit counts leave the text short enough to pass where the real figure failed."""
+    jit = inputs["jitter"].copy()
+    jit.loc[jit["tested"].astype(bool), ["n_events", "n_flies"]] = [327, 135]
+    return dict(inputs, jitter=jit)
+
+
+def _production_fonts():
+    """The fonts the hand-run CLI draws with: a fresh process's rc file.  The suite's conftest imports
+    envelope_visuals, which switches every later figure to Arial, narrower than the CLI's DejaVu Sans, so a
+    layout test drawn in the suite's font passes where the real PNG overlaps."""
+    fresh = matplotlib.rc_params()
+    return matplotlib.rc_context({k: fresh[k] for k in ("font.family", "font.sans-serif", "font.size")})
+
+
+def test_m2_right_hand_text_clears_the_next_panel_and_the_figure_edge(analyzed):  # Analyses r3 item 1, §18.5
+    """The share line made the right-hand text longer: on the real data the tuck column's text ran into the
+    extension panel's spine and tick marks.  Each column's text must end clear of what lies to its right (the
+    next panel, or the figure's edge), and the text blocks of neighbouring rows must not touch."""
+    inputs = _real_sized_m2_inputs(pl.plot_inputs(pl.paths(analyzed), ["M2"]))
+    with _production_fonts():
+        fig = figs.make("M2", inputs)
+        fig.draw_without_rendering()
+        rend = fig.canvas.get_renderer()
+        tuck, ext = (next(ax for ax in fig.axes if ax.get_title() == f"{k} onsets") for k in ("tuck", "extension"))
+        for ax, limit in ((tuck, ext.bbox.x0), (ext, fig.bbox.x1)):
+            right = [t for t in ax.texts if t.get_window_extent(rend).x0 > ax.bbox.x1]
+            assert len(right) == len(inputs["primary"]) // 2
+            assert any("of 327 PER events (135 flies)" in " ".join(t.get_text().split()) for t in right)
+            gap = min(limit - t.get_window_extent(rend).x1 for t in right)
+            assert gap >= 0.15 * fig.dpi, f"{ax.get_title()}: gap {gap / fig.dpi:.2f} in"
+            boxes = sorted((t.get_window_extent(rend) for t in right), key=lambda b: -b.y1)
+            for upper, lower in zip(boxes, boxes[1:]):
+                assert upper.y0 - lower.y1 >= 0.1 * fig.dpi, f"{ax.get_title()}: row texts touch"
+        plt.close(fig)

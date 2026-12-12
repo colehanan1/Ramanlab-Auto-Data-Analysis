@@ -344,9 +344,12 @@ KINDS = ("tuck", "extension")
 MS_PER_FRAME = 1000.0 / cd.FPS
 CONDITION_SETS = ("odor10sp", *SENS_SETS, "3oct_july")
 WINDOWS = ("before", "onset_0_3", "during", "after")
+WHOLE_TRACE = (-cd.PRE_S, cd.POST_S)                 # build keeps PER onsets in [-PRE_S, POST_S): the whole trace
 
 PRIMARY_COLUMNS = ["set", "label", "kind", *ll.SUMMARY_KEYS]
-CONDITION_COLUMNS = ["split", "set", "label", "level", "kind", *ll.SUMMARY_KEYS]
+# per_onset_from_s / per_onset_to_s: the row counts PER events whose detector onset lies in [from, to) s from odor onset
+CONDITION_COLUMNS = ["split", "set", "label", "level", "per_onset_from_s", "per_onset_to_s", "kind",
+                     *ll.SUMMARY_KEYS]
 GROUP_COLUMNS = ["contrast", "sensitivity_set", "estimator", "unit", "kind", *ll.GROUP_TEST_KEYS, "p_holm"]
 WINDOW_COLUMNS = ["set", "label", "kind", *ll.WINDOW_TEST_KEYS, "p_holm"]
 JITTER_COLUMNS = ["set", "label", "kind", *ll.JITTER_KEYS, "p_holm"]
@@ -399,6 +402,22 @@ def set_label(set_id: str) -> str:
     return cd.COHORTS[set_id].label
 
 
+def set_cohort(set_id: str) -> str:
+    """The data-layer cohort an analysis set's trials come from."""
+    if set_id.startswith("sensitivity_"):
+        return "sensitivity"
+    return "odor10sp" if set_id.startswith("odor10sp") else set_id
+
+
+def window_bounds(odor_s: float) -> dict[str, tuple[float, float]]:
+    """``[from, to)`` s from odor onset of each window, read off the data layer's ``cd.window_of`` on the
+    trace's frame grid (``cd.T``), so the labels can never drift from the definition that labelled the events."""
+    t = np.asarray(cd.T, dtype=float)
+    lab = np.array([cd.window_of(float(x), float(odor_s)) for x in t])
+    return {w: (round(float(t[lab == w].min()), 3), round(float(t[lab == w].max()) + 1.0 / cd.FPS, 3))
+            for w in WINDOWS if (lab == w).any()}
+
+
 def shared_odors(trials: pd.DataFrame, sets: dict) -> list[str]:
     """Odors present in Odor10sP and in every Sensitivity set."""
     common = set(trials.loc[sets["odor10sp"], "odor"].astype(str))
@@ -449,25 +468,27 @@ def condition_table(pairs: pd.DataFrame, trials: pd.DataFrame, *, n_boot: int) -
     shared = shared_odors(trials, sets)
     recs = []
 
-    def add(split, s, level, rows_of_kind):
+    def add(split, s, level, bounds, rows_of_kind):
         for kind in KINDS:
-            recs.append(dict(split=split, set=s, label=set_label(s), level=level, kind=kind,
-                             **_summ(rows_of_kind(kind), "lag_s", n_boot=n_boot)))
+            recs.append(dict(split=split, set=s, label=set_label(s), level=level, per_onset_from_s=bounds[0],
+                             per_onset_to_s=bounds[1], kind=kind, **_summ(rows_of_kind(kind), "lag_s", n_boot=n_boot)))
 
     cond = _present(sets, CONDITION_SETS)
-    for s in cond:
-        add("cohort_phase", s, "all windows",
+    for s in cond:                                                       # whole trace
+        add("cohort_phase", s, "all windows", WHOLE_TRACE,
             lambda k, s=s: _pair_rows(pairs, trials, sets[s], kind=k, odors=shared, span=False))
     for lvl in ("trained", "control"):
         m = sets["odor10sp"] & (trials["group"] == lvl)
-        add("training", "odor10sp", lvl, lambda k, m=m: _pair_rows(pairs, trials, m, kind=k, odors=shared, span=False))
-    for s in cond:
+        add("training", "odor10sp", lvl, WHOLE_TRACE,
+            lambda k, m=m: _pair_rows(pairs, trials, m, kind=k, odors=shared, span=False))
+    for s in cond:                                                       # whole trace, split by the data layer's windows
+        bounds = window_bounds(cd.COHORTS[set_cohort(s)].odor_s)
         for w in WINDOWS:
-            add("window", s, w, lambda k, s=s, w=w: _pair_rows(
+            add("window", s, w, bounds.get(w, (np.nan, np.nan)), lambda k, s=s, w=w: _pair_rows(
                 pairs, trials, sets[s], kind=k, odors=shared, span=False).query("window == @w"))
-    for s in _present(sets, ("odor10sp", *SENS_SETS)):
+    for s in _present(sets, ("odor10sp", *SENS_SETS)):                   # the primary table's span (plan Task 8)
         for od in shared:
-            add("odor", s, od, lambda k, s=s, od=od: _pair_rows(pairs, trials, sets[s], kind=k, odors=[od]))
+            add("odor", s, od, SPAN, lambda k, s=s, od=od: _pair_rows(pairs, trials, sets[s], kind=k, odors=[od]))
     return _frame(recs, CONDITION_COLUMNS)
 
 

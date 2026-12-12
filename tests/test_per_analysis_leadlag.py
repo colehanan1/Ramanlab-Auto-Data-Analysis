@@ -319,6 +319,7 @@ def test_jitter_null_underpowered_is_not_tested():               # Review Focus 
         r = ll.jitter_null(*_sync_data(n_trials, np.random.default_rng(3), locked=True, n_flies=n_flies), n_jitter=50)
         assert r["underpowered"] and not r["tested"] and (r["n_events"], r["n_flies"]) == (2 * n_trials, n_flies)
         assert np.isnan(r["p_sync"]) and np.isnan(r["obs_sync"]) and np.isnan(r["null_sync_hi"])
+        assert (r["n_pairs"], r["n_pair_flies"]) == (2 * n_trials, n_flies)     # every event locked: all paired
 
 
 def test_jitter_null_calibrated_under_coarse_comodulation():
@@ -335,6 +336,41 @@ def test_jitter_null_observed_matches_pair_events():
     p = ll.pair_events(ev)
     want = np.mean(p.kept & (p.lag_s.abs() <= ll.SYNC_S))
     assert ll.jitter_null(per, mv, n_jitter=50)["obs_sync"] == pytest.approx(want)
+
+
+def _events_by_fly(spec):
+    """``spec``: {fly: [(PER onset s, abdomen onset s or None), ...]}; one trial per fly, every fit ok."""
+    rows_p, rows_m = [], []
+    for f, evs in spec.items():
+        for tp, tm in evs:
+            rows_p.append((f"t_{f}", f, tp, tp))
+            if tm is not None:
+                rows_m.append((f"t_{f}", tm, tm, True))
+    return (pd.DataFrame(rows_p, columns=["trial_key", "fly_id", "onset_s", "onset_ref_s"]),
+            pd.DataFrame(rows_m, columns=["trial_key", "onset_s", "onset_ref_s", "fit_ok"]))
+
+
+def test_jitter_share_counts_every_per_event_not_only_the_pairs():              # Analyses r3 item 1
+    # each fly: a PER event with an abdomen onset 50 ms later (synced), one 500 ms later (paired, not synced)
+    # and one with no abdomen onset within 1 s (unpaired) -> 30 PER events, 20 pairs, 10 synced
+    spec = {f"f{i}": [(-8.4, -8.35), (-4.4, -3.9), (2.4, None)] for i in range(10)}
+    r = ll.jitter_null(*_events_by_fly(spec), n_jitter=20)
+    assert r["tested"] and (r["n_events"], r["n_flies"]) == (30, 10)
+    assert (r["n_pairs"], r["n_pair_flies"]) == (20, 10)
+    assert r["obs_sync"] == pytest.approx(10 / 30)          # the denominator is every PER event; over pairs: 0.5
+    assert r["obs_median_ms"] == pytest.approx(275.0)       # median of 10 x 50 ms and 10 x 500 ms
+    assert np.isfinite(r["null_median_lo_ms"]) and np.isfinite(r["null_median_hi_ms"])
+
+
+def test_jitter_median_needs_the_floor_in_pairs_not_only_in_per_events():       # Analyses r3 item 1
+    few_pairs = {f"f{i}": [(-8.4, -8.35), (-4.4, None), (2.4, None)] for i in range(10)}          # 10 pairs, 10 flies
+    few_flies = {f"f{i}": ([(-8.4, -8.35), (-4.4, -3.9), (2.4, 2.45)] if i < 7
+                           else [(-8.4, None), (-4.4, None), (2.4, None)]) for i in range(10)}  # 21 pairs, 7 flies
+    for spec, pairs in ((few_pairs, (10, 10)), (few_flies, (21, 7))):
+        r = ll.jitter_null(*_events_by_fly(spec), n_jitter=20)
+        assert r["tested"] and np.isfinite(r["p_sync"]) and (r["n_events"], r["n_flies"]) == (30, 10)   # share: own n
+        assert (r["n_pairs"], r["n_pair_flies"]) == pairs
+        assert all(np.isnan(r[k]) for k in ("obs_median_ms", "null_median_lo_ms", "null_median_hi_ms")), pairs
 
 
 # ---------------------------------------------------------------- estimator B (Task 5)

@@ -253,6 +253,67 @@ def test_pooled_and_jitter_tables_apply_the_floor(built):                       
     assert "3oct_july" not in set(pd.read_csv(out / "M_xcorr_clusters.csv").set)
 
 
+def test_jitter_table_reports_its_pairs_beside_its_per_events(built):               # Analyses r3 item 1
+    root, _ = built
+    out = root / "M_lead_lag"
+    jit = pd.read_csv(out / "M_jitter_null.csv").set_index(["set", "kind"])
+    prim = pd.read_csv(out / "M_primary_lags.csv").set_index(["set", "kind"])
+    assert list(jit.index) == list(prim.index)
+    assert (jit.n_pairs == prim.n).all() and (jit.n_pair_flies == prim.n_flies).all()   # the primary row's pairs
+    assert (jit.n_events >= jit.n_pairs).all() and (jit.n_events > jit.n_pairs).any()   # share: every PER event
+    med = ["obs_median_ms", "null_median_lo_ms", "null_median_hi_ms"]
+    low = (jit.n_pairs < ll.MIN_EVENTS) | (jit.n_pair_flies < ll.MIN_FLIES)
+    assert low.any() and jit.loc[low, med].isna().all().all()
+    ok = ~low & jit.tested.astype(bool)
+    assert ok.any() and jit.loc[ok, med].notna().all().all()
+    np.testing.assert_allclose(jit.loc[ok, "obs_median_ms"], prim.loc[ok, "median_ms"])
+
+
+def test_jitter_table_keeps_the_share_test_where_pairs_are_too_few_for_a_median():  # Analyses r3 item 1
+    lay = fx.make_layer(n_flies=10)
+    b = pl.build_data(lay["trials"], lay["events"], lay["traces"], workers=1)
+    refined, trials = b["refined"].copy(), b["trials"]
+    ctrl = trials[(trials.cohort == "odor10sp") & (trials.group == "control")]
+    gone = set(ctrl.loc[ctrl.fly_id.isin(sorted(ctrl.fly_id.unique())[5:]), "trial_key"])  # 5 control flies keep moves
+    refined.loc[(refined.kind == ll.ABD_KIND) & refined.trial_key.isin(gone), "fit_ok"] = False
+    r = pl.jitter_table(refined, trials, n_jitter=20).set_index(["set", "kind"]).loc[("odor10sp_control", "tuck")]
+    assert r.tested and np.isfinite(r.p_sync) and r.n_flies >= ll.MIN_FLIES and r.n_events >= ll.MIN_EVENTS
+    assert r.n_pair_flies == 5 and r.n_pairs >= ll.MIN_EVENTS and r.n_events > r.n_pairs
+    assert np.isnan([r.obs_median_ms, r.null_median_lo_ms, r.null_median_hi_ms]).all()
+
+
+def test_condition_rows_carry_their_per_onset_span(built):                         # Analyses r3 item 2
+    root, _ = built
+    out = root / "M_lead_lag"
+    cond = pd.read_csv(out / "M_lags_by_condition.csv")
+    span = lambda d: set(zip(d.per_onset_from_s, d.per_onset_to_s))              # noqa: E731
+    assert span(cond[cond.split.isin(["cohort_phase", "training"])]) == {(-10.0, 35.0)}   # whole trace
+    assert span(cond[cond.split == "odor"]) == {(-10.0, 10.0)}                             # the primary table's span
+    win = cond[cond.split == "window"].set_index(["set", "kind", "level"]).sort_index()
+    o10 = {"before": (-10.0, 0.0), "onset_0_3": (0.0, 3.0), "during": (3.0, 10.0), "after": (10.0, 35.0)}  # 10 s odor
+    s30 = {**o10, "during": (3.0, 30.0), "after": (30.0, 35.0)}                                         # 30 s odor
+    for s, want in (("odor10sp", o10), ("sensitivity_pre", s30), ("sensitivity_post", s30),
+                    ("sensitivity_pooled", s30), ("3oct_july", s30)):
+        for kind in ("tuck", "extension"):
+            got = {lvl: tuple(win.loc[(s, kind, lvl), ["per_onset_from_s", "per_onset_to_s"]]) for lvl in want}
+            assert got == want, (s, kind)
+    pairs = pd.read_parquet(root / "_data" / "M_pairs.parquet")                 # the labels the data layer gave
+    checked = 0
+    for cohort, s in (("odor10sp", "odor10sp"), ("sensitivity", "sensitivity_pre"), ("3oct_july", "3oct_july")):
+        for lvl in o10:
+            a, b = win.loc[(s, "tuck", lvl), ["per_onset_from_s", "per_onset_to_s"]]
+            x = pairs.loc[(pairs.cohort == cohort) & (pairs.window == lvl), "per_onset_s"]
+            assert x.between(a, b, inclusive="left").all(), (cohort, lvl)
+            checked += len(x)
+    assert checked == len(pairs)
+    # what the spans mean: the windows add up to the whole-trace cohort row, the odors to the primary row
+    prim = pd.read_csv(out / "M_primary_lags.csv").set_index(["set", "kind"])
+    for r in cond[cond.split == "cohort_phase"].itertuples():
+        assert win.loc[(r.set, r.kind)].n.sum() == r.n, (r.set, r.kind)
+    for (s, k), g in cond[cond.split == "odor"].groupby(["set", "kind"]):
+        assert g.n.sum() == prim.loc[(s, k), "n"], (s, k)
+
+
 def test_event_counts_count_events_outside_the_trace(built):                     # Review Focus 2
     root, lay = built
     c = pd.read_csv(root / "M_lead_lag" / "M_event_counts.csv")

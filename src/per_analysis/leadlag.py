@@ -391,8 +391,9 @@ def window_test(lags_s, flies, windows, *, before=("before",), during=("onset_0_
 JITTER_BIN_S = 1.0
 SYNC_S = 0.1
 N_JITTER = 1000
-JITTER_KEYS = ["n_events", "n_flies", "underpowered", "tested", "obs_sync", "null_sync_mean", "null_sync_lo",
-               "null_sync_hi", "p_sync", "obs_median_ms", "null_median_lo_ms", "null_median_hi_ms"]
+JITTER_KEYS = ["n_events", "n_flies", "n_pairs", "n_pair_flies", "underpowered", "tested", "obs_sync",
+               "null_sync_mean", "null_sync_lo", "null_sync_hi", "p_sync", "obs_median_ms", "null_median_lo_ms",
+               "null_median_hi_ms"]
 
 
 def jitter_onsets(onsets_s: np.ndarray, rng: np.random.Generator, *, bin_s: float = JITTER_BIN_S) -> np.ndarray:
@@ -428,15 +429,16 @@ def jitter_null(per: pd.DataFrame, moves: pd.DataFrame, *, n_jitter: int = N_JIT
                 min_flies: int = MIN_FLIES, min_n: int = MIN_EVENTS) -> dict:
     """Is fine (<= ``sync_s``) synchrony between PER and abdomen onsets above what shared coarse timing
     gives? Observed share vs. a null that jitters each PER onset within its ``bin_s`` bin.
-    A cell below the floor makes no draws and returns NaN everywhere (so ``fs.holm`` skips it)."""
+
+    ``obs_sync`` is a share of every PER event in ``per``, paired or not (denominator ``n_events``): the
+    events whose paired abdomen onset lies within ``sync_s``.  ``n_pairs`` / ``n_pair_flies`` count the
+    observed pairs, the events behind ``obs_median_ms``.  The floor applies to each statistic's own n: a cell
+    with too few PER events makes no draws and returns NaN everywhere (so ``fs.holm`` skips it); a tested
+    cell with too few pairs keeps its share test but reports no median and no null range of the median."""
     n_events = int(len(per))
     n_flies = int(per["fly_id"].nunique()) if n_events else 0
     out = dict.fromkeys(JITTER_KEYS, np.nan)
-    out.update(n_events=n_events, n_flies=n_flies)
-    if n_flies < min_flies or n_events < min_n:
-        out.update(underpowered=True, tested=False)
-        return out
-    out.update(underpowered=False, tested=True)
+    out.update(n_events=n_events, n_flies=n_flies, n_pairs=0, n_pair_flies=0)
 
     keys = pd.unique(pd.concat([per["trial_key"], moves["trial_key"]], ignore_index=True))
     code = {k: i for i, k in enumerate(keys)}
@@ -448,14 +450,23 @@ def jitter_null(per: pd.DataFrame, moves: pd.DataFrame, *, n_jitter: int = N_JIT
     a_ref = mv["onset_ref_s"].to_numpy(float)
     a_ok = mv["fit_ok"].to_numpy(bool)
     a_tr = mv["_tr"].to_numpy(float)
+    obs_lag = _paired_lags(p_det, p_ref, p_trial, a_det, a_ref, a_ok, a_tr, tol_s)
+    paired = np.isfinite(obs_lag)
+    n_pairs = int(paired.sum())
+    n_pair_flies = int(pd.unique(per["fly_id"].to_numpy()[paired]).size) if n_pairs else 0
+    out.update(n_pairs=n_pairs, n_pair_flies=n_pair_flies)
+    if n_flies < min_flies or n_events < min_n:
+        out.update(underpowered=True, tested=False)
+        return out
+    out.update(underpowered=False, tested=True)
 
     def stats(lag):
         kept = np.isfinite(lag)
-        sync = float(np.mean(kept & (np.abs(np.where(kept, lag, 0.0)) <= sync_s + 1e-9)))
+        sync = float(np.mean(kept & (np.abs(np.where(kept, lag, 0.0)) <= sync_s + 1e-9)))   # over every PER event
         med = float(np.median(lag[kept]) * 1000.0) if kept.any() else np.nan
         return sync, med
 
-    obs_sync, obs_med = stats(_paired_lags(p_det, p_ref, p_trial, a_det, a_ref, a_ok, a_tr, tol_s))
+    obs_sync, obs_med = stats(obs_lag)
     rng = np.random.default_rng(seed)
     null_sync = np.empty(n_jitter)
     null_med = np.empty(n_jitter)
@@ -469,6 +480,8 @@ def jitter_null(per: pd.DataFrame, moves: pd.DataFrame, *, n_jitter: int = N_JIT
         med_lo, med_hi = np.nanpercentile(null_med, [2.5, 97.5])
     else:
         med_lo = med_hi = np.nan
+    if n_pairs < min_n or n_pair_flies < min_flies:      # the median's own floor (section 4.1): its n is the pairs
+        obs_med = med_lo = med_hi = np.nan
     out.update(obs_sync=obs_sync, null_sync_mean=float(null_sync.mean()), null_sync_lo=float(sync_lo),
                null_sync_hi=float(sync_hi), p_sync=float((1 + np.sum(null_sync >= obs_sync)) / (1 + n_jitter)),
                obs_median_ms=obs_med, null_median_lo_ms=float(med_lo), null_median_hi_ms=float(med_hi))
