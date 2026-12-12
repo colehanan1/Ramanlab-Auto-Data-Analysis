@@ -4,12 +4,16 @@
     scripts/analysis/run_heavy.sh --detach --name m_build env PYTHONPATH=src <yolo-env python> \
         scripts/analysis/per_leadlag.py build [--workers 4] [--force]
     ... per_leadlag.py simulate [--reps 100] [--n-flies 20]     (checkpointed: a re-run continues)
+    ... per_leadlag.py simulate --b-abd-speed stored            (sensitivity, never gates; run it first)
     ... per_leadlag.py analyze | plot [--only M1,M2] | all
 
 ``build`` refines every in-trace event, pairs PER events with abdomen onsets and computes the
 prewhitened 40 fps correlograms with their matched-shuffle nulls (``per_speed`` against
-``ll.speed_from_position(abd_bend)``: one filter on both signals).  ``simulate`` shifts real abdomen
-traces by known amounts and evaluates the hard gate that ``plot`` enforces.
+``abd_speed_matched`` = ``ll.speed_from_position(abd_bend)``: one filter on both signals).
+``simulate`` shifts real abdomen traces by known amounts and evaluates the hard gate that ``plot``
+enforces.  ``simulate --b-abd-speed stored`` repeats it with the data layer's ``abd_speed`` (the
+column spec section 10 names) as a sensitivity: its own files, never the gate; a later plain
+``simulate`` copies its result into ``M_sim_gate.json`` (``B_DEVIATION``, Task 10 ruling).
 
 Outputs only to ``<root>/_data/M_*`` and ``<root>/M_lead_lag/`` (root = the PER-Retractions results tree).
 Reads branch 0's data layer (``coupling_data``) read-only; never runs ``per_coupling_data.py``.
@@ -42,8 +46,24 @@ from per_analysis import tuck_data as td  # noqa: E402
 
 M_COHORTS = ("odor10sp", "sensitivity", "3oct_july")
 SIGNALS = ("per_eu", "per_speed", "abd_bend")       # no abd_speed: estimator B makes its own (Task 10 ruling)
-B_SPEEDS = ("PER: per_speed = |d/dt| of the 0.1 s median of per_eu; abdomen: the same filter on abd_bend "
-            "(ll.speed_from_position), not the data layer's abd_speed, which adds a 0.1 s mean after |d/dt|")
+B_SPEEDS = {
+    "matched": "PER: per_speed = |d/dt| of the 0.1 s median of per_eu; abdomen: abd_speed_matched = the same filter "
+               "on abd_bend (ll.speed_from_position), not the data layer's abd_speed",
+    "stored": "PER: per_speed = |d/dt| of the 0.1 s median of per_eu; abdomen: the data layer's abd_speed "
+              "(abdomen_phase.movement_table: 0.1 s median, |d/dt|, then a 0.1 s rolling mean that per_speed lacks)",
+}
+B_DEVIATION = (
+    "Spec section 10 names abd_speed as estimator B's abdomen input. The data layer's abd_speed "
+    "(abdomen_phase.movement_table) adds a 0.1 s (5-sample) rolling mean after |d/dt| that per_speed lacks; in the "
+    "first gate run (commit dd8ad6e) it biased B's coupling peak by -0.14 to -0.39 frame (7 of 9 shifts beyond "
+    "0.25) and in the diagnosis by about -0.4 to -0.6 frame. Estimator B therefore uses abd_speed_matched, "
+    "per_speed's own filter (0.1 s median, then |d/dt|) applied to abd_bend, so both signals share one filter. "
+    "Estimator A, the windows, the thresholds, the replicates and the shifts are unchanged. The gate with the "
+    "spec's abd_speed is kept as a sensitivity row (sensitivity_stored_abd_speed; simulate --b-abd-speed stored).")
+# per estimator-B abdomen speed: replicate folder under _data, recovery table and gate file under M_lead_lag
+SIM_FILES = {"matched": ("M_sim", "M_sim_recovery.csv", "M_sim_gate.json"),
+             "stored": ("M_sim_stored_abd_speed", "M_sim_recovery_stored_abd_speed.csv",
+                        "M_sim_gate_stored_abd_speed.json")}
 META = ["cohort", "phase", "group", "dataset", "batch", "fly_id", "odor", "odor_dur_s"]
 BUILD_FILES = ("M_events_refined.parquet", "M_events_outside.parquet", "M_pairs.parquet", "M_xcorr.npz",
                "M_build_meta.json")
@@ -125,20 +145,20 @@ def build_data(trials: pd.DataFrame, events: pd.DataFrame, traces: dict, *, work
     pos = {k: i for i, k in enumerate(np.asarray(traces["keys"]).astype(str))}
     order = np.array([pos[k] for k in m["trial_key"].astype(str)], dtype=int)
     per_speed = np.asarray(traces["per_speed"], dtype=float)[order]
-    abd_speed = ll.speed_from_position(np.asarray(traces["abd_bend"], dtype=float)[order])     # B_SPEEDS
+    abd_speed_matched = ll.speed_from_position(np.asarray(traces["abd_bend"], dtype=float)[order])  # B_SPEEDS
     partner = ll.null_partners(m, n_null=ll.N_NULL)
     xc = dict(keys=np.asarray(m["trial_key"].astype(str).tolist(), dtype="U"), lags=LAGS, partner=partner)
     for name, seg in ll.SEGMENTS.items():
-        xc[f"obs_{name}"] = ll.correlograms(per_speed, abd_speed, seg=seg).astype(np.float32)
-        xc[f"null_{name}"] = np.stack([ll.correlograms(per_speed, abd_speed, seg=seg, partner=partner[d])
+        xc[f"obs_{name}"] = ll.correlograms(per_speed, abd_speed_matched, seg=seg).astype(np.float32)
+        xc[f"null_{name}"] = np.stack([ll.correlograms(per_speed, abd_speed_matched, seg=seg, partner=partner[d])
                                        for d in range(ll.N_NULL)]).astype(np.float32)
-    xc["raw_whole"] = ll.correlograms(per_speed, abd_speed, seg=None, prewhiten=False).astype(np.float32)
+    xc["raw_whole"] = ll.correlograms(per_speed, abd_speed_matched, seg=None, prewhiten=False).astype(np.float32)
     return dict(trials=m, refined=refined, pairs=pairs, xcorr=xc, outside=outside)
 
 
 def _constants() -> dict:
-    return dict(M_COHORTS=M_COHORTS, SIGNALS=SIGNALS, B_SPEEDS=B_SPEEDS, META=META, FPS=cd.FPS, PRE_S=cd.PRE_S,
-                POST_S=cd.POST_S, SPEED_MEDIAN_FRAMES=ll.SPEED_MEDIAN_FRAMES,
+    return dict(M_COHORTS=M_COHORTS, SIGNALS=SIGNALS, B_SPEEDS=B_SPEEDS["matched"], META=META, FPS=cd.FPS,
+                PRE_S=cd.PRE_S, POST_S=cd.POST_S, SPEED_MEDIAN_FRAMES=ll.SPEED_MEDIAN_FRAMES,
                 FIT_HALF_S=ll.FIT_HALF_S, FIT_STEP_FRAMES=ll.FIT_STEP_FRAMES, MIN_FINITE=ll.MIN_FINITE,
                 DBIC_MIN=ll.DBIC_MIN, PAIR_TOL_S=ll.PAIR_TOL_S, XC_MAX_LAG=ll.XC_MAX_LAG, AR_ORDER=ll.AR_ORDER,
                 N_NULL=ll.N_NULL, SEGMENTS=ll.SEGMENTS, MIN_FLIES=ll.MIN_FLIES, MIN_EVENTS=ll.MIN_EVENTS)
@@ -182,29 +202,49 @@ def _sim_init(data: dict) -> None:
 
 
 def _sim_job(job: tuple) -> str:
-    L, rep, sample_seed, seed, n_flies, path = job
-    rows = sim.run_replicate(_SIM_DATA, lag_frames=L, seed=seed, sample_seed=sample_seed, n_flies=n_flies)
-    _atomic_json(Path(path), dict(version=sim.REPLICATE_VERSION, true_lag=L, rep=rep, rows=rows))
+    L, rep, sample_seed, seed, n_flies, variant, path = job
+    rows = sim.run_replicate(_SIM_DATA, lag_frames=L, seed=seed, sample_seed=sample_seed, n_flies=n_flies,
+                             b_abd_speed=variant)
+    _atomic_json(Path(path), dict(version=sim.REPLICATE_VERSIONS[variant], b_abd_speed=variant, true_lag=L, rep=rep,
+                                  rows=rows))
     return str(path)
 
 
-def _replicate_current(path: Path) -> bool:
-    """True for a finished replicate of the current estimators; older or unreadable files are recomputed."""
+def _replicate_current(path: Path, version: int = sim.REPLICATE_VERSION) -> bool:
+    """True for a finished replicate of ``version``; other versions (a file without one is version 1) and
+    unreadable files are recomputed."""
     try:
-        return json.loads(Path(path).read_text()).get("version") == sim.REPLICATE_VERSION
+        return json.loads(Path(path).read_text()).get("version", 1) == version
     except (OSError, ValueError):
         return False
 
 
-def sim_inputs(p: SimpleNamespace) -> dict:
-    """The shifted-copy simulation's data from the build outputs and the data layer's traces."""
+def _sensitivity_row(p: SimpleNamespace) -> dict | None:
+    """The stored-abd_speed gate as one sensitivity row for ``M_sim_gate.json``; None until it has been run."""
+    _, rec_name, gate_name = SIM_FILES["stored"]
+    if not ((p.out / rec_name).exists() and (p.out / gate_name).exists()):
+        return None
+    g = json.loads((p.out / gate_name).read_text())
+    rec = pd.read_csv(p.out / rec_name)
+    stats = {}
+    for st, v in g["statistics"].items():
+        b = rec.loc[(rec["statistic"] == st) & (rec["scope"] == "shift"), "bias_frames"].astype(float)
+        stats[st] = dict(v, bias_range=[float(b.min()), float(b.max())])
+    return {"pass": bool(g["pass"]), "n_reps": g.get("n_reps"), "b_speeds": g.get("b_speeds"),
+            "recovery_csv": rec_name, "gate_json": gate_name, "commit": g.get("commit"), "statistics": stats}
+
+
+def sim_inputs(p: SimpleNamespace, b_abd_speed: str = "matched") -> dict:
+    """The shifted-copy simulation's data from the build outputs and the data layer's traces (plus the data
+    layer's ``abd_speed`` for the stored-speed sensitivity)."""
     trials = m_trials(cd.load_trials())
     refined = pd.read_parquet(p.data / "M_events_refined.parquet")
     moves = refined[(refined["kind"] == ll.ABD_KIND) & refined["fit_ok"].astype(bool)]
     ok_keys = set(moves["trial_key"])
     pool = trials[trials["cohort"].isin(["odor10sp", "sensitivity"]) & trials["trial_key"].isin(ok_keys)]
     pool = pool.reset_index(drop=True)
-    tr = cd.load_traces(keys=pool["trial_key"].tolist(), signals=list(SIGNALS))
+    stored = b_abd_speed == "stored"
+    tr = cd.load_traces(keys=pool["trial_key"].tolist(), signals=list(SIGNALS) + (["abd_speed"] if stored else []))
     per_eu = np.asarray(tr["per_eu"], dtype=float)
     bend = np.asarray(tr["abd_bend"], dtype=float)
     quiet = ((pool["n_ext_pre"] == 0) & (pool["n_tucks_pre"] == 0)).to_numpy()
@@ -219,10 +259,13 @@ def sim_inputs(p: SimpleNamespace) -> dict:
     row_of = {k: i for i, k in enumerate(pool["trial_key"])}
     mv = moves[moves["trial_key"].isin(row_of)].copy()
     mv["row"] = mv["trial_key"].map(row_of).astype(int)
-    return dict(abd_bend=bend,
-                flies=pool["fly_id"].astype(str).to_numpy(), cohort=pool["cohort"].astype(str).to_numpy(),
-                moves=mv.reset_index(drop=True), scale=scale, phi=noise["phi"], sigma=noise["sigma"],
-                noise=noise, n_pool_flies=int(pool["fly_id"].nunique()), n_pool_trials=int(len(pool)))
+    out = dict(abd_bend=bend,
+               flies=pool["fly_id"].astype(str).to_numpy(), cohort=pool["cohort"].astype(str).to_numpy(),
+               moves=mv.reset_index(drop=True), scale=scale, phi=noise["phi"], sigma=noise["sigma"],
+               noise=noise, n_pool_flies=int(pool["fly_id"].nunique()), n_pool_trials=int(len(pool)))
+    if stored:
+        out["abd_speed"] = np.asarray(tr["abd_speed"], dtype=float)
+    return out
 
 
 def cmd_simulate(args) -> int:
@@ -230,19 +273,23 @@ def cmd_simulate(args) -> int:
     if not (p.data / "M_events_refined.parquet").exists():
         print("[simulate] build outputs missing: run `build` first", file=sys.stderr)
         return 1
+    variant = getattr(args, "b_abd_speed", "matched")
+    sim_name, rec_name, gate_name = SIM_FILES[variant]
     try:
-        data = sim_inputs(p)
+        data = sim_inputs(p, variant)
     except (FileNotFoundError, ValueError, RuntimeError) as e:
         print(f"[simulate] inputs not usable: {e}", file=sys.stderr)
         return 1
-    p.sim.mkdir(parents=True, exist_ok=True)
+    sim_dir = p.data / sim_name
+    sim_dir.mkdir(parents=True, exist_ok=True)
+    version = sim.REPLICATE_VERSIONS[variant]
     shifts = tuple(sim.SHIFTS)
     jobs = []
     for si, L in enumerate(shifts):
         for rep in range(args.reps):
-            path = p.sim / f"shift_{L:+.1f}_rep_{rep:03d}.json"
-            jobs.append((float(L), rep, 10_000 + rep, 20_000 + 1000 * si + rep, args.n_flies, str(path)))
-    todo = [j for j in jobs if not _replicate_current(Path(j[-1]))]     # older versions are recomputed in place
+            path = sim_dir / f"shift_{L:+.1f}_rep_{rep:03d}.json"
+            jobs.append((float(L), rep, 10_000 + rep, 20_000 + 1000 * si + rep, args.n_flies, variant, str(path)))
+    todo = [j for j in jobs if not _replicate_current(Path(j[-1]), version)]     # other versions: recomputed in place
     done = len(jobs) - len(todo)
     if args.workers <= 1 or len(todo) <= 1:
         _sim_init(data)
@@ -264,13 +311,20 @@ def cmd_simulate(args) -> int:
     reps = pd.DataFrame(recs)
     table, gate = sim.evaluate_gate(reps)
     p.out.mkdir(parents=True, exist_ok=True)
-    table.to_csv(p.out / "M_sim_recovery.csv", index=False)
+    table.to_csv(p.out / rec_name, index=False)
     gate.update(n_reps=int(args.reps), shifts=list(shifts), noise=data["noise"],
                 scale_eu_per_deg=data["scale"], n_pool_flies=data["n_pool_flies"],
                 n_pool_trials=data["n_pool_trials"], n_flies_rep=int(min(args.n_flies, data["n_pool_flies"])),
-                max_trials_per_fly=int(sim.MAX_TRIALS_PER_FLY), replicate_version=int(sim.REPLICATE_VERSION),
-                b_speeds=B_SPEEDS, commit=_commit())
-    _atomic_json(p.out / "M_sim_gate.json", gate)
+                max_trials_per_fly=int(sim.MAX_TRIALS_PER_FLY), replicate_version=int(version),
+                gating=variant == "matched", b_abd_speed=variant, b_speeds=B_SPEEDS[variant], commit=_commit())
+    if variant == "matched":
+        gate.update(deviation=B_DEVIATION, sensitivity_stored_abd_speed=_sensitivity_row(p))
+    _atomic_json(p.out / gate_name, gate)
+    if variant != "matched":
+        bad = [s for s, v in gate["statistics"].items() if not v["pass"]]
+        print(f"[simulate] sensitivity, not gated (data layer's abd_speed): would "
+              f"{'PASS' if gate['pass'] else 'FAIL (' + ', '.join(bad) + ')'} -> {p.out / rec_name}")
+        return 0
     if gate["pass"]:
         print("[simulate] gate: PASS")
         return 0
@@ -888,6 +942,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--force", action="store_true")
     ap.add_argument("--reps", type=int, default=sim.N_REPS)
     ap.add_argument("--n-flies", type=int, default=sim.N_FLIES_REP)
+    ap.add_argument("--b-abd-speed", choices=sim.B_ABD_SPEEDS, default="matched",
+                    help="simulate only: estimator B's abdomen speed; 'stored' (the data layer's abd_speed) is a "
+                         "sensitivity that never gates")
     ap.add_argument("--n-boot", type=int, default=ll.N_BOOT)
     ap.add_argument("--n-perm", type=int, default=ll.N_PERM)
     ap.add_argument("--n-jitter", type=int, default=ll.N_JITTER)

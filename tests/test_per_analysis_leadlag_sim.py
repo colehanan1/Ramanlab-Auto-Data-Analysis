@@ -75,6 +75,28 @@ def test_estimator_b_takes_both_speeds_through_one_filter():
     pd.testing.assert_frame_equal(a, b)
 
 
+def test_stored_abd_speed_is_a_sensitivity_that_changes_only_estimator_b():
+    """Coordinator ruling: the spec's abd_speed (section 10) stays available as a non-gating sensitivity.
+
+    ``b_abd_speed="stored"`` reads the data layer's column, exactly as the first gate run did (version 1);
+    estimator A never sees a speed, so its row is identical.
+    """
+    assert sim.B_ABD_SPEEDS == ("matched", "stored")
+    assert sim.REPLICATE_VERSIONS == {"matched": 2, "stored": 1} and sim.REPLICATE_VERSION == 2
+    data = fx.synthetic_abdomen(n_flies=8, trials_per_fly=3, seed=1)
+    data.update(scale=0.03, phi=0.5, sigma=0.01)
+    kw = dict(lag_frames=1.0, seed=0, n_boot=50, n_flies=8)
+    m = pd.DataFrame(sim.run_replicate(data, **kw)).set_index("statistic")
+    s = pd.DataFrame(sim.run_replicate(data, b_abd_speed="stored", **kw)).set_index("statistic")
+    pd.testing.assert_series_equal(m.loc["A_median"], s.loc["A_median"])
+    for st in ("B_trial_median", "B_coupling_peak"):
+        assert not np.isclose(m.loc[st, "estimate"], s.loc[st, "estimate"]), st
+    with pytest.raises(KeyError):
+        sim.run_replicate({k: v for k, v in data.items() if k != "abd_speed"}, b_abd_speed="stored", **kw)
+    with pytest.raises(ValueError):
+        sim.run_replicate(data, b_abd_speed="raw", **kw)
+
+
 def test_evaluate_gate_pass_and_fail():
     rows = [dict(statistic=s, true_lag=L, estimate=L + 0.01 * ((r % 3) - 1), ci_lo=L - 0.5, ci_hi=L + 0.5)
             for s in sim.GATED for L in sim.SHIFTS for r in range(20)]

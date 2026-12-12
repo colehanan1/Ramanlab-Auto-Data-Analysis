@@ -40,6 +40,8 @@ def test_build_writes_data_files_and_recovers_planted_lag(tmp_path, monkeypatch)
     assert set(ll.PAIR_COLUMNS + pl.META) <= set(pairs.columns)
     kept = pairs[pairs.kept]
     assert len(kept) >= 0.8 * lay["n_planted_pairs"] and abs(np.median(kept.lag_s) * 40 + 2.0) <= 0.25
+    meta = json.loads((d / "M_build_meta.json").read_text())
+    assert "abd_speed_matched" in meta["constants"]["B_SPEEDS"]          # estimator B's abdomen input, by name
     z = np.load(d / "M_xcorr.npz")
     n = len(lay["trials"])
     assert z["obs_span"].shape == (n, 81) and z["null_span"].shape == (ll.N_NULL, n, 81)
@@ -115,6 +117,42 @@ def test_simulate_recomputes_replicates_of_an_older_estimator(tmp_path, monkeypa
     gate = json.loads((tmp_path / "M_lead_lag" / "M_sim_gate.json").read_text())
     assert gate["replicate_version"] == sim.REPLICATE_VERSION and gate["n_flies_rep"] == 8
     assert gate["max_trials_per_fly"] == sim.MAX_TRIALS_PER_FLY
+
+
+def test_simulate_keeps_the_spec_abd_speed_as_a_sensitivity_that_never_gates(tmp_path, monkeypatch):
+    """Coordinator ruling: the gate with the spec's abd_speed is kept as a sensitivity row; M_sim_gate.json records
+    the deviation and that row, and only the matched run writes the gate ``plot`` reads."""
+    fx.install(monkeypatch, pl, fx.make_layer())
+    pl.main(["build", "--root", str(tmp_path), "--workers", "1"])
+    monkeypatch.setattr(sim, "SHIFTS", (0.0, 1.0))
+    base = ["simulate", "--root", str(tmp_path), "--workers", "1", "--reps", "2", "--n-flies", "8"]
+    out = tmp_path / "M_lead_lag"
+    pl.main(base)
+    gate = json.loads((out / "M_sim_gate.json").read_text())
+    assert gate["gating"] is True and gate["b_abd_speed"] == "matched"
+    assert "abd_speed_matched" in gate["deviation"] and "section 10" in gate["deviation"]
+    assert gate["sensitivity_stored_abd_speed"] is None                  # not run yet
+    before = (out / "M_sim_gate.json").read_text()
+    assert pl.main(base + ["--b-abd-speed", "stored"]) == 0                # a sensitivity never fails the run
+    assert (out / "M_sim_gate.json").read_text() == before                 # ... nor writes the gate plot reads
+    files = sorted((tmp_path / "_data" / "M_sim_stored_abd_speed").glob("*.json"))
+    assert len(files) == 4
+    assert all(json.loads(f.read_text())["version"] == sim.REPLICATE_VERSIONS["stored"] for f in files)
+    sens = json.loads((out / "M_sim_gate_stored_abd_speed.json").read_text())
+    assert sens["gating"] is False and sens["b_abd_speed"] == "stored" and "abd_speed" in sens["b_speeds"]
+    rec = pd.read_csv(out / "M_sim_recovery_stored_abd_speed.csv")
+    assert list(rec.columns) == sim.RECOVERY_COLUMNS
+    calls, real = [], sim.run_replicate
+    monkeypatch.setattr(sim, "run_replicate", lambda *a, **k: calls.append(1) or real(*a, **k))
+    pl.main(base)                                                          # re-evaluates: every replicate current
+    assert not calls
+    row = json.loads((out / "M_sim_gate.json").read_text())["sensitivity_stored_abd_speed"]
+    assert row["pass"] == sens["pass"] and row["n_reps"] == 2 and set(row["statistics"]) == set(sim.GATED)
+    assert row["recovery_csv"] == "M_sim_recovery_stored_abd_speed.csv"
+    for st in sim.GATED:
+        b = rec[(rec.statistic == st) & (rec.scope == "shift")]["bias_frames"]
+        assert row["statistics"][st]["bias_range"] == pytest.approx([b.min(), b.max()])
+        assert row["statistics"][st]["pass"] == sens["statistics"][st]["pass"]
 
 
 def test_build_data_parallel_refine_equals_serial():

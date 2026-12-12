@@ -21,7 +21,17 @@ from scripts.analysis import per_leadlag as pl  # noqa: E402
 from scripts.analysis import per_leadlag_figs as figs  # noqa: E402
 
 
-def _fake_gate(root, passed=True):
+SENSITIVITY = {"pass": False, "n_reps": 100, "recovery_csv": "M_sim_recovery_stored_abd_speed.csv",
+               "statistics": {"A_median": dict(max_abs_bias=0.03, bias_range=[-0.03, -0.01], pooled_coverage=0.99),
+                              "B_trial_median": dict(max_abs_bias=0.15, bias_range=[-0.15, -0.11],
+                                                     pooled_coverage=0.93),
+                              "B_coupling_peak": dict(max_abs_bias=0.39, bias_range=[-0.39, -0.14],
+                                                      pooled_coverage=0.95)}}
+for _st, _v in SENSITIVITY["statistics"].items():
+    _v["pass"] = _st != "B_coupling_peak"
+
+
+def _fake_gate(root, passed=True, sensitivity=None):
     rows = [dict(statistic=s, true_lag=L, estimate=L, ci_lo=L - 0.5, ci_hi=L + 0.5)
             for s in sim.GATED for L in sim.SHIFTS for _ in range(5)]
     tab, gate = sim.evaluate_gate(pd.DataFrame(rows))
@@ -29,7 +39,8 @@ def _fake_gate(root, passed=True):
     tab.to_csv(out / "M_sim_recovery.csv", index=False)
     gate.update(n_reps=5, shifts=list(sim.SHIFTS), noise={"phi": 0.5, "sigma": 0.01},
                 scale_eu_per_deg=0.03, n_pool_flies=40, n_pool_trials=160, commit="test",
-                replicate_version=sim.REPLICATE_VERSION, n_flies_rep=20, max_trials_per_fly=sim.MAX_TRIALS_PER_FLY)
+                replicate_version=sim.REPLICATE_VERSION, n_flies_rep=20, max_trials_per_fly=sim.MAX_TRIALS_PER_FLY,
+                gating=True, b_abd_speed="matched", deviation=pl.B_DEVIATION, sensitivity_stored_abd_speed=sensitivity)
     gate["pass"] = bool(passed)
     (out / "M_sim_gate.json").write_text(json.dumps(gate))
 
@@ -96,6 +107,26 @@ def test_m1_keeps_reference_labels_off_the_data_and_names_sample_and_filter(tmp_
     assert "gate 0.90" in labels and "nominal 0.95" in labels
     head = " ".join(" ".join(t.get_text() for t in fig.texts).split())
     assert "20 flies" in head and "9 trials" in head and "0.1 s median" in head
+    plt.close(fig)
+
+
+def test_m1_reports_the_spec_abd_speed_sensitivity_below_the_panels(tmp_path):
+    """Coordinator ruling: the gate with the spec's abd_speed is a sensitivity row that M1 states, not gates."""
+    (tmp_path / "M_lead_lag").mkdir()
+    _fake_gate(tmp_path, sensitivity=SENSITIVITY)
+    fig = figs.make("M1", pl.plot_inputs(pl.paths(tmp_path), ["M1"]))
+    _check_rules(fig)
+    note = " ".join(" ".join(t.get_text() for t in fig.texts).split())
+    assert "Sensitivity, not gated" in note and "abd_speed" in note and "section 10" in note
+    assert "−0.39 to −0.14" in note and "would fail" in note and "M_sim_recovery_stored_abd_speed.csv" in note
+    fig.draw_without_rendering()
+    panels_bottom = min(ax.get_tightbbox().y0 for ax in fig.axes)
+    note_box = next(t for t in fig.texts if "Sensitivity" in t.get_text()).get_window_extent()
+    assert note_box.y1 <= panels_bottom                                     # below the axes, never over data
+    plt.close(fig)
+    _fake_gate(tmp_path)
+    fig = figs.make("M1", pl.plot_inputs(pl.paths(tmp_path), ["M1"]))
+    assert "Sensitivity" not in " ".join(t.get_text() for t in fig.texts)
     plt.close(fig)
 
 

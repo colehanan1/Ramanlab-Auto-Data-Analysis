@@ -201,7 +201,24 @@ def fig_sim_recovery(inputs: dict) -> plt.Figure:
     cov_ax.set_xlabel("true shift (frames, abdomen − PER)", fontsize=10)
     cov_ax.set_ylabel("share of replicates covering the truth", fontsize=10)
     _style(cov_ax)
+    sens = gate.get("sensitivity_stored_abd_speed")
+    if sens:
+        fig.text(0.05, 0.02, "\n".join(textwrap.wrap(_sensitivity_note(sens), 200)), ha="left", va="bottom",
+                 fontsize=FS, color=fst.TEXT2)
     return fig
+
+
+def _sensitivity_note(sens: dict) -> str:
+    """One sentence for M1: the same gate with the spec's abd_speed (a sensitivity row, Task 10 ruling)."""
+    num = lambda x: f"{x:.2f}".replace("-", "−")        # noqa: E731  (typographic minus, as on the axes)
+    parts = []
+    for st in ("B_trial_median", "B_coupling_peak"):      # estimator A never sees a speed
+        v = sens["statistics"][st]
+        lo, hi = v["bias_range"]
+        parts.append(f"{STAT_TITLE[st]} bias {num(lo)} to {num(hi)} frame, coverage {v['pooled_coverage']:.2f}")
+    return (f"Sensitivity, not gated: the same gate with the data layer's abd_speed, the column spec section 10 names "
+            f"(it adds a 0.1 s mean after |d/dt| that PER speed lacks), gives {'; '.join(parts)}; that gate would "
+            f"{'pass' if sens['pass'] else 'fail'} ({sens['recovery_csv']}).")
 
 
 # --------------------------------------------------------------------------------------------- M2

@@ -2,7 +2,8 @@
 
 A synthetic PER trace is the real abdomen trace shifted by a known number of frames
 plus PER-matched AR(1) noise.  Each gated statistic must recover the shift.  Estimator B
-sees exactly what it sees on real data: both speeds made by ``ll.speed_from_position``.
+sees exactly what it sees on real data: both speeds made by ``ll.speed_from_position``
+(``abd_speed_matched`` for the abdomen); the data layer's ``abd_speed`` is a sensitivity only.
 Sign: true lag = abdomen onset - PER onset, in frames (positive = abdomen follows).
 Pure functions, no I/O.
 """
@@ -30,10 +31,14 @@ N_BOOT_SIM = 1000
 COPY_SMOOTH_S = 0.25
 RECOVERY_COLUMNS = ["statistic", "scope", "true_lag_frames", "n_reps", "mean_estimate_frames", "bias_frames",
                     "sd_frames", "coverage", "coverage_lo", "coverage_hi", "bias_ok"]
-# Version of the estimators a replicate was computed with; the CLI recomputes replicates of any other version.
-# 2: estimator B's abdomen speed = speed_from_position(abd_bend) (Task 10 ruling).
-# 1 (files without the field): the data layer's abd_speed (superseded; failed the gate on B_coupling_peak).
-REPLICATE_VERSION = 2
+# Estimator B's abdomen speed (Task 10 ruling).  "matched", the gated one: abd_speed_matched =
+# speed_from_position(abd_bend), per_speed's own filter.  "stored", a sensitivity only: the data layer's abd_speed
+# that spec section 10 names (abdomen_phase.movement_table adds a 0.1 s rolling mean after |d/dt|).
+B_ABD_SPEEDS = ("matched", "stored")
+# Version of the estimators a replicate was computed with, per B_ABD_SPEEDS entry; the CLI recomputes replicates
+# of any other version.  Files without the field predate the ruling and used the stored speed: version 1.
+REPLICATE_VERSIONS = {"matched": 2, "stored": 1}
+REPLICATE_VERSION = REPLICATE_VERSIONS["matched"]
 
 speed_from_position = ll.speed_from_position      # section 8's per_speed filter; estimator B uses it on both signals
 
@@ -128,15 +133,19 @@ def _median_ci(vals, flies, n_boot, seed):
 
 def run_replicate(data: dict, *, lag_frames: float, seed: int, n_boot: int = N_BOOT_SIM,
                   seg=ll.SEGMENTS["span"], sample_seed: int | None = None,
-                  n_flies: int | None = None) -> list[dict]:
+                  n_flies: int | None = None, b_abd_speed: str = "matched") -> list[dict]:
     """One simulated cohort at a known shift; one result dict per gated statistic (frames).
 
     ``data`` holds ``abd_bend, flies, cohort, moves, scale, phi, sigma``.  Estimator B correlates
-    ``speed_from_position`` of the synthetic PER with ``speed_from_position`` of the real bend,
-    as the CLI does with ``per_speed`` and ``abd_bend``; a stored ``abd_speed`` is never read.
+    ``speed_from_position`` of the synthetic PER with ``abd_speed_matched`` =
+    ``speed_from_position`` of the real bend, as the CLI's ``build`` does with ``per_speed`` and
+    ``abd_bend``.  ``b_abd_speed="stored"`` (sensitivity) uses ``data["abd_speed"]`` instead, the
+    data layer's column, exactly as the first gate run did; estimator A never sees a speed.
     ``sample_seed`` (default ``seed``) picks the flies, so the CLI can reuse the same flies across shifts
     while the noise seed changes; ``n_flies`` (default ``N_FLIES_REP``) is the cohort size.
     """
+    if b_abd_speed not in B_ABD_SPEEDS:
+        raise ValueError(f"b_abd_speed must be one of {B_ABD_SPEEDS}, not {b_abd_speed!r}")
     L = float(lag_frames)
     fps = cd.FPS
     flies_all = np.asarray(data["flies"]).astype(str)
@@ -162,16 +171,17 @@ def run_replicate(data: dict, *, lag_frames: float, seed: int, n_boot: int = N_B
     out.append(dict(statistic="A_median", true_lag=L, estimate=est, ci_lo=lo, ci_hi=hi, n=n, n_flies=nf))
 
     per_speed = speed_from_position(syn, fps)
-    abd_speed = speed_from_position(bend, fps)                  # one filter on both signals
+    abd_b = (speed_from_position(bend, fps) if b_abd_speed == "matched"    # abd_speed_matched: one filter on both
+             else np.asarray(data["abd_speed"], dtype=float)[rows])        # the spec's abd_speed: sensitivity only
     lag_axis = np.arange(-ll.XC_MAX_LAG, ll.XC_MAX_LAG + 1, dtype=float)
-    R = ll.correlograms(per_speed, abd_speed, seg=seg)
+    R = ll.correlograms(per_speed, abd_b, seg=seg)
     pk = ll.parabolic_peak(R, lag_axis)["peak_lag"].to_numpy()
     est, lo, hi, n, nf = _median_ci(pk, flies, n_boot, seed)
     out.append(dict(statistic="B_trial_median", true_lag=L, estimate=est, ci_lo=lo, ci_hi=hi, n=n, n_flies=nf))
 
     part = ll.null_partners(pd.DataFrame({"fly_id": flies, "cohort": np.asarray(data["cohort"])[rows]}),
                             n_null=1, by=("cohort",), seed=seed)[0]
-    Rn = ll.correlograms(per_speed, abd_speed, seg=seg, partner=part)
+    Rn = ll.correlograms(per_speed, abd_b, seg=seg, partner=part)
     curve = ll.pooled_curve(R - Rn, flies, n_boot=n_boot, seed=seed)
     cp = ll.curve_peak(curve["mean"], curve["boot"], lag_axis)
     out.append(dict(statistic="B_coupling_peak", true_lag=L, estimate=cp["lag"], ci_lo=cp["lo"], ci_hi=cp["hi"],
