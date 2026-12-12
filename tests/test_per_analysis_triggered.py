@@ -707,3 +707,23 @@ def test_p_label_keeps_off_the_event_onset_line(layout, start, stop, plot_rc):
                            for pa in co.get_paths()])
     assert lab.y1 < band.min()
     plt.close("all")
+
+
+def test_group_titles_carry_the_month_free_cohort_label():
+    """Fix1212: L's panel titles come from cd.COHORTS and never carry a month tag; dates come from the data."""
+    import re
+    for g in ("odor10sp", "sensitivity"):
+        title = pt.group_label(g)
+        assert title == cd.COHORTS[g].label
+        assert not re.search(r"\((Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\)", title)
+    assert pt.group_label("odor10sp") == "Starved · Odor10sP"
+    assert pt.group_label("sensitivity") == "Unstarved · Sensitivity"
+
+
+def test_triggered_code_has_no_typed_test_dates():
+    """Fix1212: no hand-typed 2026 dates or month words in L's code; cd.date_range_text supplies dates."""
+    import pathlib, re
+    root = pathlib.Path(__file__).resolve().parents[1]
+    for rel in ("scripts/analysis/per_triggered.py", "src/per_analysis/triggered.py"):
+        text = (root / rel).read_text()
+        assert not re.search(r"\b20\d\d-\d\d-\d\d\b|\b(Oct|Nov|Dec)\b", text), rel
