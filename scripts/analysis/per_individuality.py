@@ -597,8 +597,8 @@ def _o4(d: dict):
         fig, "Is fly-to-fly consistency different in starved and unstarved flies?",
         "Delta R with independent whole-fly-bootstrap 95 % CIs, no test; shared odors only, odor adjusted. Per-odor "
         "delta R is not estimable: each fly sees each shared odor once per phase (IAA twice in Odor10sP). Odor10sP "
-        "has no pre-test, so its side is its post-training test trials in every panel. Dec vs Nov (date) and "
-        "protocol are confounded with starvation; " + _glue_note(d, [*cohorts, "sensitivity"]) + ".")
+        "has no pre-test, so its side is its post-training test trials in every panel. Date (Odor10sP 24 Nov-8 Dec, Sensitivity 9 Oct-12 Nov) "
+        "and protocol are confounded with starvation; " + _glue_note(d, [*cohorts, "sensitivity"]) + ".")
     return fig
 
 

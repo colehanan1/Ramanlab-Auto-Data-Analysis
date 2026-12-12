@@ -257,3 +257,21 @@ def test_o4_underpowered_label_masks_the_null_line_it_crosses(built):
             assert patch.get_facecolor()[3] == 1 and np.allclose(patch.get_facecolor(), ax.get_facecolor())
             assert null[0].get_zorder() < t.get_zorder() < min(marks)   # hides the line, never an estimate
     assert crossed == 3                                       # one label per panel, each on the null line
+
+
+def test_tuck_onset_is_labelled_a_proboscis_tuck_not_an_abdomen_tuck():
+    lab = ind.MEASURE_LABELS["tuck_onset"].lower()
+    assert "proboscis" in lab and "abdomen" not in lab
+
+
+def test_cohort_labels_state_the_real_date_ranges_not_dec_or_nov():
+    for c, rng in (("odor10sp", "24 Nov-8 Dec"), ("sensitivity", "9 Oct-12 Nov")):
+        lab = ind.cohort_label(c)
+        assert rng in lab and "(Dec)" not in lab and "(Nov)" not in lab
+    assert "24 Nov-8 Dec" in ind.set_label("odor10sp") and "9 Oct-12 Nov" in ind.set_label("sensitivity:pre")
+
+
+@pytest.mark.parametrize("name", FIGS)
+def test_figures_never_say_dec_vs_nov_or_abdomen_tuck(built, name):
+    words = _words(pi.FIGURES[name](built))
+    assert "Dec vs Nov" not in words and "Abdomen tuck" not in words and "(Dec)" not in words and "(Nov)" not in words

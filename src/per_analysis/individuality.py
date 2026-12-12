@@ -5,6 +5,7 @@ Within-session consistency, not lifetime personality. Reads only the branch-0 da
 """
 from __future__ import annotations
 
+import re
 from typing import Mapping, Sequence
 
 import numpy as np
@@ -37,7 +38,7 @@ MEASURE_LABELS = {
     "rest_per_eu": "Resting proboscis extension before the odor (eye units)",
     "evoked_abd_change": "Abdomen speed change in the first 10 s of odor (deg/s)",
     "responded": "Responded to the odor (yes/no)",
-    "tuck_onset": "Abdomen tuck at odor onset (yes/no)",
+    "tuck_onset": "Proboscis tuck at odor onset (yes/no)",
 }
 
 
@@ -120,9 +121,17 @@ def mean_powered(df: pd.DataFrame, value: str) -> bool:
     return d["fly_id"].nunique() >= MIN_FLIES and len(d) >= MIN_TRIALS
 
 
+# Real trial-date ranges of the O data (O_trial_measures.parquet `date`); branch 0's cohort labels say only
+# "(Dec)" / "(Nov)", which is wrong for both cohorts, so O replaces the month tag with the range.
+COHORT_DATES = {"odor10sp": "24 Nov-8 Dec", "sensitivity": "9 Oct-12 Nov"}
+
+
 def cohort_label(cohort: str) -> str:
     c = cd.COHORTS[cohort]
-    return c.label if "glue" in c.label else f"{c.label} · {c.glue} glue"
+    lab = c.label
+    if cohort in COHORT_DATES:
+        lab = re.sub(r"\((Dec|Nov)\)", f"({COHORT_DATES[cohort]})", lab)
+    return lab if "glue" in lab else f"{lab} · {c.glue} glue"
 
 
 def is_contrast(set_name: str) -> bool:
