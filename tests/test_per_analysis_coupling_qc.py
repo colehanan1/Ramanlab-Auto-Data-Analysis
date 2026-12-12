@@ -317,10 +317,12 @@ def test_plot_qc_says_pre_and_post_exposure_for_sensitivity_and_marks_absent_odo
     tr = _plot_trials()
     qc.plot_qc(qc.qc_counts(tr), tmp_path / "qc.png", totals=qc.qc_totals(tr))
     titles = [ax._left_title.get_text() for ax in shown[0].axes]
-    assert titles == ["Unstarved · Sensitivity (Nov) · Pre-exposure", "Unstarved · Sensitivity (Nov) · Post-exposure",
-                      "IAA-Sensitivity starvation series (Oct) · Pre-exposure",
-                      "IAA-Sensitivity starvation series (Oct) · Post-exposure",
-                      "Starved · Odor10sP (Dec) · pre-test", "Starved · Odor10sP (Dec) · post-training test"]
+    assert titles == ["Unstarved · Sensitivity · Pre-exposure", "Unstarved · Sensitivity · Post-exposure",
+                      "IAA-Sensitivity starvation series · Pre-exposure",
+                      "IAA-Sensitivity starvation series · Post-exposure",
+                      "Starved · Odor10sP · pre-test", "Starved · Odor10sP · post-training test"]   # Fix1212: no month tag
+    legend = [t.get_text() for t in shown[0].legends[0].get_texts()]
+    assert legend[:3] == ["Unstarved · Sensitivity", "IAA-Sensitivity starvation series", "Starved · Odor10sP"]
     texts = [t.get_text() for ax in shown[0].axes for t in ax.texts]
     assert "no pre-test in this cohort" in texts and texts.count("no trials") == 7
 
