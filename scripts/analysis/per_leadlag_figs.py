@@ -77,6 +77,12 @@ def _ci_text(med, lo, hi, unit="ms") -> str:
 
 def _header(fig, title: str, subtitle: str, height: float) -> float:
     fst.figure_header(fig, title, subtitle)
+    # figure_header places the subtitle at a fixed 94.5 % of the height, which on a tall figure sits inside the axes
+    # area; pin it 0.45 in below the top edge instead (the title keeps matplotlib's 2 % margin, 0.45 in at most).
+    fig.texts[-1].set_y(1.0 - 0.45 / height)
+    if fig._suptitle is not None:
+        fig._suptitle.set_y(1.0 - 0.1 / height)
+        fig._suptitle.set_va("top")
     return 1.0 - 1.45 / height                               # top of the axes area (fraction)
 
 
@@ -453,13 +459,15 @@ def fig_xcorr(inputs: dict) -> plt.Figure:
                 a1.plot([p["ci_lo_ms"], p["ci_hi_ms"]], [0.04, 0.04], transform=a1.get_xaxis_transform(), color=col, lw=2.4)
                 a1.plot(p["lag_ms"], 0.04, marker="^", ms=8, color=col, transform=a1.get_xaxis_transform())
                 a1.text(0.03, 0.97, f"peak {_ci_text(p['lag_ms'], p['ci_lo_ms'], p['ci_hi_ms'])}\n{p['verdict']}",
-                        transform=a1.transAxes, ha="left", va="top", fontsize=FS, color=fst.TEXT)
+                        transform=a1.transAxes, ha="left", va="top", fontsize=FS, color=fst.TEXT,
+                        bbox=dict(fc="white", ec="none", alpha=0.85, pad=1.5))
             cl = clusters[(clusters["segment"] == "span") & (clusters["set"] == s) & (clusters["p_holm"] < 0.05)]
             for r in cl.itertuples(index=False):
                 a1.plot([r.start_ms - 12.5, r.stop_ms + 12.5], [0.11, 0.11], transform=a1.get_xaxis_transform(), color=col,
                         lw=5, solid_capstyle="butt")
                 a1.text(0.5 * (r.start_ms + r.stop_ms), 0.14, f"p (Holm) {r.p_holm:.2g}", transform=a1.get_xaxis_transform(),
-                        ha="center", va="bottom", fontsize=FS, color=fst.TEXT)
+                        ha="center", va="bottom", fontsize=FS, color=fst.TEXT,
+                        bbox=dict(fc="white", ec="none", alpha=0.85, pad=1.5))
             if not len(cl):
                 a1.text(0.97, 0.03, "no cluster p (Holm) < 0.05", transform=a1.transAxes, ha="right", va="bottom",
                         fontsize=FS, color=fst.TEXT2)
@@ -614,7 +622,9 @@ def fig_vs_c3_g2(inputs: dict) -> plt.Figure:
     key.axis("off")
     key.legend(handles=[Line2D([], [], marker="o", ls="", mfc="white", color=fst.TEXT2, label="C3 (curl onsets)"),
                         Line2D([], [], marker="s", ls="", mfc="white", color=fst.TEXT, label="M detector onsets"),
-                        Line2D([], [], marker="o", ls="", color=fst.TEXT, label="M refined onsets (+ 95 % CI)")],
+                        Line2D([], [], marker="o", ls="", color=fst.TEXT, label="M refined onsets (+ 95 % CI)"),
+                        Patch(color=fst.NULL, alpha=0.18, label=BAND_LABEL),
+                        Line2D([], [], ls="", label="no marker = underpowered or\nnot estimable (< 8 flies, < 20 events)")],
                loc="center", frameon=False, fontsize=FS)
     ax_r = {}
     for row, (title, ylab) in enumerate((("(b) raw correlogram", "correlation r (raw speeds)"),

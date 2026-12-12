@@ -89,6 +89,20 @@ def _check_rules(fig):
             assert ax.get_ylabel().strip()
 
 
+@pytest.mark.parametrize("height", [6.0, 14.0, 26.0])
+def test_header_subtitle_sits_above_the_axes_on_tall_figures(height):
+    fig = plt.figure(figsize=(12, height))
+    top = figs._header(fig, "Title", "n = 1 flies " + "word " * 60, height)
+    sub = fig.texts[-1]
+    assert sub.get_position()[1] * height > top * height + 0.3       # subtitle starts above the axes area
+    ax = fig.add_axes([0.1, 0.1, 0.8, top - 0.1 - 0.02 / height])
+    ax.set_title("panel title", pad=8)
+    fig.canvas.draw()
+    rend = fig.canvas.get_renderer()
+    assert ax.title.get_window_extent(rend).y1 < sub.get_window_extent(rend).y0
+    plt.close(fig)
+
+
 @pytest.mark.parametrize("fig_id", list(figs.FIGURES))
 def test_every_figure_follows_the_rules(analyzed, fig_id):
     fig = figs.make(fig_id, pl.plot_inputs(pl.paths(analyzed), [fig_id]))
@@ -198,4 +212,11 @@ def test_m1_key_sits_below_the_panels_and_the_subtitle_names_pool_and_window(tmp
     head = " ".join(" ".join(t.get_text() for t in fig.texts).split())
     assert "Odor10sP T + C testing and Sensitivity pre- and post-exposure trials" in head
     assert "B: −10..+10 s" in head
+    plt.close(fig)
+
+
+def test_m6_key_explains_the_band_and_missing_markers(analyzed):
+    fig = figs.make("M6", pl.plot_inputs(pl.paths(analyzed), ["M6"]))
+    text = _text(fig)
+    assert "simultaneous within resolution" in text and "no marker = underpowered" in text
     plt.close(fig)
