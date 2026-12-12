@@ -538,3 +538,15 @@ def test_n6_tuck_note_is_not_struck_through_by_the_zero_line():
         assert "tuck detector validated on Odor10sP only" in _texts(fig)
         assert _struck_through(fig) == []
         plt.close(fig)
+
+
+def test_n_starved_label_carries_no_month():
+    """Critic review round 1: coupling_data labels the starved cohort 'Odor10sP (Dec)', but those flies were
+    tested 2026-11-24 to 12-08 (16 flies in Nov), so N's panel and row labels must not state a month."""
+    import re
+    from per_analysis import coupling_data as cd
+    lab = cli.STARVED_LABEL
+    assert lab == "Starved · Odor10sP" and not re.search(r"\b(Nov|Dec)\b", lab)
+    assert lab in cd.COHORTS["odor10sp"].label
+    for name in cli.sp.SET_NAMES:
+        assert not re.search(r"\b(Nov|Dec)\b", cli.set_label(name)), name

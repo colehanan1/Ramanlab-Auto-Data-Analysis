@@ -35,6 +35,8 @@ from per_analysis import fly_stats  # noqa: E402
 from per_analysis import state_predict as sp  # noqa: E402
 
 DATA_DEFAULT = cd.DATA_DIR
+# coupling_data labels this cohort "(Dec)", but its flies were tested 2026-11-24 to 12-08; N states no month.
+STARVED_LABEL = cd.COHORTS["odor10sp"].label.replace(" (Dec)", "")
 OUT_DEFAULT = cd.DATA_DIR.parent / "N_state_prediction"
 CSV_NAMES = ("N_counts.csv", "N_feature_missing.csv", "N_model_metrics.csv", "N_primary.csv", "N_delta_auc.csv",
              "N_delta_auc_by_odor.csv", "N_peak_r2.csv", "N_calibration.csv", "N_coefficients.csv",
@@ -69,11 +71,11 @@ def set_label(name: str) -> str:
     if name not in sp.SET_NAMES:
         raise ValueError(f"unknown analysis set {name!r}; expected one of {sp.SET_NAMES}")
     if name.startswith("both_"):
-        return f"{cd.COHORTS['odor10sp'].label} test + {cd.SENSITIVITY_SET_LABELS[name[5:]]}"
+        return f"{STARVED_LABEL} test + {cd.SENSITIVITY_SET_LABELS[name[5:]]}"
     if name == "starved":
-        return cd.COHORTS["odor10sp"].label + " test, shared odors"
+        return STARVED_LABEL + " test, shared odors"
     if name == "starved_control":
-        return cd.COHORTS["odor10sp"].label + " test, shared odors, control flies only"
+        return STARVED_LABEL + " test, shared odors, control flies only"
     if name.startswith("unstarved_"):
         return cd.SENSITIVITY_SET_LABELS[name[10:]] + ", shared odors"
     return cd.COHORTS["3oct_july"].label
@@ -288,7 +290,7 @@ def cmd_analyze(a) -> None:
             continue
         oofs.append(oof.assign(row_id=r["row_id"]))
         panels = [("All trials", np.ones(len(oof), bool)),
-                  (cd.COHORTS["odor10sp"].label, (oof["cohort"] == "odor10sp").to_numpy()),
+                  (STARVED_LABEL, (oof["cohort"] == "odor10sp").to_numpy()),
                   (cd.SENSITIVITY_SET_LABELS[w], cd.sensitivity_set_mask(oof, w).to_numpy())]
         for panel, m in panels:
             o = oof[m]
@@ -352,7 +354,7 @@ def cmd_analyze(a) -> None:
     _write(G, out / "N_within_between_gee.csv", cols)
 
     # 9. response by decile of the abdomen moving fraction
-    panels = [(cd.COHORTS["odor10sp"].label + ", test after training",
+    panels = [(STARVED_LABEL + ", test after training",
                df["cohort"].eq("odor10sp") & df["phase"].eq("testing"))]
     for w in cd.SENSITIVITY_SETS:
         panels.append((cd.SENSITIVITY_SET_LABELS[w], cd.sensitivity_set_mask(df, w)))
@@ -524,7 +526,7 @@ def _no_rows(ax):
 # ----------------------------------------------------------------------------------------------------- N1
 def fig_n1(dec, *, threshold):
     ink = fig_style
-    panels = [(cd.COHORTS["odor10sp"].label + ", test after training", ink.GROUP["odor10sp"])]
+    panels = [(STARVED_LABEL + ", test after training", ink.GROUP["odor10sp"])]
     panels += [(cd.SENSITIVITY_SET_LABELS[w], ink.GROUP["sensitivity"]) for w in cd.SENSITIVITY_SETS]
     if cd.COHORTS["3oct_july"].label in set(dec.get("panel", [])):
         panels.append((cd.COHORTS["3oct_july"].label, ink.GROUP["3oct_july"]))
@@ -799,7 +801,7 @@ def fig_n3(cal, *, threshold):
     gs = fig.add_gridspec(3, 3, left=0.07, right=0.99, top=fig._n_margins[0] - 0.045, bottom=fig._n_margins[1] + 0.03,
                           hspace=0.95, wspace=0.28)
     for i, w in enumerate(cd.SENSITIVITY_SETS):
-        cols = ["All trials", cd.COHORTS["odor10sp"].label, cd.SENSITIVITY_SET_LABELS[w]]
+        cols = ["All trials", STARVED_LABEL, cd.SENSITIVITY_SET_LABELS[w]]
         row = _tab(cal, "row_id", f"primary_{w}")
         for j, c in enumerate(cols):
             ax = fig.add_subplot(gs[i, j])
