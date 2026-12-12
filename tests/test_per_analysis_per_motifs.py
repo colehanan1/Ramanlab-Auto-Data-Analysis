@@ -509,16 +509,116 @@ def test_p6_acceptance_label_sits_in_white_space(inputs):                  # r3 
     assert bb.y0 >= y_line or bb.y1 <= y_line, "label straddles the acceptance line"
 
 
-def test_p8_date_confound_caption_states_the_real_dates(inputs):           # Critic review round 1, item 1
-    txt = _texts(cli.FIGURES["P8_usage_contrasts.png"](_without_3oct(inputs)))
-    assert "all starved flies Dec" not in txt and "all unstarved Nov" not in txt
-    assert "Odor10sP 24 Nov" in txt and "8 Dec" in txt and "Sensitivity 9 Oct" in txt and "12 Nov" in txt
+# --- fix 2026-12-12 r1, motifs items 2 and 3: every test date and day-window count comes from the data ------
+# The fixture dates and day-window counts are deliberately far from the real ones (Odor10sP 2026-11-24 to
+# 2026-12-08, Sensitivity 2026-10-09 to 2026-11-12, 206 of 247 flies), so a typed-in caption cannot pass.
+_FAKE_DATES = {"odor10sp": ("2025-03-03", "2025-04-07"), "sensitivity": ("2025-01-15", "2025-02-20"),
+               "3oct_july": ("2024-07-01", "2024-07-09")}
+_FAKE_WINDOW = pd.DataFrame({
+    "cohort": ["odor10sp", "sensitivity", "sensitivity"],
+    "dataset": ["IAA-Odor10sP-Training-24-1", "IAA-Sensitivity-1-1", "Hex-Sensitivity-1-0.1"],
+    "n_flies_all": [10, 30, 13], "n_flies_in_window": [10, 21, 12], "n_removed": [0, 9, 1],
+    "pct_removed": [0.0, 30.0, 7.69], "over_30pct": [False, False, False]})
+_REAL_TEXT = ("24 Nov", "8 Dec", "9 Oct", "12 Nov", "2026-11-24", "2026-12-08", "2026-10-09", "2026-11-12",
+              "206 of 247", "Oct-Dec", "Oct–Dec", "(Dec)", "(Nov)", "overlap only in November")
+_MONTH_TAG = r"\((Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\)"
 
 
-def test_p9_date_confound_caption_states_the_real_dates(inputs):           # Critic review round 2, item 2
-    txt = _texts(cli.FIGURES["P9_contrast_by_odor.png"](_without_3oct(inputs)))
-    assert "all starved flies Dec" not in txt
-    assert "Odor10sP 24 Nov" in txt and "8 Dec" in txt and "Sensitivity 9 Oct" in txt and "12 Nov" in txt
+def _redate(inp, *, shared_day=False, window=True):
+    """``inp`` with one fixture test date per fly, spread evenly from the first to the last date of _FAKE_DATES."""
+    out = dict(inp)
+    t = inp["trials"].copy()
+    for c, (a, b) in _FAKE_DATES.items():
+        m = t["cohort"] == c
+        flies = sorted(t.loc[m, "fly_id"].unique())
+        days = pd.date_range(a, b, periods=len(flies)).strftime("%Y-%m-%d")
+        t.loc[m, "date"] = t.loc[m, "fly_id"].map(dict(zip(flies, days)))
+    if shared_day:                                                  # one Sensitivity fly on the first Odor10sP day
+        fly = sorted(t.loc[t["cohort"] == "sensitivity", "fly_id"].unique())[-1]
+        t.loc[t["fly_id"] == fly, "date"] = _FAKE_DATES["odor10sp"][0]
+    out["trials"] = t
+    out["day_window"] = _FAKE_WINDOW.copy() if window else None
+    return out
+
+
+def _months_text(t, cohort):
+    """'8 flies in Mar, 2 in Apr': flies counted by their first test date, re-derived here, not by the code."""
+    first = pd.to_datetime(t[t["cohort"] == cohort].groupby("fly_id")["date"].min())
+    vc = first.dt.to_period("M").value_counts().sort_index()
+    parts = [f"{int(n)} in {p.strftime('%b')}" for p, n in vc.items()]
+    return parts[0].replace(" in ", " flies in ", 1) + "".join(", " + p for p in parts[1:])
+
+
+@pytest.mark.parametrize("name", ["P8_usage_contrasts.png", "P9_contrast_by_odor.png"])
+@pytest.mark.parametrize("july", [False, True])
+def test_date_confound_caption_follows_the_trial_table(inputs, name, july):
+    inp = _redate(inputs if july else _without_3oct(inputs))
+    t = inp["trials"]
+    txt = _texts(cli.FIGURES[name](inp))
+    for c, who, tag in (("odor10sp", "starved", "Odor10sP"), ("sensitivity", "unstarved", "Sensitivity")):
+        want = f"{who} flies are {tag}, tested {cd.date_range_text(t, c)} ({_months_text(t, c)})"
+        assert want in txt, (name, want)
+    assert "2025-03-03 to 2025-04-07" in txt and "2025-01-15 to 2025-02-20" in txt   # the fixture, not the code
+    assert "no test day is shared" in txt
+    assert "Sensitivity keeps the day window, 33 of 43 flies" in txt            # 21 + 12 of 30 + 13
+    for s in _REAL_TEXT:
+        assert s not in txt, (name, s)
+
+
+def test_date_confound_caption_counts_shared_days_and_never_invents_a_day_window(inputs):
+    inp = _redate(_without_3oct(inputs), shared_day=True, window=False)
+    txt = _texts(cli.FIGURES["P8_usage_contrasts.png"](inp))
+    assert "they share 1 test day" in txt and "no test day is shared" not in txt
+    assert f"tested {cd.date_range_text(inp['trials'], 'sensitivity')}" in txt
+    assert "keeps the day window" not in txt and " of 43 flies" not in txt
+
+
+def test_p1_and_july_captions_date_the_flies_from_the_data(inputs):
+    inp = _redate(inputs)
+    t = inp["trials"]
+    fit = t[t["fit"].astype(bool)]
+    p1 = _texts(cli.FIGURES["P1_umap_motifs.png"](inp))
+    assert (f"from the Odor10sP ({cd.date_range_text(fit, 'odor10sp')}) and Sensitivity "
+            f"({cd.date_range_text(fit, 'sensitivity')}) flies") in p1
+    p5 = _texts(cli.FIGURES["P5_primary_onset_vs_before.png"](inp))
+    assert (f"3Oct July is shown beside the Odor10sP and Sensitivity flies: 3Oct July tested "
+            f"{cd.date_range_text(t, '3oct_july')}, old glue; the others tested 2025-01-15 to 2025-04-07, new glue") in p5
+    for txt in (p1, p5):
+        for s in _REAL_TEXT:
+            assert s not in txt, s
+
+
+def test_load_plot_inputs_reads_the_layer_day_window(full_run, tmp_path):
+    root, _ = full_run
+    assert cli.load_plot_inputs(root / "out", root / "data")["day_window"] is None   # no file: nothing invented
+    data = tmp_path / "data"
+    data.mkdir()
+    for n in ("P_trials.parquet", "P_labels.npz", "P_ref.npz"):
+        (data / n).symlink_to(root / "data" / n)
+    _FAKE_WINDOW.to_csv(data / "coupling_day_window.csv", index=False)
+    dw = cli.load_plot_inputs(root / "out", data)["day_window"]
+    assert dw[["cohort", "n_flies_all", "n_flies_in_window"]].equals(
+        _FAKE_WINDOW[["cohort", "n_flies_all", "n_flies_in_window"]])
+
+
+def test_p_tables_and_captions_carry_no_month_tag(full_run, inputs):
+    import re
+    root, _ = full_run
+    labels = {c.label for c in cd.COHORTS.values()} | set(cd.SENSITIVITY_SET_LABELS.values())
+    assert not any(re.search(_MONTH_TAG, s) for s in labels)
+    seen = 0
+    for p in sorted((root / "out").glob("P_*.csv")):
+        df = pd.read_csv(p, dtype=str)
+        for col in df.columns:                                      # side_a / side_b of the contrasts too
+            hit = df[col].dropna().map(lambda s: bool(re.search(_MONTH_TAG, s)))
+            assert not hit.any(), (p.name, col, df[col][hit.reindex(df.index, fill_value=False)].iloc[0])
+        if "state" in df:
+            vals = set(df["state"].dropna())
+            assert vals <= labels, (p.name, vals - labels)
+            seen += 1
+    assert seen == 6                                                # onset x2, by-window, over-time, transitions x2
+    for name, fn in cli.FIGURES.items():
+        assert not re.search(_MONTH_TAG, _texts(fn(inputs))), name
 
 
 def test_p6_explains_heldout_failure_refit_counts_and_scan_colour(inputs):  # Critic review round 2, item 4

@@ -753,9 +753,6 @@ CAP_PRE = ("Sensitivity three ways (pre = naive pre-test only; post = post-expos
 CAP_CONTRAST = ("Sensitivity three ways (pre: starved, after training vs unstarved, naive; post: post-exposure test; "
                 "pooled: both phases of the same flies, so its rows repeat flies of the other two Sensitivity panels).")
 CAP_BEFORE = "Odor10sP's 3 s before odor come after training (no pre-test)."
-CAP_JULY = "3Oct July is shown beside the Oct–Dec flies: July, old glue vs Oct–Dec, new glue."
-CAP_DATES = ("Date confound: starved flies are Odor10sP 24 Nov to 8 Dec; unstarved flies are Sensitivity 9 Oct to 12 Nov "
-             "(the two overlap only in November); Sensitivity keeps the day window, 206 of 247 flies.")
 CAP_SHADE = "Shaded = odor on; the Sensitivity odor continues to 30 s, the Odor10sP odor ends at 10 s."
 CAP_UNDER = "Underpowered = fewer than 8 flies or 20 trials: drawn grey, not tested."
 _RC = {"font.size": 10, "axes.titlesize": 10, "axes.labelsize": 10, "xtick.labelsize": 9, "ytick.labelsize": 9,
@@ -770,6 +767,67 @@ def _has_july(inp) -> bool:
 
 def _caps(*parts) -> str:
     return " ".join(p for p in parts if p)
+
+
+# --- test dates: always from the data (fix 2026-12-12 r1), never typed into a caption ----------------------
+_COHORT_TAG = {"odor10sp": "Odor10sP", "sensitivity": "Sensitivity", "3oct_july": "3Oct July"}
+_SIDES = (("odor10sp", "starved"), ("sensitivity", "unstarved"))
+
+
+def _test_days(trials: pd.DataFrame, cohort: str) -> set:
+    d = trials.loc[trials["cohort"] == cohort, "date"]
+    return set(pd.to_datetime(d, format="ISO8601").dt.strftime("%Y-%m-%d"))
+
+
+def _fly_months(trials: pd.DataFrame, cohort: str) -> str:
+    """``"16 flies in Nov, 30 in Dec"``: each fly counted once, by its first test date."""
+    first = trials.loc[trials["cohort"] == cohort].groupby("fly_id")["date"].min()
+    per = pd.to_datetime(first, format="ISO8601").dt.to_period("M").value_counts().sort_index()
+    return ", ".join(f"{int(n)} {'flies ' if i == 0 else ''}in {p.strftime('%b')}" for i, (p, n) in enumerate(per.items()))
+
+
+def _cap_dates(inp) -> str:
+    """The date-confound caption, every number from the data.
+
+    Test dates and flies per month come from the plotted trials (``cd.date_range_text``), shared test days from
+    their dates, and the Sensitivity day-window count from the layer's ``coupling_day_window.csv``
+    (``inp["day_window"]``); without that table the count is left out, never typed in.  Empty when either side
+    of the starved-vs-unstarved comparison is absent.
+    """
+    t = inp["trials"]
+    if not all((t["cohort"] == c).any() for c, _ in _SIDES):
+        return ""
+    sides = "; ".join(f"{who} flies are {_COHORT_TAG[c]}, tested {cd.date_range_text(t, c)} ({_fly_months(t, c)})"
+                      for c, who in _SIDES)
+    k = len(_test_days(t, "odor10sp") & _test_days(t, "sensitivity"))
+    shared = "no test day is shared" if k == 0 else f"they share {k} test day{'s' if k > 1 else ''}"
+    out = f"Date confound: {sides}; {shared}."
+    dw = inp.get("day_window")
+    if dw is not None:
+        s = dw[dw["cohort"] == "sensitivity"]
+        if len(s):
+            out += (f" Sensitivity keeps the day window, {int(s['n_flies_in_window'].sum())} of "
+                    f"{int(s['n_flies_all'].sum())} flies.")
+    return out
+
+
+def _cap_july(inp) -> str:
+    """3Oct July beside the new-glue flies, with each side's test dates from the plotted trials."""
+    t = inp["trials"]
+    new = [c for c, _ in _SIDES if (t["cohort"] == c).any()]
+    txt = (f"3Oct July is shown beside the {' and '.join(_COHORT_TAG[c] for c in new) or 'other'} flies: "
+           f"3Oct July tested {cd.date_range_text(t, '3oct_july')}, old glue")
+    if new:
+        rng = [cd.test_date_range(t, c) for c in new]
+        txt += f"; the others tested {min(a for a, _ in rng)} to {max(b for _, b in rng)}, new glue"
+    return txt + "."
+
+
+def _fit_flies_text(trials: pd.DataFrame) -> str:
+    """``"Odor10sP (<first> to <last>) and Sensitivity (<first> to <last>)"`` over the fit trials."""
+    fit = trials[trials["fit"].astype(bool)] if "fit" in trials else trials
+    return " and ".join(f"{_COHORT_TAG.get(c, c)} ({cd.date_range_text(fit, c)})"
+                        for c in FIT_COHORTS if (fit["cohort"] == c).any())
 
 
 def _group_color(state: str) -> str:
@@ -791,13 +849,16 @@ def _set_of(label: str):
 
 
 def load_plot_inputs(out_dir: Path, data_dir: Path) -> dict:
-    """Every P CSV keyed by its stem, plus ``trials``, ``labels`` and ``ref`` (embedding, cluster)."""
+    """Every P CSV keyed by its stem, plus ``trials``, ``labels``, ``ref`` (embedding, cluster) and ``day_window``
+    (the layer's ``coupling_day_window.csv``, read only; None when the data dir has none)."""
     out_dir, data_dir = Path(out_dir), Path(data_dir)
     inp: dict = {}
     for name in CSV_NAMES:
         p = out_dir / name
         if p.exists():
             inp[Path(name).stem] = pd.read_csv(p)
+    dw = data_dir / "coupling_day_window.csv"
+    inp["day_window"] = pd.read_csv(dw) if dw.exists() else None
     inp["trials"] = pd.read_parquet(data_dir / "P_trials.parquet").reset_index(drop=True)
     with np.load(data_dir / "P_labels.npz", allow_pickle=False) as z:
         inp["labels"] = z["labels"]
@@ -909,7 +970,7 @@ def fig_p1(inp):
     sc = inp["P_scan"].iloc[0]
     n_txt = fig_style.n_text(int(sc["n_trials"]), int(sc["n_flies"]))
     fig = _fig(11.5, 8.6, f"Without labels, the frames fall into {K} recurring proboscis + abdomen patterns ({S} stable)",
-               f"UMAP of {len(emb)} frames drawn fly-balanced from the Oct-Dec flies (Odor10sP + Sensitivity); {n_txt}. "
+               f"UMAP of {len(emb)} frames drawn fly-balanced from the {_fit_flies_text(inp['trials'])} flies; {n_txt}. "
                "Outline = the 80 % of a motif's points nearest its median point; dashed grey = unstable "
                "(bootstrap Jaccard < 0.75). Density is log-scaled.",
                "Axes are arbitrary UMAP units; motif numbers match P_motifs.csv.")
@@ -1215,7 +1276,7 @@ def fig_p5(inp):
                "Change in the share of valid frames in the motif, first 3 s of odor minus the 3 s before (pooled trials); bars = 95 % hierarchical bootstrap "
                f"over flies; p = fly-level sign flip. Holm within two families: starved (Odor10sP, {S} rows) and unstarved (the three Sensitivity sets, 3 × {S} rows, one Holm)"
                + ("; 3Oct July exploratory" if july_on else "") + ". n of the test (trials with valid frames in both windows) in each panel title.",
-               _caps(CAP_PRE, CAP_BEFORE, CAP_JULY if july_on else "", CAP_UNDER), top=0.86, bottom=0.07)
+               _caps(CAP_PRE, CAP_BEFORE, _cap_july(inp) if july_on else "", CAP_UNDER), top=0.86, bottom=0.07)
     gs = fig.add_gridspec(len(sl), 1, height_ratios=hr, left=0.27, right=0.66, top=fig._p_top, bottom=fig._p_bottom + 0.04,
                           hspace=0.75)
     xlim = _xlim_from([prim], pad_right=0.0)
@@ -1451,7 +1512,7 @@ def fig_p7(inp):
                "fly-level permutation of the total-variation distance, Holm within family (Sensitivity sets in one). "
                f"odor − before: one colour scale for every row, capped at ±{lim:.2f} ({P7_CAP_PCT:g}th percentile of |odor − before| "
                f"over all cells; cells beyond take the end colour). n per row title; {_n(inp['trials'])} in P.",
-               _caps(CAP_PRE, CAP_BEFORE, CAP_JULY if july_on else "", "Motif numbers match P_motifs.csv."), top=0.88, bottom=0.07)
+               _caps(CAP_PRE, CAP_BEFORE, _cap_july(inp) if july_on else "", "Motif numbers match P_motifs.csv."), top=0.88, bottom=0.07)
     gs = fig.add_gridspec(len(sl), 5, width_ratios=[10, 10, 10, 0.6, 0.6], left=0.06, right=0.97, top=fig._p_top - 0.03,
                           bottom=fig._p_bottom + 0.03, hspace=0.95, wspace=0.35)
     cols = (("before", "P(next motif), before odor"), ("odor", "P(next motif), from odor onset"),
@@ -1610,8 +1671,8 @@ def fig_p8(inp):
                "Difference in the share of frames per motif between the two sides: mean of the per-odor differences over the shared "
                "odors, first 10 s of odor; bars = 95 % bootstrap over flies; p = fly-level permutation"
                + (" (3Oct July trained vs control: batch-level)" if batch else "") + "; " + _contrast_holm(con) + ".",
-               _caps(CAP_CONTRAST, CAP_N_CONTRAST, CAP_UNDER, CAP_DATES,
-                     (CAP_JULY + " 3Oct July trained vs control is a " + motif_usage.BATCH_NOTE
+               _caps(CAP_CONTRAST, CAP_N_CONTRAST, CAP_UNDER, _cap_dates(inp),
+                     (_cap_july(inp) + " 3Oct July trained vs control is a " + motif_usage.BATCH_NOTE
                       + ", with its minimum detectable difference (MDD) in the panel title.") if july_rows else ""),
                top=0.88, bottom=0.12)
     gs = fig.add_gridspec(len(rows), 4, left=0.10, right=0.995, top=fig._p_top - 0.03, bottom=fig._p_bottom + 0.05,
@@ -1664,9 +1725,9 @@ def fig_p9(inp):
                "Unstarved − starved difference in the share of frames per motif, one panel per shared odor; windows: "
                f"{wl['before']}, {wl['onset_0_3']} and their shift; bars = 95 % bootstrap over flies; p = fly-level permutation; "
                + _contrast_holm(con) + ".",
-               _caps(CAP_CONTRAST, CAP_N_CONTRAST, CAP_UNDER, CAP_DATES, "Trained vs control by odor is in P_usage_contrasts.csv only"
+               _caps(CAP_CONTRAST, CAP_N_CONTRAST, CAP_UNDER, _cap_dates(inp), "Trained vs control by odor is in P_usage_contrasts.csv only"
                      + ("; its 3Oct rows are a " + motif_usage.BATCH_NOTE + "." if july_on else "."),
-                     CAP_JULY if july_on else "",
+                     _cap_july(inp) if july_on else "",
                      "3Oct July flies appear against the same three Sensitivity sets." if july_on else ""), top=0.9, bottom=0.1)
     gs = fig.add_gridspec(nrow, nc, left=0.185, right=0.99, top=fig._p_top - 0.02, bottom=fig._p_bottom + 0.04,
                           hspace=0.95, wspace=0.08)
@@ -1708,7 +1769,7 @@ def fig_p10(inp):
                "Change in the share of frames per stable motif, first 3 s of odor minus 3 s before, per odor; bars = 95 % bootstrap over flies; fly-level sign flip per row. "
                "Holm within each family, not across the table (" + fams + "; the three Sensitivity sets share one family). "
                "Filled + number = Holm p < 0.05; open = not significant after Holm; grey open = underpowered. No interaction test (primary test: P5).",
-               _caps(CAP_PRE, CAP_BEFORE, CAP_JULY if _has_july(inp) else "", CAP_UNDER,
+               _caps(CAP_PRE, CAP_BEFORE, _cap_july(inp) if _has_july(inp) else "", CAP_UNDER,
                      "Legend n = whole state, all odors; per-odor n in P_onset_vs_before_by_odor.csv."), top=0.86, bottom=0.14)
     axes = fig.subplots(nor, nc, sharex=True, sharey=True, squeeze=False,
                         gridspec_kw=dict(top=fig._p_top, bottom=fig._p_bottom + 0.06, wspace=0.08, hspace=0.5,
