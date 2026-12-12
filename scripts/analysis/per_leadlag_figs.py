@@ -156,9 +156,11 @@ def fig_sim_recovery(inputs: dict) -> plt.Figure:
     noise = gate.get("noise", {})
     top = _header(fig, f"Simulation gate {'PASSED' if passed else 'FAILED'}: does the analysis recover a known shift?",
                   f"Real abdomen traces shifted by known amounts; PER copy synthetic. Pool: {gate.get('n_pool_flies', '?')} flies, "
-                  f"{gate.get('n_pool_trials', '?')} trials; {gate.get('n_reps', '?')} replicates per shift. Noise AR(1) φ = "
-                  f"{noise.get('phi', float('nan')):.2f}, σ = {noise.get('sigma', float('nan')):.3f}; scale "
-                  f"{gate.get('scale_eu_per_deg', float('nan')):.3g} eye widths per deg. Gate: |bias| ≤ "
+                  f"{gate.get('n_pool_trials', '?')} trials; {gate.get('n_reps', '?')} replicates per shift, each drawing "
+                  f"{gate.get('n_flies_rep', '?')} flies (≤ {gate.get('max_trials_per_fly', '?')} trials each). Noise AR(1) "
+                  f"φ = {noise.get('phi', float('nan')):.2f}, σ = {noise.get('sigma', float('nan')):.3f}; scale "
+                  f"{gate.get('scale_eu_per_deg', float('nan')):.3g} eye widths per deg. B: both speeds = |d/dt| of the "
+                  f"0.1 s median (one filter on PER and abdomen). Gate: |bias| ≤ "
                   f"{gate.get('max_bias_frames', sim.MAX_BIAS_FRAMES)} frame at every shift and pooled coverage ≥ "
                   f"{gate.get('min_coverage', sim.MIN_COVERAGE):.0%}.", 6.6)
     gs = GridSpec(1, 4, figure=fig, top=top - 0.02, bottom=0.2, left=0.05, right=0.99, wspace=0.28)
@@ -188,12 +190,12 @@ def fig_sim_recovery(inputs: dict) -> plt.Figure:
         cov_ax.plot(g["true_lag_frames"], g["coverage"], marker=markers[k], color=col, mec=fst.TEXT, ms=6, lw=1.2)
     cov_ax.axhline(sim.MIN_COVERAGE, color=fst.TEXT, lw=1.0, ls="--")
     cov_ax.axhline(0.95, color=fst.TEXT2, lw=1.0, ls=":")
-    cov_ax.text(-lim + 0.1, sim.MIN_COVERAGE, "gate 0.90", fontsize=FS, va="top", color=fst.TEXT)
-    cov_ax.text(-lim + 0.1, 0.95, "nominal 0.95", fontsize=FS, va="bottom", color=fst.TEXT2)
     cov_ax.set_xlim(-lim, lim)
     cov_ax.set_ylim(0.0, 1.05)
+    refs = [Line2D([], [], color=fst.TEXT, lw=1.0, ls="--", label=f"gate {sim.MIN_COVERAGE:.2f} (dashed)"),
+            Line2D([], [], color=fst.TEXT2, lw=1.0, ls=":", label="nominal 0.95 (dotted)")]
     cov_ax.legend(handles=[Line2D([], [], marker=markers[k], color=fst.CATEGORICAL[:fst.ALL_PAIRS_SLOTS][k], mec=fst.TEXT,
-                                  label=STAT_TITLE[st]) for k, st in enumerate(sim.GATED)],
+                                  label=STAT_TITLE[st]) for k, st in enumerate(sim.GATED)] + refs,
                   loc="lower left", frameon=False, fontsize=FS)
     cov_ax.set_title("95 % CI coverage of the true shift", fontsize=10)
     cov_ax.set_xlabel("true shift (frames, abdomen − PER)", fontsize=10)

@@ -28,7 +28,8 @@ def _fake_gate(root, passed=True):
     out = root / "M_lead_lag"
     tab.to_csv(out / "M_sim_recovery.csv", index=False)
     gate.update(n_reps=5, shifts=list(sim.SHIFTS), noise={"phi": 0.5, "sigma": 0.01},
-                scale_eu_per_deg=0.03, n_pool_flies=40, n_pool_trials=160, commit="test")
+                scale_eu_per_deg=0.03, n_pool_flies=40, n_pool_trials=160, commit="test",
+                replicate_version=sim.REPLICATE_VERSION, n_flies_rep=20, max_trials_per_fly=sim.MAX_TRIALS_PER_FLY)
     gate["pass"] = bool(passed)
     (out / "M_sim_gate.json").write_text(json.dumps(gate))
 
@@ -80,6 +81,21 @@ def _check_rules(fig):
 def test_every_figure_follows_the_rules(analyzed, fig_id):
     fig = figs.make(fig_id, pl.plot_inputs(pl.paths(analyzed), [fig_id]))
     _check_rules(fig)
+    plt.close(fig)
+
+
+def test_m1_keeps_reference_labels_off_the_data_and_names_sample_and_filter(tmp_path):
+    """§18: the coverage panel's reference lines are named in its legend, not as text over the markers; the
+    subtitle gives each replicate's sample and estimator B's one speed filter (Task 10)."""
+    (tmp_path / "M_lead_lag").mkdir()
+    _fake_gate(tmp_path)
+    fig = figs.make("M1", pl.plot_inputs(pl.paths(tmp_path), ["M1"]))
+    cov = next(ax for ax in fig.axes if "coverage" in ax.get_title())
+    assert not [t for t in cov.texts if t.get_visible() and t.get_text().strip()]
+    labels = " | ".join(t.get_text() for t in cov.get_legend().get_texts())
+    assert "gate 0.90" in labels and "nominal 0.95" in labels
+    head = " ".join(" ".join(t.get_text() for t in fig.texts).split())
+    assert "20 flies" in head and "9 trials" in head and "0.1 s median" in head
     plt.close(fig)
 
 
