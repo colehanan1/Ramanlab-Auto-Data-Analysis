@@ -1279,9 +1279,10 @@ def fig_p6(inp):
                "Each panel is one check; stable = median bootstrap Jaccard ≥ 0.75. Refits resample flies (hierarchical); the shuffle control cuts every "
                "trace into 250 ms chunks and shuffles them. "
                f"Evaluated on {fig_style.n_text(int(st['n_trials']), int(st['n_flies']))}; per-panel n in the axis labels and CSVs.",
-               "Held-out flies: 20 % of the fitted flies kept out of the 80 % refit. Planted-motif test: synthetic data with known motifs; acceptance ARI ≥ 0.8.",
-               top=0.85, bottom=0.09)
-    gs = fig.add_gridspec(2, 3, top=fig._p_top, bottom=fig._p_bottom, left=0.07, right=0.95, hspace=0.45, wspace=0.28)
+               "Held-out flies: 20 % of the fitted flies kept out of the 80 % refit. Planted-motif test: synthetic data with known motifs; "
+               "acceptance ARI ≥ 0.8 applies to the planted variant only; the chunk-shuffled variant is a control for temporal structure, read by its run length.",
+               top=0.85, bottom=0.125)
+    gs = fig.add_gridspec(2, 3, top=fig._p_top, bottom=fig._p_bottom, left=0.07, right=0.95, hspace=0.55, wspace=0.28)
     # 1 Jaccard per motif
     ax = fig.add_subplot(gs[0, 0])
     rng = np.random.default_rng(0)
@@ -1357,21 +1358,37 @@ def fig_p6(inp):
     ax.set_ylabel("usage by the 80 % refit, same flies")
     ax.set_title("Held-out flies", loc="left", fontsize=10)
     fig_style.style_axes(ax)
-    # 5 planted
+    # 5 planted: the acceptance line is the planted variant's check only. The chunk-shuffled variant keeps the
+    # postures, so its ARI stays high; it is scored on far fewer frames (frames near a planted-state change are
+    # skipped) and its collapse shows in run length, so every tick carries frames scored and median run.
     ax = fig.add_subplot(gs[1, 1])
+    pl = pl.reset_index(drop=True)
+    is_sh = pl["variant"].astype(str).str.contains("shuffled").to_numpy()
     ax.bar(range(len(pl)), pl["ari"], color=fig_style.TEXT2, width=0.5)
     ax.set_xlim(-0.5, max(len(pl), 2) - 0.5)
-    ax.axhline(0.8, color=fig_style.TEXT, ls="--", lw=1)
-    # in the white gap between the first two bar slots, just above the line: never on a bar, never past the frame
-    ax.text(0.5, 0.82, "acceptance\nARI ≥ 0.8", ha="center", va="bottom", fontsize=fig_style.FONT_MIN,
-            color=fig_style.TEXT)
+    for i in np.flatnonzero(~is_sh)[:1]:
+        ax.plot([i - 0.4, i + 0.62], [0.8, 0.8], color=fig_style.TEXT, ls="--", lw=1)
+        # in the white gap right of the planted bar, just above the line: never on a bar, never past the frame
+        ax.text(i + 0.5, 0.82, "acceptance\nARI ≥ 0.8\n(planted only)", ha="center", va="bottom",
+                fontsize=fig_style.FONT_MIN, color=fig_style.TEXT)
     for i, v in enumerate(pl["ari"]):
         ax.text(i, v / 2, f"{v:.2f}", ha="center", color="white", fontsize=fig_style.FONT_MIN)
     ax.set_xticks(range(len(pl)))
-    ax.set_xticklabels(["\n".join(__import__("textwrap").wrap(str(v), 14)) for v in pl["variant"]], fontsize=fig_style.FONT_MIN)
+    ax.set_xticklabels([f"{str(r['variant']).replace('planted, ', '')}\n{int(r['n_frames_scored'])} frames scored\n"
+                        f"median run {float(r['median_run_s']):.2f} s" for _, r in pl.iterrows()],
+                       fontsize=fig_style.FONT_MIN)
+    if is_sh.any() and (~is_sh).any():
+        p0, p1 = pl[~is_sh].iloc[0], pl[is_sh].iloc[0]
+        note = (f"Shuffling keeps the postures, so ARI stays high ({float(p1['ari']):.2f}), but it is scored on only "
+                f"{int(p1['n_frames_scored'])} frames vs {int(p0['n_frames_scored'])} (frames near a planted-state change "
+                f"are skipped). The collapse shows in run length: median run "
+                f"{float(p0['median_run_s']):.2f} s → {float(p1['median_run_s']):.2f} s.")
+        ax.text(0.03, 0.97, "\n".join(__import__("textwrap").wrap(note, 58)), transform=ax.transAxes, ha="left",
+                va="top", fontsize=fig_style.FONT_MIN, color=fig_style.TEXT)
     ax.set_xlabel(f"planted-motif variant ({fig_style.n_text(int(pl['n_trials'].iloc[0]), int(pl['n_flies'].iloc[0]))}, synthetic)")
     ax.set_ylabel("adjusted Rand index vs the planted motifs")
-    ax.set_ylim(0, 1.15)
+    ax.set_ylim(0, 1.75)
+    ax.set_yticks(np.arange(0, 1.01, 0.2))
     ax.set_title("Planted motifs", loc="left", fontsize=10)
     fig_style.style_axes(ax)
     # 6 scan
@@ -1404,6 +1421,9 @@ def fig_p6(inp):
 
 
 # --- P7 -------------------------------------------------------------------------------------
+P7_CAP_PCT = 99      # percentile of |odor − before| over every cell of every row: the shared colour cap
+
+
 @_figure
 def fig_p7(inp):
     from per_analysis import fig_style
@@ -1411,10 +1431,26 @@ def fig_p7(inp):
     sl = _state_list(inp)
     july_on = _has_july(inp)
     K = len(mt)
+    allmats = {}
+    for s in sl:
+        for w in ("before", "odor"):
+            d = tr[(tr["state"] == s["label"]) & (tr["window"] == w)]
+            M = np.full((K, K), np.nan)
+            for _, r in d.iterrows():
+                M[int(r["from_motif"]), int(r["to_motif"])] = r["prob"]
+            allmats[s["label"], w] = M
+    # one symmetric colour limit for every odor − before row (spec 18.5), capped at a robust value so a few
+    # low-count cells (e.g. the starved row's rare motifs) do not wash out the others; cells past it are clipped
+    diffs = np.concatenate([(allmats[s["label"], "odor"] - allmats[s["label"], "before"]).ravel() for s in sl]) if sl else np.array([])
+    diffs = diffs[np.isfinite(diffs)]
+    lim = max(float(np.percentile(np.abs(diffs), P7_CAP_PCT)), 0.05) if len(diffs) else 0.1
+    over, under = bool((diffs > lim).any()), bool((diffs < -lim).any())
+    extend = {(True, True): "both", (True, False): "max", (False, True): "min"}.get((over, under), "neither")
     fig = _fig(13.5, 3.0 * len(sl) + 3.2, "Do the transitions between motifs change when the odor arrives?",
-               "P(next motif | current motif) in the 7.75 s before odor and the 7.75 s from odor onset, from the pooled transitions of each state; "
-               "omnibus test = fly-level permutation of the total-variation distance. Holm across states within a family; Sensitivity sets in one family. "
-               f"n per state in each row title. {_n(inp['trials'])} in P.",
+               "P(next motif | current motif), 7.75 s before vs 7.75 s from odor onset, pooled transitions per state; omnibus test = "
+               "fly-level permutation of the total-variation distance, Holm within family (Sensitivity sets in one). "
+               f"odor − before: one colour scale for every row, capped at ±{lim:.2f} ({P7_CAP_PCT:g}th percentile of |odor − before| "
+               f"over all cells; cells beyond take the end colour). n per row title; {_n(inp['trials'])} in P.",
                _caps(CAP_PRE, CAP_BEFORE, CAP_JULY if july_on else "", "Motif numbers match P_motifs.csv."), top=0.88, bottom=0.07)
     gs = fig.add_gridspec(len(sl), 5, width_ratios=[10, 10, 10, 0.6, 0.6], left=0.06, right=0.97, top=fig._p_top - 0.03,
                           bottom=fig._p_bottom + 0.03, hspace=0.95, wspace=0.35)
@@ -1422,13 +1458,7 @@ def fig_p7(inp):
             ("diff", "odor − before"))
     mappables = {}
     for i, s in enumerate(sl):
-        mats = {}
-        for w in ("before", "odor"):
-            d = tr[(tr["state"] == s["label"]) & (tr["window"] == w)]
-            M = np.full((K, K), np.nan)
-            for _, r in d.iterrows():
-                M[int(r["from_motif"]), int(r["to_motif"])] = r["prob"]
-            mats[w] = M
+        mats = {w: allmats[s["label"], w] for w in ("before", "odor")}
         mats["diff"] = mats["odor"] - mats["before"]
         t = tt[tt["state"] == s["label"]]
         if len(t) and np.isfinite(t.iloc[0]["p"]):
@@ -1443,7 +1473,6 @@ def fig_p7(inp):
             ax = fig.add_subplot(gs[i, j])
             M = mats[key]
             if key == "diff":
-                lim = max(float(np.nanmax(np.abs(M))) if np.isfinite(M).any() else 0.1, 0.05)
                 mappables["diff"] = ax.imshow(M, cmap="RdBu_r", vmin=-lim, vmax=lim, aspect="equal")
             else:
                 mappables["p"] = ax.imshow(M, cmap="Blues", vmin=0, vmax=1, aspect="equal")
@@ -1458,7 +1487,8 @@ def fig_p7(inp):
     cax1 = fig.add_subplot(gs[:, 3], label="<colorbar>")
     cax2 = fig.add_subplot(gs[:, 4], label="<colorbar>")
     fig.colorbar(mappables["p"], cax=cax1, label="probability of the next motif")
-    fig.colorbar(mappables["diff"], cax=cax2, label="odor − before (symmetric about 0)")
+    fig.colorbar(mappables["diff"], cax=cax2, extend=extend,
+                 label=f"odor − before, one scale for every row (capped at ±{lim:.2f})")
     return fig
 
 

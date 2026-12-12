@@ -529,3 +529,102 @@ def test_p6_explains_heldout_failure_refit_counts_and_scan_colour(inputs):  # Cr
     for _, r in sh.iterrows():
         assert f"{int(r['n_refits'])} refits" in txt
     assert "colour = ARI vs the production setting" in txt
+    for _, r in inputs["P_planted_check"].iterrows():                       # fix 2026-12-12 r1, motifs item 1
+        assert f"{int(r['n_frames_scored'])} frames scored" in txt, r["variant"]
+        assert f"median run {float(r['median_run_s']):.2f} s" in txt, r["variant"]
+    assert "acceptance ARI ≥ 0.8 applies to the planted variant only" in txt
+
+
+# --- Open-items fix 2026-12-12 r1 --------------------------------------------------------------
+def _p7_cap(tr):
+    piv = tr.pivot_table(index=["state", "from_motif", "to_motif"], columns="window", values="prob", dropna=False)
+    d = (piv["odor"] - piv["before"]).to_numpy(float)
+    d = d[np.isfinite(d)]
+    return max(float(np.percentile(np.abs(d), 99)), 0.05), d
+
+
+def test_p7_every_diff_row_shares_one_capped_colour_scale(inputs):          # fix 2026-12-12 r1, motifs item 0
+    inp = dict(inputs)
+    tr = inputs["P_transitions"].copy()
+    starved = tr.loc[tr["family"] == "starved", "state"].iloc[0]
+    for w, p in (("before", 0.0), ("odor", 0.97)):                         # one huge low-count cell, starved row
+        tr.loc[(tr["state"] == starved) & (tr["window"] == w) & (tr["from_motif"] == 0) & (tr["to_motif"] == 1),
+               "prob"] = p
+    inp["P_transitions"] = tr
+    cap, d = _p7_cap(tr)
+    assert cap < 0.97 and d.max() > cap                                     # the planted cell is capped
+    fig = cli.FIGURES["P7_transitions.png"](inp)
+    diff_axes = [a for a in fig.axes if a.get_title() == "odor − before"]
+    assert len(diff_axes) == tr["state"].nunique()
+    cbs = [a._colorbar for a in fig.axes if getattr(a, "_colorbar", None) is not None
+           and a._colorbar.cmap.name == "RdBu_r"]
+    assert len(cbs) == 1
+    cb = cbs[0]
+    clim = (cb.norm.vmin, cb.norm.vmax)
+    assert clim == pytest.approx((-cap, cap))
+    for a in diff_axes:
+        assert a.images[0].get_clim() == pytest.approx(clim), a
+    assert cb.extend == ("both" if d.min() < -cap else "max")
+    txt = _texts(fig)
+    assert "one colour scale for every row" in txt
+    assert f"capped at ±{cap:.2f}" in txt and "99th percentile of |odor − before|" in txt
+    for a in [a for a in fig.axes if a.get_title().startswith("P(next motif)")]:
+        assert a.images[0].get_clim() == pytest.approx((0.0, 1.0))
+
+
+def test_p6_planted_panel_explains_the_shuffled_ari(inputs):                 # fix 2026-12-12 r1, motifs item 1
+    inp = dict(inputs)
+    pl = inputs["P_planted_check"].copy().reset_index(drop=True)
+    assert len(pl) == 2 and pl["variant"].str.contains("shuffled").sum() == 1
+    sh = pl.index[pl["variant"].str.contains("shuffled")][0]
+    pv = pl.index[~pl["variant"].str.contains("shuffled")][0]
+    pl.loc[pv, ["n_frames_scored", "median_run_s"]] = [35133, 2.45]
+    pl.loc[sh, ["n_frames_scored", "median_run_s"]] = [416, 0.25]
+    pl["ari"] = 1.0
+    inp["P_planted_check"] = pl
+    fig = cli.FIGURES["P6_validation.png"](inp)
+    fig.canvas.draw()
+    ax = next(a for a in fig.axes if a.get_title(loc="left") == "Planted motifs")
+    ticks = [" ".join(t.get_text().split()) for t in ax.get_xticklabels()]
+    assert any("35133 frames scored" in t and "median run 2.45 s" in t for t in ticks), ticks
+    assert any("416 frames scored" in t and "median run 0.25 s" in t for t in ticks), ticks
+    # the acceptance line and its label belong to the planted bar only
+    bars = sorted(ax.patches, key=lambda p: p.get_x())
+    shuf_left = bars[sh].get_x()
+    acc = [ln for ln in ax.lines if len(ln.get_ydata()) and np.allclose(ln.get_ydata(), 0.8)]
+    assert len(acc) == 1, [ln.get_xdata() for ln in acc]
+    xs = np.asarray(acc[0].get_xdata(), float)
+    assert xs.min() <= bars[pv].get_x() and xs.max() < shuf_left, xs
+    lab = [t for t in ax.texts if "acceptance" in t.get_text()]
+    assert len(lab) == 1 and "planted only" in " ".join(lab[0].get_text().split())
+    note = [t for t in ax.texts if "shuffling keeps" in " ".join(t.get_text().split()).lower()]
+    assert len(note) == 1
+    nt = " ".join(note[0].get_text().split())
+    assert "ARI stays high" in nt and "416" in nt and "35133" in nt and "2.45 s → 0.25 s" in nt, nt
+    box = ax.get_window_extent()
+    nb = note[0].get_window_extent()
+    assert box.x0 <= nb.x0 and nb.x1 <= box.x1 and box.y0 <= nb.y0 and nb.y1 <= box.y1, "note leaves the axes"
+    for p in ax.patches:
+        assert not nb.overlaps(p.get_window_extent()), "note sits on a bar"
+    assert not nb.overlaps(lab[0].get_window_extent()), "note sits on the acceptance label"
+    assert max(ax.get_yticks()) <= 1.0                                     # ARI axis ticks stop at 1
+
+
+def test_p6_axis_labels_clear_the_caption(inputs):                          # fix 2026-12-12 r1, motifs item 1
+    fig = cli.FIGURES["P6_validation.png"](inputs)
+    fig.canvas.draw()
+    r = fig.canvas.get_renderer()
+    cap = [t for t in fig.texts if "Planted-motif test" in t.get_text()]
+    assert len(cap) == 1
+    top = cap[0].get_window_extent(r).y1
+    for ax in fig.axes:
+        if not ax.get_visible():
+            continue
+        for t in [ax.xaxis.label, *ax.get_xticklabels()]:
+            if t.get_text().strip():
+                bb = t.get_window_extent(r)
+                assert bb.y0 > top, " ".join(t.get_text().split())
+                for other in fig.axes:                                      # nor any panel title below
+                    tt = other.title if other.get_title() else other._left_title
+                    if other is not ax and tt.get_text().strip():
+                        assert not bb.overlaps(tt.get_window_extent(r)), (t.get_text(), tt.get_text())
