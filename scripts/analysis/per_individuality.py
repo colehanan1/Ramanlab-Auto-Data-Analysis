@@ -557,8 +557,10 @@ def _o4(d: dict):
                 r = r.iloc[0]
                 y = j + off
                 if not np.isfinite(r["delta"]):
+                    # the label crosses delta = 0: an opaque box above the null line (zorder 2), below the markers (3)
                     ax.text(0.32, y, _under_cell(r, lab), va="center", ha="right", fontsize=fst.FONT_MIN,
-                            color=fst.TEXT2)
+                            color=fst.TEXT2, zorder=2.5,
+                            bbox=dict(facecolor=ax.get_facecolor(), edgecolor="none", pad=1.5))
                     continue
                 if np.isfinite(r["ci_lo"]) and np.isfinite(r["ci_hi"]):
                     ax.plot([r["ci_lo"], r["ci_hi"]], [y, y], color=col, lw=1.4)

@@ -230,3 +230,30 @@ def test_starved_vs_unstarved_reports_events_per_side(built):
 
 def test_o4_labels_the_null_line(built):
     assert "no difference" in _words(pi.FIGURES["O4_starved_minus_unstarved_R.png"](built))
+
+
+# ---------------------------------------------------------------- Analyses review round 3
+def test_o4_underpowered_label_masks_the_null_line_it_crosses(built):
+    sv = built["starved_vs_unstarved"].copy()
+    hit = sv["starved_label"].eq("control only") & sv["measure"].eq("tuck_onset")
+    sv.loc[hit, ["delta", "ci_lo", "ci_hi"]] = np.nan
+    sv.loc[hit, "n_events_starved"] = 19                      # the real-data label: "... (19 tuck events, floor 20)"
+    fig = pi.FIGURES["O4_starved_minus_unstarved_R.png"]({**built, "starved_vs_unstarved": sv})
+    fig.canvas.draw()
+    crossed = 0
+    for ax in fig.axes:
+        labels = [t for t in ax.texts if "underpowered" in t.get_text()]
+        if not labels:
+            continue
+        null = [ln for ln in ax.lines if list(ln.get_xdata()) == [0, 0] and list(ln.get_ydata()) == [0, 1]]
+        marks = [ln.get_zorder() for ln in ax.lines if ln.get_marker() not in (None, "None", "", " ")]
+        assert len(null) == 1 and marks
+        x0 = ax.transData.transform((0, 0))[0]
+        for t in labels:
+            box = t.get_window_extent()
+            crossed += bool(box.x0 < x0 < box.x1)
+            patch = t.get_bbox_patch()
+            assert patch is not None, f"no background behind {t.get_text()!r}: the null line shows through it"
+            assert patch.get_facecolor()[3] == 1 and np.allclose(patch.get_facecolor(), ax.get_facecolor())
+            assert null[0].get_zorder() < t.get_zorder() < min(marks)   # hides the line, never an estimate
+    assert crossed == 3                                       # one label per panel, each on the null line
