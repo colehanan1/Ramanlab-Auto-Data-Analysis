@@ -35,8 +35,8 @@ from per_analysis import fly_stats  # noqa: E402
 from per_analysis import state_predict as sp  # noqa: E402
 
 DATA_DEFAULT = cd.DATA_DIR
-# coupling_data labels this cohort "(Dec)", but its flies were tested 2026-11-24 to 12-08; N states no month.
-STARVED_LABEL = cd.COHORTS["odor10sp"].label.replace(" (Dec)", "")
+# coupling_data's label is month-free (branch 0, Fix1212); test dates come from cd.date_range_text.
+STARVED_LABEL = cd.COHORTS["odor10sp"].label
 OUT_DEFAULT = cd.DATA_DIR.parent / "N_state_prediction"
 CSV_NAMES = ("N_counts.csv", "N_feature_missing.csv", "N_model_metrics.csv", "N_primary.csv", "N_delta_auc.csv",
              "N_delta_auc_by_odor.csv", "N_peak_r2.csv", "N_calibration.csv", "N_coefficients.csv",

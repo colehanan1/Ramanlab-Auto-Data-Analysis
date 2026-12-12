@@ -553,6 +553,22 @@ def test_n_starved_label_carries_no_month():
         assert not re.search(r"\b(Nov|Dec)\b", cli.set_label(name)), name
 
 
+def test_n_code_has_no_typed_month_tags_and_takes_the_label_from_coupling_data():
+    """Open-items fix 2026-12-12 r1: the merged coupling_data labels are month-free, so N takes the starved label
+    as is (no string surgery) and its code carries no typed test date or month tag; dates come from
+    cd.date_range_text over the trial table (branch 0 helper, pinned on the real tables below)."""
+    import re
+    src = open(cli.__file__).read()
+    assert cli.STARVED_LABEL == cd.COHORTS["odor10sp"].label
+    assert ".replace(" not in src.split("STARVED_LABEL =")[1].split("\n")[0]
+    assert not re.search(r"\(\s*(Dec|Nov|Oct)\s*\)|\bDec vs Nov\b|\b(Oct|Nov|Dec) \d", src)
+    assert not re.search(r"\b20\d\d-\d\d-\d\d\b", src)
+    trials = pd.DataFrame({"cohort": ["odor10sp"] * 2 + ["sensitivity"] * 2,
+                           "date": ["2026-11-24", "2026-12-08", "2026-10-09", "2026-11-12"]})
+    assert cd.date_range_text(trials, "odor10sp") == "2026-11-24 to 2026-12-08"
+    assert cd.date_range_text(trials, "sensitivity") == "2026-10-09 to 2026-11-12"
+
+
 # ---- open-items fix 2026-12-12 r1: the mark on each permutation band is the statistic the test uses
 PERM_KEY = "permutation-test statistic (first CV repeat)"
 
