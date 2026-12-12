@@ -238,6 +238,26 @@ def test_starved_vs_unstarved_delta_from_independent_bootstraps():
     assert np.isnan(t.loc["control only", "delta"]) and t.loc["control only", "note"] == "underpowered"
 
 
+def test_starved_vs_unstarved_carries_all_three_variance_components_that_rebuild_R():
+    """open-items fix 2026-12-12 r1: R_adj = v_fly / (v_fly + v_batch + v_resid), so the table needs the batch
+    component of each side to say which component drives delta R.  The two sides get different components
+    (the real rest_per_eu pre row: starved has batch variance, unstarved none) so a swapped or missing
+    column cannot rebuild both estimates."""
+    def side(v_fly, v_batch, v_resid, boot):
+        return dict(stat="R_adj", powered=True, v_fly=v_fly, v_batch=v_batch, v_resid=v_resid, boot=boot,
+                    estimate=v_fly / (v_fly + v_batch + v_resid), n_trials=300, n_flies=40)
+    cells = {("contrast:sensitivity:pre:starved", "rest_per_eu"): side(0.198, 0.0128, 0.0179, [0.8, 0.9]),
+             ("contrast:sensitivity:pre:unstarved", "rest_per_eu"): side(0.248, 0.0, 0.0078, [0.95, 0.97])}
+    pairs = [dict(starved="contrast:sensitivity:pre:starved", unstarved="contrast:sensitivity:pre:unstarved",
+                  starved_label="trained + control", cohort="odor10sp", which="pre", shared_odors=["a"])]
+    row = ind.starved_vs_unstarved(cells, pairs, measures=["rest_per_eu"]).iloc[0]
+    assert {"v_batch_starved", "v_batch_unstarved"} <= set(row.index)
+    assert (row["v_batch_starved"], row["v_batch_unstarved"]) == pytest.approx((0.0128, 0.0))
+    for side_ in ("starved", "unstarved"):
+        v = [row[f"v_{c}_{side_}"] for c in ("fly", "batch", "resid")]
+        assert v[0] / sum(v) == pytest.approx(row[f"estimate_{side_}"], abs=1e-12), side_
+
+
 def test_cohort_means_pool_trials_not_fly_means():
     df = pd.DataFrame({"fly_id": np.repeat([f"f{i}" for i in range(8)], [4] * 4 + [12] * 4), "odor": "a",
                        "batch_id": "d/b", "dataset": "d", "pre_frac_moving": np.r_[np.ones(16), np.zeros(48)]})

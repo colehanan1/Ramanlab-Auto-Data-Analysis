@@ -228,6 +228,18 @@ def test_starved_vs_unstarved_reports_events_per_side(built):
     assert {"n_events_starved", "n_events_unstarved"} <= set(built["starved_vs_unstarved"].columns)
 
 
+def test_starved_vs_unstarved_variance_components_rebuild_the_fitted_R(built):
+    """open-items fix 2026-12-12 r1, end to end on real REML fits: every estimated R_adj row of the written
+    CSV is v_fly / (v_fly + v_batch + v_resid) of its own side."""
+    sv = built["starved_vs_unstarved"]
+    assert {"v_batch_starved", "v_batch_unstarved"} <= set(sv.columns)
+    est = sv[sv["stat"].eq("R_adj") & sv["delta"].notna()]
+    assert len(est) > 0
+    for side in ("starved", "unstarved"):
+        tot = est[f"v_fly_{side}"] + est[f"v_batch_{side}"] + est[f"v_resid_{side}"]
+        np.testing.assert_allclose(est[f"v_fly_{side}"] / tot, est[f"estimate_{side}"], rtol=1e-9, atol=1e-12)
+
+
 def test_o4_labels_the_null_line(built):
     assert "no difference" in _words(pi.FIGURES["O4_starved_minus_unstarved_R.png"](built))
 

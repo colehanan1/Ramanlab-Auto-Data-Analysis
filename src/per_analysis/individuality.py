@@ -290,15 +290,17 @@ def assemble_repeatability(cells: Sequence[dict], per_cohort_sets: Sequence[str]
 def starved_vs_unstarved(cells: Mapping[tuple, dict], pairs: Sequence[dict],
                          measures: Sequence[str] = CONTINUOUS + BINARY) -> pd.DataFrame:
     """Delta R (or delta ICC1) = starved - unstarved, per measure and pair.  The two sides are fitted and
-    bootstrapped independently, so the delta CI pairs the replicates by index."""
+    bootstrapped independently, so the delta CI pairs the replicates by index.  Each side carries all three
+    REML variance components (fly, batch, within-fly residual; R_adj = v_fly / (v_fly + v_batch + v_resid)),
+    so a reader can name the component that drives delta R; ICC1 rows leave them blank."""
     cohort_rank = {c: i for i, c in enumerate(cd.COHORTS)}
     which_rank = {w: i for i, w in enumerate(cd.SENSITIVITY_SETS)}
     label_rank = {"trained + control": 0, "control only": 1}
     cols = ["measure", "stat", "cohort", "sens_set", "sens_set_label", "starved_set", "starved_label",
             "unstarved_set", "estimate_starved", "estimate_unstarved", "delta", "ci_lo", "ci_hi",
-            "v_fly_starved", "v_fly_unstarved", "v_resid_starved", "v_resid_unstarved", "n_trials_starved",
-            "n_flies_starved", "n_trials_unstarved", "n_flies_unstarved", "n_events_starved", "n_events_unstarved",
-            "shared_odors", "note"]
+            "v_fly_starved", "v_fly_unstarved", "v_batch_starved", "v_batch_unstarved", "v_resid_starved",
+            "v_resid_unstarved", "n_trials_starved", "n_flies_starved", "n_trials_unstarved", "n_flies_unstarved",
+            "n_events_starved", "n_events_unstarved", "shared_odors", "note"]
     ordered = sorted(pairs, key=lambda p: (cohort_rank.get(p["cohort"], 99), which_rank.get(p["which"], 99),
                                            label_rank.get(p["starved_label"], 99)))
     rows = []
@@ -311,6 +313,7 @@ def starved_vs_unstarved(cells: Mapping[tuple, dict], pairs: Sequence[dict],
                        starved_label=p["starved_label"], unstarved_set=p["unstarved"],
                        estimate_starved=g(a, "estimate"), estimate_unstarved=g(b, "estimate"), delta=np.nan,
                        ci_lo=np.nan, ci_hi=np.nan, v_fly_starved=g(a, "v_fly"), v_fly_unstarved=g(b, "v_fly"),
+                       v_batch_starved=g(a, "v_batch"), v_batch_unstarved=g(b, "v_batch"),
                        v_resid_starved=g(a, "v_resid"), v_resid_unstarved=g(b, "v_resid"),
                        n_trials_starved=g(a, "n_trials"), n_flies_starved=g(a, "n_flies"),
                        n_trials_unstarved=g(b, "n_trials"), n_flies_unstarved=g(b, "n_flies"),
