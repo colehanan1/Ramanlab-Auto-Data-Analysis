@@ -77,6 +77,46 @@ def test_simulate_writes_gate_and_resumes(tmp_path, monkeypatch):
     assert list(pd.read_csv(tmp_path / "M_lead_lag" / "M_sim_recovery.csv").columns) == sim.RECOVERY_COLUMNS
 
 
+def test_build_correlates_per_speed_with_a_same_filter_abdomen_speed():
+    """Estimator B's correlograms pair per_speed with speed_from_position(abd_bend), never the stored abd_speed."""
+    lay = fx.make_layer(n_flies=3)
+    b = pl.build_data(lay["trials"], lay["events"], lay["traces"], workers=1)
+    tr = lay["traces"]
+    pos = {k: i for i, k in enumerate(tr["keys"])}
+    order = np.array([pos[k] for k in b["trials"]["trial_key"]])
+    per = tr["per_speed"][order].astype(float)
+    abd = sim.speed_from_position(tr["abd_bend"][order].astype(float))
+    xc = b["xcorr"]
+    for name, seg in ll.SEGMENTS.items():
+        np.testing.assert_allclose(xc[f"obs_{name}"], ll.correlograms(per, abd, seg=seg), atol=1e-6)
+        np.testing.assert_allclose(xc[f"null_{name}"][0], ll.correlograms(per, abd, seg=seg, partner=xc["partner"][0]),
+                                   atol=1e-6)
+    np.testing.assert_allclose(xc["raw_whole"], ll.correlograms(per, abd, seg=None, prewhiten=False), atol=1e-6)
+    stored = ll.correlograms(per, tr["abd_speed"][order].astype(float), seg=ll.SEGMENTS["span"])
+    assert np.nanmax(np.abs(xc["obs_span"] - stored)) > 0.01                  # the fixture tells the two apart
+
+
+def test_simulate_recomputes_replicates_of_an_older_estimator(tmp_path, monkeypatch):
+    """A replicate written by an older estimator (no or another ``version``) is recomputed in place, never mixed."""
+    fx.install(monkeypatch, pl, fx.make_layer())
+    pl.main(["build", "--root", str(tmp_path), "--workers", "1"])
+    monkeypatch.setattr(sim, "SHIFTS", (0.0, 1.0))
+    argv = ["simulate", "--root", str(tmp_path), "--workers", "1", "--reps", "2", "--n-flies", "8"]
+    pl.main(argv)
+    files = sorted((tmp_path / "_data" / "M_sim").glob("*.json"))
+    assert len(files) == 4 and all(json.loads(f.read_text())["version"] == sim.REPLICATE_VERSION for f in files)
+    old = json.loads(files[0].read_text())
+    del old["version"]                                       # as written before the Task 10 ruling
+    files[0].write_text(json.dumps(old))
+    calls, real = [], sim.run_replicate
+    monkeypatch.setattr(sim, "run_replicate", lambda *a, **k: calls.append(1) or real(*a, **k))
+    pl.main(argv)
+    assert len(calls) == 1 and json.loads(files[0].read_text())["version"] == sim.REPLICATE_VERSION
+    gate = json.loads((tmp_path / "M_lead_lag" / "M_sim_gate.json").read_text())
+    assert gate["replicate_version"] == sim.REPLICATE_VERSION and gate["n_flies_rep"] == 8
+    assert gate["max_trials_per_fly"] == sim.MAX_TRIALS_PER_FLY
+
+
 def test_build_data_parallel_refine_equals_serial():
     lay = fx.make_layer(n_flies=3)
     a = pl.build_data(lay["trials"], lay["events"], lay["traces"], workers=1)

@@ -7,7 +7,8 @@
     ... per_leadlag.py analyze | plot [--only M1,M2] | all
 
 ``build`` refines every in-trace event, pairs PER events with abdomen onsets and computes the
-prewhitened 40 fps correlograms with their matched-shuffle nulls.  ``simulate`` shifts real abdomen
+prewhitened 40 fps correlograms with their matched-shuffle nulls (``per_speed`` against
+``ll.speed_from_position(abd_bend)``: one filter on both signals).  ``simulate`` shifts real abdomen
 traces by known amounts and evaluates the hard gate that ``plot`` enforces.
 
 Outputs only to ``<root>/_data/M_*`` and ``<root>/M_lead_lag/`` (root = the PER-Retractions results tree).
@@ -40,7 +41,9 @@ from per_analysis import leadlag_sim as sim  # noqa: E402
 from per_analysis import tuck_data as td  # noqa: E402
 
 M_COHORTS = ("odor10sp", "sensitivity", "3oct_july")
-SIGNALS = ("per_eu", "per_speed", "abd_bend", "abd_speed")
+SIGNALS = ("per_eu", "per_speed", "abd_bend")       # no abd_speed: estimator B makes its own (Task 10 ruling)
+B_SPEEDS = ("PER: per_speed = |d/dt| of the 0.1 s median of per_eu; abdomen: the same filter on abd_bend "
+            "(ll.speed_from_position), not the data layer's abd_speed, which adds a 0.1 s mean after |d/dt|")
 META = ["cohort", "phase", "group", "dataset", "batch", "fly_id", "odor", "odor_dur_s"]
 BUILD_FILES = ("M_events_refined.parquet", "M_events_outside.parquet", "M_pairs.parquet", "M_xcorr.npz",
                "M_build_meta.json")
@@ -122,7 +125,7 @@ def build_data(trials: pd.DataFrame, events: pd.DataFrame, traces: dict, *, work
     pos = {k: i for i, k in enumerate(np.asarray(traces["keys"]).astype(str))}
     order = np.array([pos[k] for k in m["trial_key"].astype(str)], dtype=int)
     per_speed = np.asarray(traces["per_speed"], dtype=float)[order]
-    abd_speed = np.asarray(traces["abd_speed"], dtype=float)[order]
+    abd_speed = ll.speed_from_position(np.asarray(traces["abd_bend"], dtype=float)[order])     # B_SPEEDS
     partner = ll.null_partners(m, n_null=ll.N_NULL)
     xc = dict(keys=np.asarray(m["trial_key"].astype(str).tolist(), dtype="U"), lags=LAGS, partner=partner)
     for name, seg in ll.SEGMENTS.items():
@@ -134,7 +137,8 @@ def build_data(trials: pd.DataFrame, events: pd.DataFrame, traces: dict, *, work
 
 
 def _constants() -> dict:
-    return dict(M_COHORTS=M_COHORTS, SIGNALS=SIGNALS, META=META, FPS=cd.FPS, PRE_S=cd.PRE_S, POST_S=cd.POST_S,
+    return dict(M_COHORTS=M_COHORTS, SIGNALS=SIGNALS, B_SPEEDS=B_SPEEDS, META=META, FPS=cd.FPS, PRE_S=cd.PRE_S,
+                POST_S=cd.POST_S, SPEED_MEDIAN_FRAMES=ll.SPEED_MEDIAN_FRAMES,
                 FIT_HALF_S=ll.FIT_HALF_S, FIT_STEP_FRAMES=ll.FIT_STEP_FRAMES, MIN_FINITE=ll.MIN_FINITE,
                 DBIC_MIN=ll.DBIC_MIN, PAIR_TOL_S=ll.PAIR_TOL_S, XC_MAX_LAG=ll.XC_MAX_LAG, AR_ORDER=ll.AR_ORDER,
                 N_NULL=ll.N_NULL, SEGMENTS=ll.SEGMENTS, MIN_FLIES=ll.MIN_FLIES, MIN_EVENTS=ll.MIN_EVENTS)
@@ -180,8 +184,16 @@ def _sim_init(data: dict) -> None:
 def _sim_job(job: tuple) -> str:
     L, rep, sample_seed, seed, n_flies, path = job
     rows = sim.run_replicate(_SIM_DATA, lag_frames=L, seed=seed, sample_seed=sample_seed, n_flies=n_flies)
-    _atomic_json(Path(path), dict(true_lag=L, rep=rep, rows=rows))
+    _atomic_json(Path(path), dict(version=sim.REPLICATE_VERSION, true_lag=L, rep=rep, rows=rows))
     return str(path)
+
+
+def _replicate_current(path: Path) -> bool:
+    """True for a finished replicate of the current estimators; older or unreadable files are recomputed."""
+    try:
+        return json.loads(Path(path).read_text()).get("version") == sim.REPLICATE_VERSION
+    except (OSError, ValueError):
+        return False
 
 
 def sim_inputs(p: SimpleNamespace) -> dict:
@@ -207,7 +219,7 @@ def sim_inputs(p: SimpleNamespace) -> dict:
     row_of = {k: i for i, k in enumerate(pool["trial_key"])}
     mv = moves[moves["trial_key"].isin(row_of)].copy()
     mv["row"] = mv["trial_key"].map(row_of).astype(int)
-    return dict(abd_bend=bend, abd_speed=np.asarray(tr["abd_speed"], dtype=float),
+    return dict(abd_bend=bend,
                 flies=pool["fly_id"].astype(str).to_numpy(), cohort=pool["cohort"].astype(str).to_numpy(),
                 moves=mv.reset_index(drop=True), scale=scale, phi=noise["phi"], sigma=noise["sigma"],
                 noise=noise, n_pool_flies=int(pool["fly_id"].nunique()), n_pool_trials=int(len(pool)))
@@ -230,7 +242,7 @@ def cmd_simulate(args) -> int:
         for rep in range(args.reps):
             path = p.sim / f"shift_{L:+.1f}_rep_{rep:03d}.json"
             jobs.append((float(L), rep, 10_000 + rep, 20_000 + 1000 * si + rep, args.n_flies, str(path)))
-    todo = [j for j in jobs if not Path(j[-1]).exists()]
+    todo = [j for j in jobs if not _replicate_current(Path(j[-1]))]     # older versions are recomputed in place
     done = len(jobs) - len(todo)
     if args.workers <= 1 or len(todo) <= 1:
         _sim_init(data)
@@ -255,7 +267,9 @@ def cmd_simulate(args) -> int:
     table.to_csv(p.out / "M_sim_recovery.csv", index=False)
     gate.update(n_reps=int(args.reps), shifts=list(shifts), noise=data["noise"],
                 scale_eu_per_deg=data["scale"], n_pool_flies=data["n_pool_flies"],
-                n_pool_trials=data["n_pool_trials"], commit=_commit())
+                n_pool_trials=data["n_pool_trials"], n_flies_rep=int(min(args.n_flies, data["n_pool_flies"])),
+                max_trials_per_fly=int(sim.MAX_TRIALS_PER_FLY), replicate_version=int(sim.REPLICATE_VERSION),
+                b_speeds=B_SPEEDS, commit=_commit())
     _atomic_json(p.out / "M_sim_gate.json", gate)
     if gate["pass"]:
         print("[simulate] gate: PASS")

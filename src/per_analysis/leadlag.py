@@ -1,7 +1,8 @@
 """M: per-trial lead-lag between abdomen and proboscis (spec section 10).
 
 Estimator A works per event: each detector onset is refined by a two-segment
-change-point fit (``fit_onset``).  Estimator B works per trial (later tasks).
+change-point fit (``fit_onset``).  Estimator B works per trial: prewhitened 40 fps
+cross-correlation of PER speed and abdomen speed, both made by ``speed_from_position``.
 
 Sign convention everywhere: A: lag = abdomen onset - PER onset.
 B: r(k) = corr(PER speed[t], abdomen speed[t + k]).  In both, negative means the
@@ -481,6 +482,24 @@ XC_MAX_LAG = 40
 AR_ORDER = 8
 N_NULL = 20
 SEGMENTS = {"span": (-10.0, 10.0), "before": (-10.0, 0.0), "odor10": (0.0, 10.0)}
+SPEED_MEDIAN_FRAMES = 5          # 0.1 s at 40 fps: the data layer's per_speed filter (spec section 8)
+
+
+def speed_from_position(x: np.ndarray, fps: float = FPS) -> np.ndarray:
+    """``|d/dt|`` of a centred ``SPEED_MEDIAN_FRAMES``-sample rolling median (``min_periods=1``), last axis.
+
+    This is the data layer's ``per_speed`` filter (spec section 8).  Estimator B makes both of
+    its inputs with it, PER from ``per_eu`` (= ``per_speed``) and abdomen from ``abd_bend``:
+    the methods grounding asks for identical filters on both signals so their group delay
+    cancels.  The data layer's ``abd_speed`` (``abdomen_phase.movement_table``) adds a 0.1 s
+    rolling mean after ``|d/dt|``; paired with ``per_speed`` it spread the pooled coupling peak
+    over five lags and biased it by up to -0.4 frame in the simulation gate (Task 10 ruling).
+    """
+    x = np.asarray(x, dtype=float)
+    flat = x.reshape(-1, x.shape[-1])
+    med = pd.DataFrame(flat.T).rolling(SPEED_MEDIAN_FRAMES, center=True, min_periods=1).median()
+    m = med.to_numpy().T.reshape(x.shape)
+    return np.abs(np.gradient(m, 1.0 / fps, axis=-1))
 
 
 def batch_lagged_corr(X: np.ndarray, Y: np.ndarray, max_lag: int = XC_MAX_LAG) -> tuple[np.ndarray, np.ndarray]:

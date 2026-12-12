@@ -60,6 +60,21 @@ def test_run_replicate_recovers_known_shifts():
             assert np.isfinite(g.ci_lo).all() and (g.ci_lo <= g.ci_hi).all()
 
 
+def test_estimator_b_takes_both_speeds_through_one_filter():
+    """B's abdomen speed is per_speed's own filter applied to the bend ([R]: identical filters on both signals).
+
+    The data layer's ``abd_speed`` (an extra 0.1 s mean after |d/dt|) flattened the coupling peak over five lags
+    and failed the real gate (Task 10 ruling); B must not read it.
+    """
+    assert sim.speed_from_position is ll.speed_from_position
+    data = fx.synthetic_abdomen(n_flies=8, trials_per_fly=3, seed=1)
+    data.update(scale=0.03, phi=0.5, sigma=0.01)
+    a = pd.DataFrame(sim.run_replicate(data, lag_frames=1.0, seed=0, n_boot=50, n_flies=8))
+    data.pop("abd_speed")
+    b = pd.DataFrame(sim.run_replicate(data, lag_frames=1.0, seed=0, n_boot=50, n_flies=8))
+    pd.testing.assert_frame_equal(a, b)
+
+
 def test_evaluate_gate_pass_and_fail():
     rows = [dict(statistic=s, true_lag=L, estimate=L + 0.01 * ((r % 3) - 1), ci_lo=L - 0.5, ci_hi=L + 0.5)
             for s in sim.GATED for L in sim.SHIFTS for r in range(20)]

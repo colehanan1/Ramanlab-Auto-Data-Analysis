@@ -9,6 +9,15 @@ from per_analysis import leadlag as ll
 from per_analysis import leadlag_sim as sim
 
 
+def movement_speed(x: np.ndarray) -> np.ndarray:
+    """The data layer's ``abd_speed`` filter (``abdomen_phase.movement_table``): 0.1 s median, |d/dt|, then a
+    centred 5-sample (0.1 s) rolling mean that ``per_speed`` lacks."""
+    s = sim.speed_from_position(x)
+    flat = np.atleast_2d(s)
+    out = pd.DataFrame(flat.T).rolling(5, center=True, min_periods=1).mean().to_numpy().T
+    return out.reshape(s.shape)
+
+
 def _onsets(rng, n=4, lo=-8.0, hi=30.0, gap=4.0):
     while True:
         a = np.sort(rng.uniform(lo, hi, n))
@@ -32,7 +41,7 @@ def synthetic_abdomen(n_flies: int = 16, trials_per_fly: int = 4, *, seed: int =
             bend[i] += np.interp(t, knots_t, [0, amp, amp, 0], left=0.0, right=0.0)
             true_on.append((i, a))
     bend += sim.ar1_noise(bend.shape, 0.5, 0.6, rng)
-    speed = sim.speed_from_position(bend)
+    speed = movement_speed(bend)                       # the real abd_speed's filter (plan Task 6)
     flies = np.repeat([f"f{k:02d}" for k in range(n_flies)], trials_per_fly)
     cohort = np.where(np.repeat(np.arange(n_flies), trials_per_fly) % 2 == 0, "odor10sp", "sensitivity")
     ev = pd.DataFrame({
@@ -153,7 +162,7 @@ def make_layer(*, n_flies: int = 10, lag_frames: float = -2.0, with_3oct: bool =
     traces = {"keys": np.array([r["trial_key"] for r in trial_rows]), "t": cd.T.copy(),
               "per_eu": per_eu.astype(np.float32), "abd_bend": bend.astype(np.float32),
               "per_speed": sim.speed_from_position(per_eu).astype(np.float32),
-              "abd_speed": sim.speed_from_position(bend).astype(np.float32)}
+              "abd_speed": movement_speed(bend).astype(np.float32)}           # as the data layer stores it
     trials = pd.DataFrame(trial_rows).sort_values("trial_key").reset_index(drop=True)
     return dict(trials=trials, events=pd.DataFrame(ev_rows), traces=traces, n_planted_pairs=int(n_pairs),
                 n_outside=int(n_outside))

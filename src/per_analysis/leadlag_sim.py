@@ -1,7 +1,8 @@
 """M: shifted-copy simulation gate for the lead-lag estimators (spec §10, 'Simulation gate').
 
 A synthetic PER trace is the real abdomen trace shifted by a known number of frames
-plus PER-matched AR(1) noise.  Each gated statistic must recover the shift.
+plus PER-matched AR(1) noise.  Each gated statistic must recover the shift.  Estimator B
+sees exactly what it sees on real data: both speeds made by ``ll.speed_from_position``.
 Sign: true lag = abdomen onset - PER onset, in frames (positive = abdomen follows).
 Pure functions, no I/O.
 """
@@ -29,6 +30,12 @@ N_BOOT_SIM = 1000
 COPY_SMOOTH_S = 0.25
 RECOVERY_COLUMNS = ["statistic", "scope", "true_lag_frames", "n_reps", "mean_estimate_frames", "bias_frames",
                     "sd_frames", "coverage", "coverage_lo", "coverage_hi", "bias_ok"]
+# Version of the estimators a replicate was computed with; the CLI recomputes replicates of any other version.
+# 2: estimator B's abdomen speed = speed_from_position(abd_bend) (Task 10 ruling).
+# 1 (files without the field): the data layer's abd_speed (superseded; failed the gate on B_coupling_peak).
+REPLICATE_VERSION = 2
+
+speed_from_position = ll.speed_from_position      # section 8's per_speed filter; estimator B uses it on both signals
 
 
 def _rolling(x: np.ndarray, window: int, how: str) -> np.ndarray:
@@ -88,12 +95,6 @@ def shifted_copy(x: np.ndarray, lag_frames: float) -> np.ndarray:
     return y
 
 
-def speed_from_position(x: np.ndarray, fps: float = 40.0) -> np.ndarray:
-    """``|d/dt|`` of a centred 5-sample rolling median (§8's ``per_speed``)."""
-    m = _rolling(x, 5, "median")
-    return np.abs(np.gradient(m, 1.0 / fps, axis=-1))
-
-
 def synthetic_per(abd_bend, lag_frames: float, *, scale: float, phi: float, sigma: float,
                   rng: np.random.Generator, fps: float = 40.0, smooth_s: float = COPY_SMOOTH_S) -> np.ndarray:
     """``scale * shifted_copy(rolling_median(abd_bend), lag) + AR(1)``: true lag (abdomen - PER) = +lag frames."""
@@ -130,6 +131,9 @@ def run_replicate(data: dict, *, lag_frames: float, seed: int, n_boot: int = N_B
                   n_flies: int | None = None) -> list[dict]:
     """One simulated cohort at a known shift; one result dict per gated statistic (frames).
 
+    ``data`` holds ``abd_bend, flies, cohort, moves, scale, phi, sigma``.  Estimator B correlates
+    ``speed_from_position`` of the synthetic PER with ``speed_from_position`` of the real bend,
+    as the CLI does with ``per_speed`` and ``abd_bend``; a stored ``abd_speed`` is never read.
     ``sample_seed`` (default ``seed``) picks the flies, so the CLI can reuse the same flies across shifts
     while the noise seed changes; ``n_flies`` (default ``N_FLIES_REP``) is the cohort size.
     """
@@ -142,8 +146,8 @@ def run_replicate(data: dict, *, lag_frames: float, seed: int, n_boot: int = N_B
     local = {int(r): i for i, r in enumerate(rows)}
     flies = flies_all[rows]
     rng = np.random.default_rng(seed + 10_000)
-    syn = synthetic_per(np.asarray(data["abd_bend"])[rows], L, scale=data["scale"], phi=data["phi"],
-                        sigma=data["sigma"], rng=rng, fps=fps)
+    bend = np.asarray(data["abd_bend"], dtype=float)[rows]
+    syn = synthetic_per(bend, L, scale=data["scale"], phi=data["phi"], sigma=data["sigma"], rng=rng, fps=fps)
     out = []
 
     mv = data["moves"]
@@ -158,7 +162,7 @@ def run_replicate(data: dict, *, lag_frames: float, seed: int, n_boot: int = N_B
     out.append(dict(statistic="A_median", true_lag=L, estimate=est, ci_lo=lo, ci_hi=hi, n=n, n_flies=nf))
 
     per_speed = speed_from_position(syn, fps)
-    abd_speed = np.asarray(data["abd_speed"])[rows]
+    abd_speed = speed_from_position(bend, fps)                  # one filter on both signals
     lag_axis = np.arange(-ll.XC_MAX_LAG, ll.XC_MAX_LAG + 1, dtype=float)
     R = ll.correlograms(per_speed, abd_speed, seg=seg)
     pk = ll.parabolic_peak(R, lag_axis)["peak_lag"].to_numpy()
