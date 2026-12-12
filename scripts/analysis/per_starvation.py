@@ -253,8 +253,9 @@ def primary_view(views: dict[str, bool]) -> str:
     return avail[0] if avail else sv.PRIMARY_VIEW
 
 
-def primary_ids(views: dict[str, bool]) -> set[str]:
-    return {f"trend|{primary_view(views)}|{s}|{sv.PRIMARY_MEASURE}|date" for s in sv.PRIMARY_SETS}
+def three_set_ids(views: dict[str, bool]) -> set[str]:
+    """The date-stratified headline-measure rows of every available view (both views are descriptive, R4/D2)."""
+    return {f"trend|{v}|{s}|{sv.PRIMARY_MEASURE}|date" for v in sv.VIEWS if views.get(v) for s in sv.PRIMARY_SETS}
 
 
 def plan_cells(meas: pd.DataFrame, views: dict[str, bool]) -> list[dict]:
@@ -287,13 +288,15 @@ def plan_cells(meas: pd.DataFrame, views: dict[str, bool]) -> list[dict]:
 
 
 def assign_families(tests: pd.DataFrame, views: dict[str, bool]) -> pd.DataFrame:
-    """T1 trend rows: ``primary`` (the three primary ids), ``family`` (``primary`` or ``T1|<date|none>|view|set``)
-    and ``exploratory = True`` on every row (D2)."""
+    """T1 trend rows: ``three_set`` (the headline measure's three Sensitivity sets, date-stratified, in each
+    available view), ``family`` (``T1|date|<view>|<measure>`` for those, Holm across the three sets (D1), else
+    ``T1|<date|none>|view|set``) and ``exploratory = True`` on every row (D2). No view is primary (R4)."""
     t = tests.copy()
-    prim = primary_ids(views)
-    t["primary"] = t["test_id"].isin(prim)
+    ids = three_set_ids(views)
+    t["three_set"] = t["test_id"].isin(ids)
     strat = t["stratified"].astype(bool).map({True: "date", False: "none"})
-    t["family"] = np.where(t["primary"], "primary", "T1|" + strat + "|" + t["view"] + "|" + t["set"])
+    t["family"] = np.where(t["three_set"], "T1|date|" + t["view"] + "|" + t["measure"],
+                           "T1|" + strat + "|" + t["view"] + "|" + t["set"])
     t["exploratory"] = True
     return t
 
@@ -452,7 +455,7 @@ def _frames(results: list[dict]) -> dict[str, pd.DataFrame]:
     return {k: pd.DataFrame(v) for k, v in out.items()}
 
 
-TREND_COLS = ["test_id", "family", "primary", "exploratory", "view", "set", "measure", "stratified", "rho",
+TREND_COLS = ["test_id", "family", "three_set", "exploratory", "view", "set", "measure", "stratified", "rho",
               "rho_lo", "rho_hi", "p", "p_holm", "exact", "n_distinct", "p_min", "n_trials", "n_flies", "n_units",
               "n_strata_mixed", "levels"]
 T2_FIELDS = ["test_id", "family", "kind", "part", "measure", "signal", "test_set", "window"]
@@ -472,11 +475,11 @@ def _primary_table(t: pd.DataFrame, views: dict[str, bool]) -> pd.DataFrame:
                          n_distinct=a["n_distinct"], p_min=a["p_min"], p_unstratified=un["p"],
                          n_trials=a["n_trials"], n_flies=a["n_flies"], n_units=a["n_units"], levels=a["levels"]))
     for s in sv.PRIMARY_SETS:
-        pick("primary", view, s)
+        pick("descriptive", view, s)
     other = [v for v in sv.VIEWS if v != view and views.get(v)]
     if other:
         for s in sv.PRIMARY_SETS:
-            pick("other_view_check", other[0], s)
+            pick("descriptive", other[0], s)
     return pd.DataFrame(rows)
 
 
@@ -572,8 +575,9 @@ def analyze(meas: pd.DataFrame, traces, *, out_dir: Path, cache_dir: Path, param
     except Exception:
         scorer = "unavailable"
     meta = dict(git_commit=_git_head(), params=asdict(params), views=views,
-                primary={"measure": sv.PRIMARY_MEASURE, "sets": list(sv.PRIMARY_SETS), "view": primary_view(views),
-                         "requested_view": sv.PRIMARY_VIEW, "confirmatory": False},
+                descriptive={"measure": sv.PRIMARY_MEASURE, "sets": list(sv.PRIMARY_SETS),
+                             "first_view": primary_view(views), "requested_first_view": sv.PRIMARY_VIEW,
+                             "confirmatory": False},
                 config=str(cd.operative_config()), scorer=scorer,
                 inputs={"T_trial_measures.parquet": params.data_meta or "unavailable"},
                 n_cells=total, started=start, ended=_dt.datetime.now().isoformat(timespec="seconds"))

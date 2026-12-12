@@ -638,15 +638,19 @@ def test_analyze_writes_every_t1_t3_table_and_the_primary_family(tmp_path):
     assert len(t) == 2 * 3 * 2 * len(sv.MEASURES)                       # views x sets x (date, none) x measures
     assert t["exploratory"].all() and t[["rho_lo", "rho_hi"]].notna().all().all()   # D2: every p exploratory
     view, k = sv.PRIMARY_VIEW, N_DISTINCT[sv.PRIMARY_VIEW]                 # read, never typed: the user may flip it
-    p = t[t["primary"]]
-    assert p["set"].tolist() == list(sv.SETS) and set(p["family"]) == {"primary"}
+    assert "primary" not in t.columns and not t["family"].eq("primary").any()      # R4/D2: neither view is primary
+    p = t[t["three_set"] & (t["view"] == view)]
+    assert p["set"].tolist() == list(sv.SETS) and set(p["family"]) == {f"T1|date|{view}|{sv.PRIMARY_MEASURE}"}
     assert set(zip(p["measure"], p["view"], p["stratified"].astype(bool))) == {(sv.PRIMARY_MEASURE, view, True)}
     assert np.allclose(p["p_holm"], fs.holm(p["p"].to_numpy()))       # Holm across the three sets (D1)
+    twin = t[t["three_set"] & (t["view"] == _other(view))]
+    assert set(twin["family"]) == {f"T1|date|{_other(view)}|{sv.PRIMARY_MEASURE}"}
+    assert np.allclose(twin["p_holm"], fs.holm(twin["p"].to_numpy()))
     assert set(zip(p["n_distinct"], p["p_min"], p["exact"].astype(bool))) == {(k, 1 / k, True)}
     for v in sv.VIEWS:
         assert set(t.loc[t["stratified"] & (t["view"] == v), "n_distinct"]) == {N_DISTINCT[v]}
     pr = r["T1_primary"]
-    assert pr["role"].tolist() == ["primary"] * 3 + ["other_view_check"] * 3
+    assert pr["role"].tolist() == ["descriptive"] * 6
     assert pr["view"].tolist() == [view] * 3 + [_other(view)] * 3 and pr["set"].tolist() == list(sv.SETS) * 2
     assert pr["set_label"].tolist() == [cd.SENSITIVITY_SET_LABELS[s] for s in sv.SETS] * 2
     assert set(r["T1_calibration"]["scenario"]) == set(ps.SCENARIOS)
@@ -658,7 +662,7 @@ def test_analyze_writes_every_t1_t3_table_and_the_primary_family(tmp_path):
 
 
 def test_add_holm_adjusts_within_each_family():
-    t = pd.DataFrame(dict(family=["primary"] * 3 + ["T1|date|day_window|pre"] * 2,
+    t = pd.DataFrame(dict(family=["T1|date|day_window|pre_frac_moving"] * 3 + ["T1|date|day_window|pre"] * 2,
                           p=[0.03, 0.01, 0.04, 0.01, 0.04]))
     assert np.allclose(ps.add_holm(t)["p_holm"], [0.06, 0.03, 0.06, 0.02, 0.04])
 
@@ -711,11 +715,11 @@ def test_analyze_skips_all_hours_when_unavailable(tmp_path, monkeypatch):
     r = _analyzed(tmp_path, with_out_of_window=False, allow_day_window_only=True)
     assert set(r["T1_trend_tests"]["view"]) == {"day_window"}
     pr = r["T1_primary"]
-    assert pr["role"].tolist() == ["primary"] * 3 and set(pr["view"]) == {"day_window"}   # falls back, never empty
+    assert pr["role"].tolist() == ["descriptive"] * 3 and set(pr["view"]) == {"day_window"}   # falls back, never empty
     assert (r["T3_placement"]["view"] == "day_window").all()
     meta = json.loads((tmp_path / "out" / "T_run_meta.json").read_text())
     assert meta["views"]["all_hours"] is False
-    assert (meta["primary"]["view"], meta["primary"]["requested_view"]) == ("day_window", "all_hours")
+    assert (meta["descriptive"]["first_view"], meta["descriptive"]["requested_first_view"]) == ("day_window", "all_hours")
 
 
 def test_primary_view_is_one_switch_and_is_not_cached(tmp_path, monkeypatch):
@@ -732,15 +736,15 @@ def test_primary_view_is_one_switch_and_is_not_cached(tmp_path, monkeypatch):
     r = ps.analyze(meas, make_layer()["traces"], out_dir=tmp_path / "out", cache_dir=tmp_path / "cells",
                    params=FAST, workers=1)                                # same cache: nothing recomputed
     t = r["T1_trend_tests"].set_index("test_id")
-    p = t[t["primary"]]
-    assert set(p["view"]) == {new} and set(p["n_distinct"]) == {N_DISTINCT[new]} and set(p["family"]) == {"primary"}
-    assert t.loc[f"trend|{old}|pre|{sv.PRIMARY_MEASURE}|date", "family"] == f"T1|date|{old}|pre"
+    p = t[t["three_set"]]
+    assert set(p["view"]) == {new, old} and set(p["family"]) == {f"T1|date|{v}|{sv.PRIMARY_MEASURE}" for v in (new, old)}
     pr = r["T1_primary"]
-    assert pr.loc[pr["role"] == "primary", "view"].unique().tolist() == [new]
-    assert pr.loc[pr["role"] == "other_view_check", "view"].unique().tolist() == [old]
+    assert set(pr["role"]) == {"descriptive"} and pr["view"].tolist()[:3] == [new] * 3     # the switch only orders rows
+    assert pr["view"].tolist()[3:] == [old] * 3
     meta = json.loads((tmp_path / "out" / "T_run_meta.json").read_text())
-    assert meta["primary"]["view"] == new == meta["primary"]["requested_view"]
-    assert meta["primary"]["confirmatory"] is False
+    assert "primary" not in meta
+    assert meta["descriptive"]["first_view"] == new == meta["descriptive"]["requested_first_view"]
+    assert meta["descriptive"]["confirmatory"] is False
 
 
 def test_per_only_3oct_flies_keep_per_rows_and_drop_from_abdomen_rows(tmp_path):
