@@ -929,6 +929,16 @@ def fig_p1(inp):
     ax.set_xlabel("UMAP 1 (arbitrary units)")
     ax.set_ylabel("UMAP 2 (arbitrary units)")
     fig_style.style_axes(ax)
+    fig.canvas.draw()                                        # keep every label inside the axes (shift, never clip)
+    box = ax.get_window_extent()
+    inv = ax.transData.inverted()
+    for t in [t for t in ax.texts if " · " in t.get_text()]:
+        bb = t.get_window_extent()
+        dx = max(0.0, box.x0 + 2 - bb.x0) - max(0.0, bb.x1 - (box.x1 - 2))
+        if dx:
+            x0, y0 = t.get_position()
+            px = ax.transData.transform((x0, y0))
+            t.set_position(tuple(inv.transform((px[0] + dx, px[1]))))
     return fig
 
 
@@ -1123,7 +1133,7 @@ def fig_p4(inp):
             if _set_of(s["label"]) != "pooled" and not under[s["label"]] and d["lo"].notna().any():
                 ax.fill_between(d["t_s"], d["lo"], d["hi"], color=col, alpha=0.15, lw=0)
             ends.append((float(d["usage"].iloc[-1]), _short_state(s["label"]), float(d["t_s"].iloc[-1])))
-        gap = 0.055 * min(1.0, ymax * 1.08)
+        gap = 0.085 * min(1.0, ymax * 1.08)
         last_y = -9.0
         for y, nm_, tx in sorted(ends):                      # direct labels at the right end, nudged apart
             yy = max(y, last_y + gap)

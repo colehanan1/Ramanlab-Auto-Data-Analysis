@@ -298,3 +298,27 @@ def test_text_is_ink_and_p1_p3_use_no_family_hue(figs):
         assert not bad, (name, sorted(bad)[:3])
     for name in ("P1_umap_motifs.png", "P3_ethogram_onset.png"):
         assert not _colors(figs[name]) & {to_hex(c) for c in fig_style.CATEGORICAL}, name
+
+
+def test_p1_labels_stay_inside_the_axes(figs):
+    fig = figs["P1_umap_motifs.png"]
+    fig.canvas.draw()
+    ax = next(a for a in fig.axes if a.get_visible() and a.has_data() and a.get_label() != "<colorbar>")
+    box = ax.get_window_extent()
+    labels = [t for t in ax.texts if " · " in t.get_text()]
+    assert labels
+    for t in labels:
+        bb = t.get_window_extent()
+        assert bb.x0 >= box.x0 - 1 and bb.x1 <= box.x1 + 1, t.get_text()
+
+
+def test_p4_direct_labels_do_not_overlap(figs):
+    fig = figs["P4_usage_over_time.png"]
+    fig.canvas.draw()
+    for ax in fig.axes:
+        if not ax.get_visible() or not ax.has_data():
+            continue
+        boxes = [t.get_window_extent() for t in ax.texts if t.get_text() in {"pre", "post", "pooled", "Odor10sP"}]
+        for i, a in enumerate(boxes):
+            for b in boxes[i + 1:]:
+                assert not (a.overlaps(b) and min(a.y1, b.y1) - max(a.y0, b.y0) > 1.0)
