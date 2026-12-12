@@ -698,6 +698,8 @@ def test_analyze_with_3oct_writes_t2_tables_with_batch_tests(tmp_path):
     assert len(t2) == len(sv.MEASURES) + len(sv.T2_SIGNALS) * len(sv.T2_TEST_SETS) * len(sv.T2_WINDOWS)
     assert (t2["n_batches_trained"] == 11).all() and (t2["n_batches_control"] == 10).all()
     assert (t2["n_distinct"] == 352_716).all() and (t2["mdd"] > 0).all()
+    assert "exploratory" in t2.columns and t2["exploratory"].astype(bool).all()      # R5: its own exploratory family
+    assert pd.read_csv(tmp_path / "out" / "T2_tests.csv")["exploratory"].astype(bool).all()
     c = r["T2_curves"]
     assert c["odor_set"].nunique() == 9 and set(c["group"]) == {"trained", "control"}
     allp = c[(c["signal"] == "per_eu") & (c["odor_set"] == "all")].groupby("group")[["n_flies", "n_batches"]].first()
@@ -826,6 +828,7 @@ def test_every_figure_has_a_question_title_n_and_no_t1_test_claim(tmp_path):
         if name.startswith("T2_"):
             assert "trained vs control (batch-confounded)" in title and "tested after training" in sub, name
             assert part_n in sub and "batches" in sub, name              # n per group and per part (B7)
+            assert "exploratory (3Oct July is its own family, R5)" in sub, name
         if name.startswith("T2_traces"):
             assert "0.1 s bins, 0.5 s running mean" in sub and "median across trials" in sub, name
         if name.startswith("T1_") and name != "T1_design.png":

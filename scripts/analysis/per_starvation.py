@@ -560,7 +560,9 @@ def analyze(meas: pd.DataFrame, traces, *, out_dir: Path, cache_dir: Path, param
     if len(oct3):
         t2 = fr["t2"]
         t2 = t2[T2_FIELDS + [c for c in t2.columns if c not in T2_FIELDS]]
-        res["T2_tests"] = add_holm(t2)
+        t2 = add_holm(t2)
+        t2["exploratory"] = True      # R5: 3Oct July is its own exploratory family (batches nested in group)
+        res["T2_tests"] = t2
         res["T2_curves"] = _t2_curves(oct3, state["traces"])
     else:
         for stale in ("T2_tests.csv", "T2_curves.csv"):
@@ -1165,7 +1167,8 @@ def fig_t2_traces(curves, signal, by_odor):
                         left=0.07,
                         right=0.93, wspace=0.42, hspace=0.85)
     sub = ("abdomen: median across trials; PER: mean across trials; 0.1 s bins, 0.5 s running mean; no band; tested "
-           f"after training; {t2_n_text(curves)}; tests are in T2_windows.png (batch permutation, Holm, MDD)")
+           f"after training; {t2_n_text(curves)}; tests are in T2_windows.png (batch permutation, Holm, MDD); "
+           f"{T2_EXPL}")
     _header(fig, "Do 3Oct July flies move the abdomen and proboscis differently, trained vs control "
                  "(batch-confounded)?", sub)
     return fig
@@ -1199,6 +1202,7 @@ def _test_set_label(s: str) -> str:
 
 
 T2_SUB = "tested after training; "
+T2_EXPL = "exploratory (3Oct July is its own family, R5)"
 T2_TAIL = " (batch label permutation, batches nested in group, Holm, MDD)"
 
 
@@ -1238,7 +1242,7 @@ def fig_t2_windows(tests, curves):
     _t2_legend(fig)
     sub = (f"pooled trial means with fly-bootstrap 95 % CI; {T2_SUB}{t2_n_text(curves)}; p from a batch-label "
            "permutation (batches nested in group, n_distinct assignments); Holm within each signal x odor set; "
-           "MDD = minimum detectable difference")
+           f"MDD = minimum detectable difference; {T2_EXPL}")
     _header(fig, "Do 3Oct July flies differ in each odor window, trained vs control (batch-confounded)?", sub)
     return fig
 
@@ -1270,7 +1274,8 @@ def fig_t2_measures(tests, curves):
     fig.subplots_adjust(top=0.90 - 0.8 / H, bottom=0.08, left=0.05, right=0.99, hspace=0.62, wspace=0.28)
     _t2_legend(fig)
     sub = ("pooled trial means with fly-bootstrap 95 % CI; all odors; tested after training; "
-           f"{t2_n_text(curves)}; p from a batch-label permutation, Holm across the 11 measures, MDD")
+           f"{t2_n_text(curves)}; p from a batch-label permutation, Holm across the 11 measures, MDD; "
+           f"{T2_EXPL}")
     _header(fig, "Do 3Oct July flies differ in rest, pre-odor activity and odor responses, trained vs control "
                  "(batch-confounded)?", sub)
     return fig
