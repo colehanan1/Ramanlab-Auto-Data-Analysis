@@ -34,7 +34,7 @@ SCORE_BIN_LAB = {"-1/0/1": "−1 / 0 / 1", "2": "2", ">=3": "≥ 3"}
 WITH, ALONE = "Abdomen moves with the PER", "PER alone (abdomen at rest)"
 
 
-IS_3OCT = td.COHORT.key == "3oct-july"
+IS_3OCT = td.COHORT.key != "odor10sp"   # every Training-vs-Control cohort (3Oct July, Odor30s10sP, pooled)
 TRAINED_GRP, CONTROL_GRP = f"{td.COHORT.label} Trained", f"{td.COHORT.label} Control"
 
 
@@ -48,9 +48,9 @@ def _sets(df):
 
 def _t_vs_c(ev, y):
     """Training vs Control on one per-event measure: GEE (Gaussian) clustered by fly."""
-    from per_abdomen_phase import _gee
-    d = ev[ev["group"].isin([TRAINED_GRP, CONTROL_GRP])]
-    r = _gee(d, y, "group", CONTROL_GRP, family="gaussian")
+    from per_abdomen_phase import PAIR_TERM, _gee, _with_pair
+    d = _with_pair(ev[ev["group"].isin([TRAINED_GRP, CONTROL_GRP])])
+    r = _gee(d, y, "group", CONTROL_GRP, family="gaussian", covars=PAIR_TERM)
     return (np.nan, np.nan) if r.empty or "p" not in r else (float(r["coef"].iloc[0]), float(r["p"].iloc[0]))
 
 
@@ -134,9 +134,11 @@ def f1(ev, z, plt):
         _title(fig, f"{td.COHORT.label}: abdomen bend around a PER, Training vs Control",
                "Mean abdomen bend relative to the second before PER onset (± 95 % CI over events). Right: mean change "
                "in the grey window,\nfly-clustered 95 % CI; test = GEE clustered by fly. Training vs Control (GEE): "
-               f"extensions {_p(pe[0])}, tucks {_p(pe[1])}. Unlike Sensitivity\n(tucks −3.8°, extensions +8.6°), "
-               "July extensions barely bend and tucks bend up. The sign is set from the proboscis side, so a "
-               "mirrored rig cannot flip it.")
+               f"extensions {_p(pe[0])}, tucks {_p(pe[1])}."
+               + ("\nUnlike Sensitivity (tucks −3.8°, extensions +8.6°), July extensions barely bend and tucks "
+                  "bend up." if td.COHORT.key == "3oct-july" else
+                  (" GEE adds the source pair as a covariate." if td.COHORT.is_pooled else ""))
+               + " The sign is set from the proboscis side, so a mirrored rig cannot flip it.")
         return fig
     _title(fig, "After a tuck the abdomen bends down; after an extension it bends up",
            "Mean abdomen bend relative to the second before PER onset (± 95 % CI over events). Right: mean change in "

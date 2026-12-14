@@ -36,7 +36,8 @@ from per_analysis.tucks import ClearParams  # noqa: E402
 
 def starved_short(cohort: Cohort) -> dict[str, str]:
     """Tick labels of the starved pair: '<cohort label>\nTrained' / '...\nControl'."""
-    return {cohort.training: f"{cohort.label}\nTrained", cohort.control: f"{cohort.label}\nControl"}
+    return {k: v for p in cohort.pairs for k, v in ((p.training, f"{p.label}\nTrained"),
+                                                       (p.control, f"{p.label}\nControl"))}
 
 
 STARVED = COHORT.datasets                       # [training, control]
@@ -52,7 +53,9 @@ _LOGS = Path("/home/ramanlab/Documents/cole/VSCode/Ramanlab-Auto-Data-Analysis/l
 #: abdomen overlay per cohort (only mounting.curl_rise_deg / curl_min_s are read: 10 deg / 0.3 s in both)
 OVERLAYS = {"odor10sp": _LOGS / "abdomen_odor10sp_2026-12-09" / "abdomen_odor10sp.yaml",
             "3oct-july": _LOGS / "abdomen_3oct_july_2026-12-10" / "abdomen_3oct_july.yaml",
-            "3oct-odor30s10sp": _LOGS / "abdomen_3oct_odor30s10sp_2026-12-14" / "abdomen.yaml"}
+            "3oct-odor30s10sp": _LOGS / "abdomen_3oct_odor30s10sp_2026-12-14" / "abdomen.yaml",
+            # pooled: any member overlay (curl_rise_deg 10 / curl_min_s 0.3 in all three; pinned by a test)
+            "starved-pooled": _LOGS / "abdomen_odor10sp_2026-12-09" / "abdomen_odor10sp.yaml"}
 OVERLAY = OVERLAYS[COHORT.key]
 #: starved cohorts that span a within-cohort date shift: (cut date, label before, label from).
 #: Odor10sP: Nov 24 vs Dec 4-8. 3Oct July (Jul 20-30) has none.
@@ -108,8 +111,8 @@ def cmd_build(a) -> None:
     idx = build_index()
     t = act.activity_table(idx, td.eye_scale_table(), p, abd_root=td.ABDOMEN_ROOT, curl=curl, workers=a.workers)
     t["starved"] = t["dataset"].isin(STARVED)
-    t["group"] = np.where(t["dataset"].eq(STARVED[0]), TRAINED,
-                          np.where(t["dataset"].eq(STARVED[1]), CONTROL, "Unstarved"))
+    t["group"] = np.where(t["dataset"].isin(COHORT.trainings), TRAINED,
+                          np.where(t["dataset"].isin(COHORT.controls), CONTROL, "Unstarved"))
     t["tod_bin"] = t["start_hour"].map(act.hour_bin)
     TABLE.parent.mkdir(parents=True, exist_ok=True)
     t.drop(columns=[c for c in ("in_window",) if c in t]).to_csv(TABLE, index=False)
@@ -127,6 +130,14 @@ def load_table() -> pd.DataFrame:
     return t
 
 
+def _tvc(sub: pd.DataFrame, measures, **kw) -> pd.DataFrame:
+    """Trained vs Control per-fly comparison; a pooled cohort permutes within each source pair."""
+    if COHORT.is_pooled:
+        return act.compare_groups(sub.assign(pair=sub["dataset"].map(COHORT.pair_of)), "group", TRAINED, CONTROL,
+                                  measures, strata="pair", **kw)
+    return act.compare_groups(sub, "group", TRAINED, CONTROL, measures, **kw)
+
+
 def n_text(t: pd.DataFrame, pf: pd.DataFrame, m: str) -> str:
     return f"n = {int(pf[m].notna().sum())} flies / {int(t[m].notna().sum())} trials"
 
@@ -142,7 +153,8 @@ def comparisons(t: pd.DataFrame, measures: list[str], out: Path, n_perm: int) ->
         pf.to_csv(out / f"per_fly_{view}.csv", index=False)
         for fam, sub, col, a, b in (("starved_vs_unstarved", pf, "starved", True, False),
                                     ("trained_vs_control", pf[pf["starved"]], "group", TRAINED, CONTROL)):
-            r = act.compare_groups(sub, col, a, b, measures, n_perm=n_perm, min_n=MIN_FLIES)
+            r = (_tvc(sub, measures, n_perm=n_perm, min_n=MIN_FLIES) if fam == "trained_vs_control" else
+                 act.compare_groups(sub, col, a, b, measures, n_perm=n_perm, min_n=MIN_FLIES))
             ta = tv[tv["fly_id"].isin(sub.loc[sub[col] == a, "fly_id"])]
             tb = tv[tv["fly_id"].isin(sub.loc[sub[col] == b, "fly_id"])]
             r["n_trials_a"] = [int(ta[m].notna().sum()) for m in measures]
@@ -197,7 +209,7 @@ def trained_vs_control_by_rig(pf: pd.DataFrame, measures: list[str], *, n_perm: 
     for rig in sorted(s["rig"].dropna().unique()):
         sub = s[s["rig"] == rig]
         if sub["group"].isin([TRAINED, CONTROL]).any():
-            r = act.compare_groups(sub, "group", TRAINED, CONTROL, measures, n_perm=n_perm, min_n=MIN_FLIES)
+            r = _tvc(sub, measures, n_perm=n_perm, min_n=MIN_FLIES)
             rows.append(r.assign(rig=int(rig), comparison="trained_vs_control_within_rig"))
     return pd.concat(rows, ignore_index=True) if rows else pd.DataFrame()
 
@@ -208,7 +220,8 @@ def _starved_frame(d: pd.DataFrame) -> pd.DataFrame:
 
 def _trained_frame(d: pd.DataFrame) -> pd.DataFrame:
     d = d[d["starved"].astype(bool)]
-    return d.assign(trained=d["group"].eq(TRAINED).astype(int))
+    d = d.assign(trained=d["group"].eq(TRAINED).astype(int))
+    return d.assign(pair=d["dataset"].map(COHORT.pair_of)) if COHORT.is_pooled else d
 
 
 def _models(t: pd.DataFrame, measures: list[str], *, col: str, formula: str, prep) -> pd.DataFrame:
@@ -221,7 +234,8 @@ def _models(t: pd.DataFrame, measures: list[str], *, col: str, formula: str, pre
     for view in ("all", "first"):
         d = prep((t[t["odor_set"]] if view == "all" else t[t["first_trial"]]).copy())
         for m in measures:
-            dm = d[["fly_id", col, "start_hour", "rig", m]].dropna().rename(columns={m: "value"})
+            extra = ["pair"] if "C(pair)" in formula else []
+            dm = d[["fly_id", col, "start_hour", "rig", m] + extra].dropna().rename(columns={m: "value"})
             if dm[col].nunique() < 2 or dm.groupby(col)["fly_id"].nunique().min() < MIN_FLIES:
                 continue
             f = formula
@@ -264,7 +278,8 @@ def mixed_models(t: pd.DataFrame, measures: list[str], out: Path) -> pd.DataFram
 def trained_models(t: pd.DataFrame, measures: list[str], out: Path) -> pd.DataFrame:
     """Starved flies only: ``value ~ C(trained) + start_hour + C(rig)`` (trained vs control
     adjusted for rig and start hour), same model types as ``mixed_models``."""
-    res = _models(t, measures, col="trained", formula="value ~ C(trained) + start_hour + C(rig)", prep=_trained_frame)
+    res = _models(t, measures, col="trained", prep=_trained_frame,
+                  formula="value ~ C(trained) + start_hour + C(rig)" + (" + C(pair)" if COHORT.is_pooled else ""))
     res.to_csv(out / "models_trained_hour_rig.csv", index=False)
     (out / "models_trained_hour_rig.txt").write_text(res.attrs["text"])
     return res
@@ -288,8 +303,8 @@ def session_drift(t: pd.DataFrame, measures: list[str], out: Path, n_perm: int) 
     d = delta.reset_index()
     pd.concat([act.compare_groups(d, "starved", True, False, measures, n_perm=n_perm,
                                   min_n=MIN_FLIES).assign(comparison="starved_vs_unstarved"),
-               act.compare_groups(d[d["starved"].astype(bool)], "group", TRAINED, CONTROL, measures, n_perm=n_perm,
-                                  min_n=MIN_FLIES).assign(comparison="trained_vs_control")],
+               _tvc(d[d["starved"].astype(bool)], measures, n_perm=n_perm,
+                    min_n=MIN_FLIES).assign(comparison="trained_vs_control")],
               ignore_index=True).to_csv(out / "session_drift_tests.csv", index=False)
 
 
@@ -431,8 +446,7 @@ def pooled_event_rates(t: pd.DataFrame, out: Path, n_perm: int) -> None:
     pf.to_csv(out / "event_rates_pooled_per_fly.csv", index=False)
     meas = ["ext_rate_pooled", "tuck_rate_pooled"]
     res = [act.compare_groups(pf, "starved", True, False, meas, n_perm=n_perm, min_n=MIN_FLIES).assign(comparison="starved_vs_unstarved"),
-           act.compare_groups(pf[pf["starved"]], "group", TRAINED, CONTROL, meas, n_perm=n_perm,
-                              min_n=MIN_FLIES).assign(comparison="trained_vs_control")]
+           _tvc(pf[pf["starved"]], meas, n_perm=n_perm, min_n=MIN_FLIES).assign(comparison="trained_vs_control")]
     pd.concat(res, ignore_index=True).to_csv(out / "event_rates_pooled_tests.csv", index=False)
     coh = o.groupby(["dataset", "starved"]).agg(n_flies=("fly_id", "nunique"), n_trials=("fly_id", "size"),
                                                 minutes=("minutes", "sum"), extensions=("n_ext_pre", "sum"),
@@ -519,7 +533,7 @@ def fig_groups(t, r, measures, out, part, view) -> None:
         labels = []
         for x, ds in enumerate(COHORT_ORDER):
             v = pf.loc[pf["dataset"] == ds, m]
-            _dots(ax, x, v, STARVED_C if ds in STARVED else UNSTARVED_C, rng, hollow=ds == STARVED[1])
+            _dots(ax, x, v, STARVED_C if ds in STARVED else UNSTARVED_C, rng, hollow=ds in COHORT.controls)
             nt = int(tv.loc[tv["dataset"] == ds, m].notna().sum())
             labels.append(f"{SHORT[ds]}\n{int(v.notna().sum())} flies\n{nt} trials")
         ax.axvline(1.5, color=GRID, lw=1.2)

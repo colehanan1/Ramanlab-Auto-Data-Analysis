@@ -1177,20 +1177,25 @@ def cmd_simple(a) -> None:
         dd.mkdir(parents=True, exist_ok=True)
     n = 0
     if not IS_O10 or a.grid:    # one figure, every odor (user 2026-12-11)
-        tr = COHORT.trained_odor
+        trs = tuple(pr.trained_odor for pr in COHORT.pairs)      # one per pair when pooled
         rows = [("All real odors pooled" if (~real & starved).any() else "All odors pooled", real)]
         for o, ol in ODORS:
             om = t["odor"].eq(o)
             if (om & starved).any():
-                rows.append((ol + (" ★ trained odor" if o.startswith(tr) else ""), om))
-        cols = [(f"{LBL} Training", t["dataset"].eq(STARVED[0])), (f"{LBL} Control", t["dataset"].eq(STARVED[1]))]
-        nrep = int(t[starved & t["odor"].str.startswith(tr)].groupby("fly_id").size().max())
+                rows.append((ol + (" ★ trained odor" + (f" ({', '.join(pr.label for pr in COHORT.pairs if o.startswith(pr.trained_odor))})"
+                                              if COHORT.is_pooled else "") if o.startswith(trs) else ""), om))
+        cols = [(f"{LBL} Training", t["dataset"].isin(COHORT.trainings)),
+                (f"{LBL} Control", t["dataset"].isin(COHORT.controls))]
+        nrep = int(t[starved & t["odor"].str.startswith(trs)].groupby("fly_id").size().max())
         f = _grid_fig(t, sig, x, rows, cols, plt, f"{LBL}: {ABD['name']} and PER around each odor, "
                       "Training vs Control",
                       base + f" Shaded = {STARVED_S:.0f} s odor. Each row has its own scales, shared by its two "
-                      f"panels. Each fly has 1 trial per odor ({nrep} for the trained odor, " +
+                      f"panels. " + ("Pairs pooled: " + ", ".join(f"{pr.label} ({pr.odor_s:g} s odor)"
+                                                                    for pr in COHORT.pairs) + "."
+                                     if COHORT.is_pooled else
+                      f"Each fly has 1 trial per odor ({nrep} for the trained odor, " +
                       (f"trials {COHORT.repeat_trials[0]} and {COHORT.repeat_trials[1]})." if COHORT.repeat_trials[0]
-                       else f"one shuffled into trials 1–8 and trial {COHORT.repeat_trials[1]})."))
+                       else f"one shuffled into trials 1–8 and trial {COHORT.repeat_trials[1]}).")))
         out = OUT11 / ("trained_vs_control_all_odors.png" if not IS_O10 else
                        "3_starved_trained_vs_control_all_odors.png")
         f.savefig(out, dpi=110)
@@ -1200,8 +1205,8 @@ def cmd_simple(a) -> None:
     for o, ol, fn in odors:
         om = real if o is None else t["odor"].eq(o)
         if not IS_O10:
-            f = _groups_fig(t, sig, x, [(f"{LBL} trained (testing)", t["dataset"].eq(STARVED[0]) & om),
-                                        (f"{LBL} control (testing)", t["dataset"].eq(STARVED[1]) & om)],
+            f = _groups_fig(t, sig, x, [(f"{LBL} trained (testing)", t["dataset"].isin(COHORT.trainings) & om),
+                                        (f"{LBL} control (testing)", t["dataset"].isin(COHORT.controls) & om)],
                             plt, f"{ol[0].upper() + ol[1:]}: {LBL}, trained vs control",
                             base + f" Same scales in both panels. Shaded = {STARVED_S:.0f} s odor.")
             f.savefig(dirs["3_starved_trained_vs_control"] / f"{fn}.png", dpi=120)

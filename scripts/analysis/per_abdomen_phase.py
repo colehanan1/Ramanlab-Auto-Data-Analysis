@@ -52,8 +52,18 @@ SCORE_KEY = ["dataset", "fly", "fly_number", "trial_label"]
 
 
 def group_of(ds: str, cohort=COHORT) -> str:
-    return {cohort.training: f"{cohort.label} Trained", cohort.control: f"{cohort.label} Control"}.get(
-        ds, "Sensitivity" if ds in SENS else "Pair")
+    if ds in cohort.trainings:
+        return f"{cohort.label} Trained"
+    if ds in cohort.controls:
+        return f"{cohort.label} Control"
+    return "Sensitivity" if ds in SENS else "Pair"
+
+
+PAIR_TERM = " + C(pair)" if COHORT.is_pooled else ""    # pooled cohort: source pair as a covariate
+
+
+def _with_pair(d: pd.DataFrame) -> pd.DataFrame:
+    return d.assign(pair=d["dataset"].map(COHORT.pair_of)) if COHORT.is_pooled else d
 
 
 def merge_model_scores(prod: pd.DataFrame, extra: pd.DataFrame | None, datasets) -> pd.DataFrame:
@@ -289,10 +299,11 @@ def _score_bin(s) -> str | float:
     return ">=3" if s >= 3 else ("2" if s == 2 else "-1/0/1")
 
 
-def _gee(df: pd.DataFrame, y: str, x: str, ref: str, family="binomial") -> pd.DataFrame:
+def _gee(df: pd.DataFrame, y: str, x: str, ref: str, family="binomial", covars: str = "") -> pd.DataFrame:
     import statsmodels.api as sm
     import statsmodels.formula.api as smf
-    d = df[[y, x, "fly_id"]].dropna()
+    extra = [c for c in ("pair",) if f"C({c})" in covars]
+    d = df[[y, x, "fly_id"] + extra].dropna()
     if d[x].nunique() < 2 or len(d) < 10:
         return pd.DataFrame()
     if family == "binomial":
@@ -304,12 +315,12 @@ def _gee(df: pd.DataFrame, y: str, x: str, ref: str, family="binomial") -> pd.Da
                                  for l in sorted(d[x].unique()) if l != ref])
     fam = sm.families.Binomial() if family == "binomial" else sm.families.Gaussian()
     try:
-        r = smf.gee(f"{y} ~ C({x}, Treatment('{ref}'))", "fly_id", d.assign(**{y: d[y].astype(float)}),
+        r = smf.gee(f"{y} ~ C({x}, Treatment('{ref}')){covars}", "fly_id", d.assign(**{y: d[y].astype(float)}),
                     family=fam, cov_struct=sm.cov_struct.Exchangeable()).fit()
     except Exception as exc:  # noqa: BLE001
         return pd.DataFrame([dict(term="failed", note=str(exc)[:80])])
     rows = []
-    for term in r.params.index[1:]:
+    for term in [t for t in r.params.index[1:] if t.startswith(f"C({x}")]:   # covariate terms left out
         lvl = term.split("[T.")[-1].rstrip("]")
         rows.append(dict(term=f"{lvl} vs {ref}", coef=r.params[term], p=r.pvalues[term], n_obs=len(d),
                          n_flies=d["fly_id"].nunique()))
@@ -338,8 +349,12 @@ def cmd_analyze(a) -> None:
     tr, ev = tr[tr["group"].ne("Pair")], ev[ev["group"].ne("Pair")]
     ev["with_abdomen"] = ev["cls"].ne("no abdomen movement")
     md = ["# G — PER vs abdomen movement phase", "",
-          f"Starved cohort: **{COHORT.label}** ({ODOR10SP[0]} = trained, {ODOR10SP[1]} = control; "
-          f"{COHORT.odor_s:g} s odor). Comparison: the 4 Sensitivity cohorts (unstarved).", "",
+          (f"Starved cohort: **{COHORT.label}** = Training vs Control of "
+           + ", ".join(f"{p.label} ({p.odor_s:g} s odor)" for p in COHORT.pairs)
+           + ". Trained vs Control GEEs carry the source pair as a covariate; permutations stay within pair."
+           if COHORT.is_pooled else
+           f"Starved cohort: **{COHORT.label}** ({ODOR10SP[0]} = trained, {ODOR10SP[1]} = control; "
+           f"{COHORT.odor_s:g} s odor).") + " Comparison: the 4 Sensitivity cohorts (unstarved).", "",
           "Abdomen movement = bend >= 10° from a local rest, up OR down, >= 0.3 s, lasting until it is back",
           "at rest (user rule 2026-12-09). PER events from the main YOLO model's tracking: extensions",
           "(>= 0.25 eye widths above rest, >= 0.3 s) and the frozen clear-tuck detector. Chance = the same",
@@ -539,7 +554,9 @@ def cmd_analyze(a) -> None:
                          np.where(pf["batch"].str.startswith("november"), "starved Nov 24", "starved Dec")
                          if COHORT.key == "odor10sp" else "starved")
     meas = ["move_per_min_pre", "frac_moving_pre"]
-    parts = [act.compare_groups(pf[pf["starved"]], "dataset", ODOR10SP[0], ODOR10SP[1], meas).assign(
+    parts = [(act.compare_groups(_with_pair(pf[pf["starved"]]), "group", TRAINED_GRP, CONTROL_GRP, meas, strata="pair")
+              if COHORT.is_pooled else
+              act.compare_groups(pf[pf["starved"]], "dataset", ODOR10SP[0], ODOR10SP[1], meas)).assign(
                  comparison="trained vs control"),
              act.compare_groups(pf[pf["starved"] | pf["dataset"].isin(E_UNSTARVED)], "starved", True, False, meas
                                 ).assign(comparison="starved vs unstarved (Part E set)"),
@@ -563,7 +580,7 @@ def cmd_analyze(a) -> None:
                "ones from November.", ""]
 
     # G7 trained vs control, directly (GEE clustered by fly; Holm across the table)
-    ev7 = ev[ev["group"].isin([TRAINED_GRP, CONTROL_GRP])].assign(
+    ev7 = _with_pair(ev[ev["group"].isin([TRAINED_GRP, CONTROL_GRP])]).assign(
         coupled=lambda d: d["cls"].isin(COUPLED).astype(float), with_abd=lambda d: d["with_abdomen"].astype(float))
     rows7 = []
     for kind, g in ev7.groupby("kind"):
@@ -573,16 +590,17 @@ def cmd_analyze(a) -> None:
                 gg = g[g["group"].eq(grp)]
                 rows7.append(dict(kind=kind, measure=lab, group=grp, n_events=len(gg),
                                   n_flies=gg["fly_id"].nunique(), pct=100 * gg[y].mean() if len(gg) else np.nan))
-            r = _gee(g, y, "group", CONTROL_GRP)
+            r = _gee(g, y, "group", CONTROL_GRP, covars=PAIR_TERM)
             if len(r):
                 rows7.append(r.assign(kind=kind, measure=lab).iloc[0].to_dict())
-    r0 = pd.read_csv(DATA / "abdomen_phase_r0.csv").merge(tr[["trial_key", "fly_id", "group"]], on="trial_key")
+    r0 = _with_pair(pd.read_csv(DATA / "abdomen_phase_r0.csv").drop(columns="dataset", errors="ignore").merge(
+        tr[["trial_key", "fly_id", "group", "dataset"]], on="trial_key"))
     r0 = r0[r0["group"].isin([TRAINED_GRP, CONTROL_GRP])]
     for grp in (TRAINED_GRP, CONTROL_GRP):
         gg = r0[r0["group"].eq(grp)]
         rows7.append(dict(kind="trial", measure="PER-abdomen speed r at lag 0", group=grp, n_events=len(gg),
                           n_flies=gg["fly_id"].nunique(), pct=gg["all"].mean()))
-    r = _gee(r0.rename(columns={"all": "r_all"}), "r_all", "group", CONTROL_GRP, family="gaussian")
+    r = _gee(r0.rename(columns={"all": "r_all"}), "r_all", "group", CONTROL_GRP, family="gaussian", covars=PAIR_TERM)
     if len(r):
         rows7.append(r.assign(kind="trial", measure="PER-abdomen speed r at lag 0").iloc[0].to_dict())
     g7 = pd.DataFrame(rows7)

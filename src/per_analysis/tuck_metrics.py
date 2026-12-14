@@ -36,12 +36,14 @@ def _bounds(row, ref) -> float:
 
 
 def window_table(events: pd.DataFrame, index: pd.DataFrame,
-                 nan_masks: Mapping[str, tuple[np.ndarray, float]] | None = None) -> pd.DataFrame:
+                 nan_masks: Mapping[str, tuple[np.ndarray, float]] | None = None,
+                 odor_cap_s: float | None = None) -> pd.DataFrame:
     """One row per trial x window: ``tucked`` (a clear tuck starts in it), ``n_tucks``,
     ``at_risk`` (not inside a tuck when the window opens), ``insufficient`` (> 20 % of its frames
     untracked, from ``nan_masks[trial_key] = (isnan per frame, fps)``), ``window_len_s``,
     plus every column of ``index``. ``events`` = clear tucks (``tuck`` True) with ``trial_key``,
-    ``onset_s``, ``end_s``."""
+    ``onset_s``, ``end_s``. ``odor_cap_s`` ends ``odor_3_end`` at onset + cap (cohorts pooled
+    across odor lengths count only the odor time they share); the other windows are unchanged."""
     ev = events[events["tuck"].astype(bool)] if "tuck" in events else events
     by_trial = {k: g for k, g in ev.groupby("trial_key")}
     rows = []
@@ -54,6 +56,8 @@ def window_table(events: pd.DataFrame, index: pd.DataFrame,
         mask = (nan_masks or {}).get(row.trial_key)
         for name, a_ref, b_ref in WINDOWS:
             a, b = max(0.0, _bounds(row, a_ref)), min(float(row.trial_end_s), _bounds(row, b_ref))
+            if odor_cap_s is not None and name == "odor_3_end":
+                b = min(b, float(row.odor_on_s) + float(odor_cap_s))
             if b <= a:
                 continue
             n = int(((on >= a) & (on < b)).sum())

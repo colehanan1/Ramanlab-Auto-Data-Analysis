@@ -38,12 +38,15 @@ TEXT, TEXT2, GRID = "#191919", "#666666", "#e6e6e6"
 BLUE, ORANGE, INDIV = "#257de0", "#f47230", "#8a8a8a"
 LBL = COHORT.label                       # "Odor10sP" / "3Oct July"
 STARVED_S = COHORT.odor_s                # the starved cohort's odor length (s)
-DATASETS = [(COHORT.training, f"{LBL} trained"), (COHORT.control, f"{LBL} control"),
+_STARVED_ROWS = [(d, f"{pr.label} {k}") for pr in COHORT.pairs
+                 for d, k in ((pr.training, "trained"), (pr.control, "control"))]
+DATASETS = _STARVED_ROWS + [
             ("IAA-Sensitivity-1-1", "IAA Sensitivity"), ("Hex-Sensitivity-1-0.1", "Hex Sensitivity"),
             ("3Oct-Sensitivity-1-0.1", "3-Oct Sensitivity"), ("Paraffin-Sensitivity-1-100", "Paraffin Sensitivity")]
 DS_LABEL = dict(DATASETS)
-ODOR10SP = DATASETS[0][0], DATASETS[1][0]
-SENS = [d for d, _ in DATASETS[2:]]
+ODOR10SP = tuple(COHORT.datasets)      # every starved dataset (all pairs when pooled)
+SENS = [d for d, _ in DATASETS[len(_STARVED_ROWS):]]
+PAIR_COV = " + C(pair)" if COHORT.is_pooled else ""
 ODORS = [("isoamylacetate-1", "IAA"), ("hexanol-0.1", "Hexanol"), ("3-octonol-0.1", "3-Octanol"),
          ("benzaldehyde-0.1", "Benzaldehyde"), ("citral-1", "Citral"), ("ethylbutyrate-1", "Ethyl butyrate"),
          ("linalool-1", "Linalool"), ("paraffinoil-100", "Paraffin oil (solvent)")]
@@ -114,18 +117,18 @@ def _fly_boot_ci(v: np.ndarray, flies: np.ndarray, n=2000, seed=0):
     return tuple(np.nanpercentile(b, [2.5, 97.5]))
 
 
-def _gee(df, y, x, ref):
+def _gee(df, y, x, ref, covars=""):
     """Gaussian GEE ``y ~ C(x)`` clustered by fly: (coef of the non-ref level, p) for 2 levels, or the
     omnibus Wald p for more."""
     import warnings
     import statsmodels.api as sm
     import statsmodels.formula.api as smf
-    d = df[[y, x, "fly_id"]].dropna()
+    d = df[[y, x, "fly_id"] + (["pair"] if "pair" in covars else [])].dropna()
     if d[x].nunique() < 2 or len(d) < 10:
         return np.nan, np.nan
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        r = smf.gee(f"{y} ~ C({x}, Treatment('{ref}'))", "fly_id", d, family=sm.families.Gaussian(),
+        r = smf.gee(f"{y} ~ C({x}, Treatment('{ref}')){covars}", "fly_id", d, family=sm.families.Gaussian(),
                     cov_struct=sm.cov_struct.Exchangeable()).fit()
         if d[x].nunique() == 2:
             return float(r.params.iloc[1]), float(r.pvalues.iloc[1])
@@ -186,7 +189,9 @@ def j_conditions(m: pd.DataFrame) -> pd.DataFrame:
     fams = [("starved vs unstarved", m[m["starved"] | m["phase"].eq("pretest")].assign(
                 grp=lambda d: np.where(d["starved"], f"starved ({LBL})", "unstarved (Sensitivity pre-test)")),
              "unstarved (Sensitivity pre-test)"),
-            ("trained vs control", m[m["starved"]].assign(grp=lambda d: d["dataset"].map(DS_LABEL)),
+            ("trained vs control", m[m["starved"]].assign(
+                grp=lambda d: np.where(d["dataset"].isin(COHORT.trainings), f"{LBL} trained", f"{LBL} control"),
+                pair=lambda d: d["dataset"].map(COHORT.pair_of)),
              f"{LBL} control")]
     rows = []
     for fam, d0, ref in fams:
@@ -201,7 +206,8 @@ def j_conditions(m: pd.DataFrame) -> pd.DataFrame:
                 dd = d.assign(**{y: d[y] * 100})
                 r[f"{y}_{'grp'}"] = dd.loc[dd["grp"].eq(other), y].mean()
                 r[f"{y}_{'ref'}"] = dd.loc[dd["grp"].eq(ref), y].mean()
-                r[f"{y}_diff"], r[f"{y}_p"] = _gee(dd, y, "grp", ref)
+                r[f"{y}_diff"], r[f"{y}_p"] = _gee(dd, y, "grp", ref,
+                                                   PAIR_COV if fam == "trained vs control" else "")
             rows.append(r)
     t = pd.DataFrame(rows)
     if t.empty:
@@ -841,8 +847,8 @@ def k_sets(cohort=COHORT) -> list:
     sets = [("Sensitivity (4 cohorts)", lambda e: e["dataset"].isin(SENS)),
             (f"{cohort.label} (trained + control)", lambda e, ds=tuple(cohort.datasets): e["dataset"].isin(ds))]
     if cohort.key != "odor10sp":
-        sets += [(f"{cohort.label} trained", lambda e, d=cohort.training: e["dataset"].eq(d)),
-                 (f"{cohort.label} control", lambda e, d=cohort.control: e["dataset"].eq(d))]
+        sets += [(f"{cohort.label} trained", lambda e, d=tuple(cohort.trainings): e["dataset"].isin(d)),
+                 (f"{cohort.label} control", lambda e, d=tuple(cohort.controls): e["dataset"].isin(d))]
     return sets
 
 

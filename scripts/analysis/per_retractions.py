@@ -116,6 +116,8 @@ def _odor10sp_events(datasets=tuple(COHORT.datasets), window=None, phases=("test
     idx["trial_end_s"] = idx["trial_key"].map(ends)
     idx["group"] = np.where(idx["dataset"].str.contains("Training"), "Training", "Control")
     idx["rig"] = idx["batch"].map(td.rig_of)
+    if COHORT.is_pooled:
+        idx["pair"] = idx["dataset"].map(COHORT.pair_of)
     return ev, idx, masks
 
 
@@ -154,7 +156,7 @@ def cmd_timing(a) -> None:
     tk = ev[ev["tuck"]].merge(idx[["trial_key", "group", "rig", "start_hour"]], on="trial_key")
     tk["t_rel"] = tk["onset_s"] - tk["odor_on_s"]
     tk.to_csv(data / "clear_tucks.csv", index=False)
-    wt = window_table(ev, idx, masks)
+    wt = window_table(ev, idx, masks, odor_cap_s=COHORT.odor_s if COHORT.is_pooled else None)
     if getattr(COHORT, "odor_alias", ()):   # e.g. 3Oct July: the "acv" channel delivered isoamyl acetate
         wt["odor"] = wt["odor"].astype(str).map(COHORT.canon_odor)
     wt["trial_pos"] = wt["trial_num"].astype(int)
@@ -162,13 +164,17 @@ def cmd_timing(a) -> None:
     wt.to_csv(data / "window_table.csv", index=False)
     n_fly = idx.groupby("group")["fly_id"].nunique().to_dict()
     n_tr = idx.groupby("group").size().to_dict()
-    lines = [f"# Part A: tuck timing ({COHORT.label}: {COHORT.training} vs {COHORT.control}, testing, "
-             f"light-only out; odor {COHORT.odor_s:g} s)", "",
+    pairs = " + ".join(f"{p.label} ({p.odor_s:g} s odor)" for p in COHORT.pairs)
+    lines = [(f"# Part A: tuck timing ({COHORT.label}: Training vs Control of {pairs}; testing, light-only "
+              f"out; the during-odor window counts only the first {COHORT.odor_s:g} s of the odor, the time "
+              "every pair shares; Training vs Control tests stratified by pair)") if COHORT.is_pooled else
+             (f"# Part A: tuck timing ({COHORT.label}: {COHORT.training} vs {COHORT.control}, testing, "
+              f"light-only out; odor {COHORT.odor_s:g} s)"), "",
              f"Flies: {n_fly}; trials: {n_tr}; clear tucks: {tk.groupby('group').size().to_dict()}", ""]
 
     # 1. onset histogram relative to odor onset
     fig, axs = plt.subplots(2, 1, figsize=(9, 5.5), sharex=True)
-    bins = tt.onset_hist_bins(COHORT.odor_s)
+    bins = tt.onset_hist_bins(max(p.odor_s for p in COHORT.pairs))
     for ax, g in zip(axs, GROUP_COLOR):
         d = tk[tk["group"] == g]
         nt = n_tr.get(g, 1)
@@ -197,8 +203,9 @@ def cmd_timing(a) -> None:
 
     # per-trial summaries: tucked during odor (onset to offset) and after odor
     odor_w = ["onset_0_1", "onset_1_3", "odor_3_end"]
+    pkeys = ["trial_key", "fly_id", "group", "odor", "rig", "trial_pos", "start_hour", "hour_bin"]
     pt = (wt.assign(odor=wt["odor"].astype(str))
-          .groupby(["trial_key", "fly_id", "group", "odor", "rig", "trial_pos", "start_hour", "hour_bin"], dropna=False)
+          .groupby(pkeys + (["pair"] if COHORT.is_pooled else []), dropna=False)
           .apply(lambda g: pd.Series(dict(
               tucked_odor=bool(g.loc[g["window"].isin(odor_w), "tucked"].any()),
               tucked_onset=bool(g.loc[g["window"].isin(odor_w[:2]), "tucked"].any()),
@@ -222,7 +229,7 @@ def cmd_timing(a) -> None:
         plt.close(fig)
         lines += [f"## {name} (tuck starting during odor)", "", _md(r.round(2)), ""]
         if name == "A3_rate_by_odor":
-            og = tt.odor_group_tests(pt, "tucked_odor")
+            og = tt.odor_group_tests(pt, "tucked_odor", strata="pair" if COHORT.is_pooled else None)
             og.to_csv(out / "A3b_odor_training_vs_control.csv", index=False)
             lines += ["## A3b: per odor, Training vs Control (tuck starting during odor; pooled Σ tucked / Σ trials; "
                       "p from permuting group labels across flies, 10,000x; Holm across odors)", "",
@@ -230,10 +237,11 @@ def cmd_timing(a) -> None:
 
     # 3. models (fly-clustered GEE)
     m = wt[~wt["insufficient"]].assign(tucked=lambda d: d["tucked"].astype(int))
-    st.save_model(st.fit_gee_logistic(m, "tucked ~ C(window) * C(group)", group="fly_id"), out / "gee_window_x_group")
+    PC = " + C(pair)" if COHORT.is_pooled else ""
+    st.save_model(st.fit_gee_logistic(m, "tucked ~ C(window) * C(group)" + PC, group="fly_id"), out / "gee_window_x_group")
     po = pt[~pt["insufficient"]].assign(y=lambda d: d["tucked_odor"].astype(int))
-    for stem, f in (("gee_odor_period", "y ~ C(group) + C(odor) + trial_pos + C(rig) + start_hour"),
-                    ("gee_odor_period_group_only", "y ~ C(group)")):
+    for stem, f in (("gee_odor_period", "y ~ C(group) + C(odor) + trial_pos + C(rig) + start_hour" + PC),
+                    ("gee_odor_period_group_only", "y ~ C(group)" + PC)):
         res = st.fit_gee_logistic(po, f, group="fly_id")
         st.save_model(res, out / stem)
         lines += [f"## {stem}: `{f}` (fly-clustered GEE, log-odds)", "", _md(res[1].round(4)), ""]
@@ -247,13 +255,15 @@ def cmd_timing(a) -> None:
             lines += [f"## {stem}, refit without the odors that never got a tuck ({', '.join(gone)})", "",
                       _md(res[1].round(4)), ""]
     no1 = po[~((po["rig"] == 1) & (po["group"] == "Training"))]
-    res = st.fit_gee_logistic(no1, "y ~ C(group) + C(odor) + trial_pos + start_hour", group="fly_id")
+    res = st.fit_gee_logistic(no1, "y ~ C(group) + C(odor) + trial_pos + start_hour" + PC, group="fly_id")
     st.save_model(res, out / "gee_odor_period_without_rig1_training")
     lines += ["## same, without the rig-1 Training flies", "", _md(res[1].round(4)), ""]
 
     # 4. paraffin (click / air only) vs each odor, onset windows (0-3 s). Paraffin has ~0 onset
     # tucks, so a logistic model separates: Fisher exact on trials (1-2 trials per fly per odor), Holm
-    ct = tt.onset_vs_reference(pt, COHORT.reference_odor)
+    pt_ref = (pt[pt["pair"].isin([p.label for p in COHORT.pairs if p.reference_odor == COHORT.reference_odor])]
+              if COHORT.is_pooled else pt)
+    ct = tt.onset_vs_reference(pt_ref, COHORT.reference_odor)
     if ct is None:
         lines += ["## A7: each odor vs paraffin at onset", "",
                   f"Skipped: {COHORT.label} has no paraffin (air/solvent) trial in its testing panel.", ""]
@@ -289,14 +299,18 @@ def cmd_timing(a) -> None:
     lines += ["## A2b: tuck onsets per minute per window (Σ tucks / Σ window time; fly bootstrap CI)", "",
               _md(pm.round(3)), ""]
 
-    # 4c. same odor first vs last: the cohort's repeated odor is always trials a and b (the rest shuffled)
-    ta, tb = COHORT.repeat_trials
-    mc = tt.repeat_odor_mcnemar(pt, COHORT.trained_odor, COHORT.repeat_trials)
-    mc.to_csv(out / f"{tt.repeat_file_stem(COHORT)}.csv", index=False)
-    rep_odor = ", ".join(sorted(set(pt.loc[pt["odor"].astype(str).str.lower().str.startswith(COHORT.trained_odor),
-                                           "odor"].astype(str))))
-    lines += [f"## A9: {rep_odor} as " + (f"trial {ta}" if ta else "first test (shuffled into 1-8, called trial 0)") + f" vs as trial {tb} (same flies, tuck during odor; exact McNemar)", "",
-              _md(mc.round(4)), ""]
+    # 4c. same odor first vs last: each pair's repeated odor (its trained odor) at its two test slots
+    for pr in COHORT.pairs:
+        ppt = pt[pt["pair"].eq(pr.label)] if COHORT.is_pooled else pt
+        ta, tb = pr.repeat_trials
+        mc = tt.repeat_odor_mcnemar(ppt, pr.trained_odor, pr.repeat_trials)
+        stem = tt.repeat_file_stem(pr) + (f"_{pr.key}" if COHORT.is_pooled else "")
+        mc.to_csv(out / f"{stem}.csv", index=False)
+        rep_odor = ", ".join(sorted(set(ppt.loc[ppt["odor"].astype(str).str.lower().str.startswith(pr.trained_odor),
+                                                "odor"].astype(str))))
+        lines += [f"## A9{f' ({pr.label})' if COHORT.is_pooled else ''}: {rep_odor} as "
+                  + (f"trial {ta}" if ta else "first test (shuffled into 1-8, called trial 0)")
+                  + f" vs as trial {tb} (same flies, tuck during odor; exact McNemar)", "", _md(mc.round(4)), ""]
 
     # 5. tuck size / duration by group (per-fly medians, Mann-Whitney)
     from scipy.stats import mannwhitneyu
@@ -731,9 +745,13 @@ def cmd_abdomen(a) -> None:
     c4.to_csv(out / "C4_odor_onset_tuck_vs_no_tuck.csv", index=False)
 
     lines = ["# Part C: proboscis events vs abdomen movement", "",
-             f"{COHORT.label} testing trials ({COHORT.training} vs {COHORT.control}; "
-             + ("roster flies, frozen included" if COHORT.roster_csv else "all flies, unflagged")
-             + f"; odor {COHORT.odor_s:g} s) + unstarved in-window Pair-Control (testing) and "
+             (f"{COHORT.label} testing trials (Training vs Control of "
+              + ", ".join(f"{p.label} ({p.odor_s:g} s odor)" for p in COHORT.pairs)
+              + "; July roster flies, the others unflagged) + unstarved" if COHORT.is_pooled else
+              f"{COHORT.label} testing trials ({COHORT.training} vs {COHORT.control}; "
+              + ("roster flies, frozen included" if COHORT.roster_csv else "all flies, unflagged")
+              + f"; odor {COHORT.odor_s:g} s) + unstarved")
+             + " in-window Pair-Control (testing) and "
              "Sensitivity (pre-test + testing). Light-only trials out. Abdomen slot matched by eye position (25 px). "
              "Event windows: before odor = before onset; odor onset 0-3 s; after onset = 3 s after onset to trial end.",
              "", "## Coverage", "", _md(cov), "",

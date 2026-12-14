@@ -39,10 +39,38 @@ class Cohort:
     # model scores for this cohort's flies when the production model_predictions.csv lacks them
     # (frozen rows); None = production file only
     model_scores_csv: Path | None = None
+    # pooled cohort: the single-pair cohorts it combines (empty = this cohort is one pair)
+    members: tuple["Cohort", ...] = ()
+
+    @property
+    def is_pooled(self) -> bool:
+        return bool(self.members)
+
+    @property
+    def pairs(self) -> tuple["Cohort", ...]:
+        """The Training + Control pairs this cohort covers (itself, unless pooled)."""
+        return self.members or (self,)
+
+    @property
+    def trainings(self) -> tuple[str, ...]:
+        return tuple(p.training for p in self.pairs)
+
+    @property
+    def controls(self) -> tuple[str, ...]:
+        return tuple(p.control for p in self.pairs)
 
     @property
     def datasets(self) -> list[str]:
-        return [self.training, self.control]
+        if not self.members:
+            return [self.training, self.control]
+        return list(self.trainings) + list(self.controls)
+
+    def member_of(self, dataset: str) -> "Cohort | None":
+        return next((p for p in self.pairs if dataset in (p.training, p.control)), None)
+
+    def pair_of(self, dataset: str) -> str | None:
+        m = self.member_of(dataset)
+        return None if m is None else m.label
 
     def canon_odor(self, odor: str) -> str:
         return dict(self.odor_alias).get(odor, odor)
@@ -74,6 +102,22 @@ COHORTS = {
         results_root=PER_RETRACTIONS / "3Oct-Odor30s10sP", trained_odor="3-oct", repeat_trials=(0, 9),
         odor_s=10.0, reference_odor="paraffinoil-100"),
 }
+
+
+def _pooled(key: str, label: str, root: Path, keys: tuple[str, ...]) -> Cohort:
+    ms = tuple(COHORTS[k] for k in keys)
+    alias = tuple(dict(a for m in ms for a in m.odor_alias).items())
+    scores = [m.model_scores_csv for m in ms if m.model_scores_csv is not None]
+    return Cohort(key=key, training="(pooled)", control="(pooled)", label=label, results_root=root,
+                  trained_odor="(per pair)", repeat_trials=(0, 0),
+                  odor_s=min(m.odor_s for m in ms),      # the odor time every pair shares
+                  reference_odor="paraffinoil-100", odor_alias=alias,
+                  model_scores_csv=scores[0] if len(scores) == 1 else None, members=ms)
+
+
+# all starved Training + Control pairs together (user 2026-12-14)
+COHORTS["starved-pooled"] = _pooled("starved-pooled", "Starved pooled", PER_RETRACTIONS / "Starved-Pooled",
+                                    ("odor10sp", "3oct-odor30s10sp", "3oct-july"))
 
 
 def get_cohort(key: str | None = None) -> Cohort:

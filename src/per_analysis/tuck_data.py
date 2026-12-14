@@ -46,10 +46,16 @@ def _drop_flagged(df: pd.DataFrame, flagged_csv: Path | None) -> pd.DataFrame:
 
 
 def _roster_keys(cohort: Cohort) -> set[tuple[str, str, str]] | None:
-    if cohort.roster_csv is None:
+    """Roster fly keys of every pair that has a roster CSV (None when no pair has one)."""
+    csvs = [p.roster_csv for p in cohort.pairs if p.roster_csv is not None]
+    if not csvs:
         return None
-    r = pd.read_csv(cohort.roster_csv, dtype=str)
+    r = pd.concat([pd.read_csv(c, dtype=str) for c in csvs])
     return {(d, b, canon_fly_number(n)) for d, b, n in zip(r["dataset"], r["batch"], r["fly_number"])}
+
+
+def _roster_datasets(cohort: Cohort) -> list[str]:
+    return [d for p in cohort.pairs if p.roster_csv is not None for d in (p.training, p.control)]
 
 
 def index_from_wide(wide: pd.DataFrame, *, flagged_csv: Path | None = None,
@@ -64,7 +70,7 @@ def index_from_wide(wide: pd.DataFrame, *, flagged_csv: Path | None = None,
         df = wide[~wide["frozen"].fillna(False).astype(bool)].copy()
         df = _drop_flagged(df, flagged_csv)
     else:
-        mine = wide["dataset"].isin(cohort.datasets)
+        mine = wide["dataset"].isin(_roster_datasets(cohort))
         rest = wide[~mine & ~wide["frozen"].fillna(False).astype(bool)]
         rest = _drop_flagged(rest, flagged_csv)
         own = wide[mine]

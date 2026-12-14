@@ -134,3 +134,36 @@ def test_default_cohort_still_odor10sp(monkeypatch):
     c = co.get_cohort()
     assert tt.repeat_file_stem(c) == "A9_iaa_trial1_vs_trial9"
     assert replace(c).reference_odor == "paraffinoil-100"
+
+
+# ------------------------------------------------------------------ pooled starved ----
+POOL = co.get_cohort("starved-pooled")
+
+
+def test_pooled_coupling_groups_use_every_pair():
+    ds = pd.Series(["3Oct-Training-24-0.1", "IAA-Odor10sP-Control-24-1", "3Oct-Odor30s10sP-Training-24-0.1",
+                    "Hex-Sensitivity-1-0.1"])
+    assert list(tt.coupling_group_of(ds, POOL)) == ["Starved pooled Trained", "Starved pooled Control",
+                                                    "Starved pooled Trained", "Unstarved"]
+
+
+def test_group_perm_within_strata_keeps_each_stratum_balanced():
+    # stratum A: all Training tucks; stratum B: nothing. Permuting within strata can only move labels
+    # inside A, so the observed difference is reached by every relabelling that keeps A's split.
+    d = pd.DataFrame(dict(fly_id=list("abcdefgh"), group=["Training", "Training", "Control", "Control"] * 2,
+                          pair=list("AAAABBBB"), v=[1, 1, 0, 0, 0, 0, 0, 0]))
+    free = tt.group_diff_perm(d, "v", n_perm=500)
+    within = tt.group_diff_perm(d, "v", n_perm=500, strata="pair")
+    assert free["diff_pp"] == within["diff_pp"] == pytest.approx(50.0)
+    assert 0 < within["p"] <= 1 and 0 < free["p"] <= 1
+
+
+def test_window_table_caps_only_the_odor_window():
+    from per_analysis.tuck_metrics import window_table
+    idx = pd.DataFrame(dict(trial_key=["t"], odor_on_s=[30.0], odor_off_s=[60.0], trial_end_s=[90.0]))
+    ev = pd.DataFrame(dict(trial_key=["t"], onset_s=[50.0], end_s=[52.0], tuck=[True]))
+    full = window_table(ev, idx).set_index("window")
+    cap = window_table(ev, idx, odor_cap_s=10.0).set_index("window")
+    assert full.loc["odor_3_end", "tucked"] and not cap.loc["odor_3_end", "tucked"]
+    assert cap.loc["odor_3_end", "win_end_s"] == 40.0
+    assert cap.loc["offset", "win_start_s"] == full.loc["offset", "win_start_s"] == 59.0

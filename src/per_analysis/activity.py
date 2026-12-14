@@ -293,17 +293,42 @@ def perm_test(a: Sequence[float], b: Sequence[float], *, n_perm: int = 10000, se
     return (hits + 1) / (n_perm + 1)
 
 
+def perm_test_strata(a: Sequence[float], b: Sequence[float], sa: Sequence, sb: Sequence, *,
+                     n_perm: int = 10000, seed: int = 0) -> float:
+    """``perm_test`` with labels shuffled only within each stratum (``sa`` / ``sb`` = the stratum
+    of each value of ``a`` / ``b``, e.g. the source pair of a pooled cohort)."""
+    a, b = np.asarray(a, float), np.asarray(b, float)
+    sa, sb = np.asarray(sa, object), np.asarray(sb, object)
+    ka, kb = np.isfinite(a), np.isfinite(b)
+    a, b, sa, sb = a[ka], b[kb], sa[ka], sb[kb]
+    if len(a) < 2 or len(b) < 2:
+        return float("nan")
+    vals, strata, isa = np.r_[a, b], np.r_[sa, sb], np.r_[np.ones(len(a), bool), np.zeros(len(b), bool)]
+    blocks = [np.flatnonzero(strata == s) for s in pd.unique(strata)]
+    obs = abs(np.median(a) - np.median(b))
+    rng = np.random.default_rng(seed)
+    hits = 0
+    for _ in range(n_perm):
+        m = isa.copy()
+        for bl in blocks:
+            m[bl] = rng.permutation(isa[bl])
+        hits += abs(np.median(vals[m]) - np.median(vals[~m])) >= obs - 1e-12
+    return (hits + 1) / (n_perm + 1)
+
+
 def compare_groups(per_fly: pd.DataFrame, col: str, a, b, measures: Sequence[str], *,
-                   n_perm: int = 10000, seed: int = 0, min_n: int = 2) -> pd.DataFrame:
+                   n_perm: int = 10000, seed: int = 0, min_n: int = 2, strata: str | None = None) -> pd.DataFrame:
     """Per-fly values of group ``a`` vs ``b``: n, medians, IQRs, Mann-Whitney and permutation
     (median difference) p, both Holm-adjusted across ``measures``. No test (NaN p) when either
-    group has fewer than ``min_n`` flies with a value."""
+    group has fewer than ``min_n`` flies with a value. ``strata`` (a column): permute labels only
+    within each stratum (pooled cohorts: the source pair)."""
     from scipy.stats import mannwhitneyu
     from per_analysis.stats import holm
     rows = []
     for m in measures:
-        x = per_fly.loc[per_fly[col] == a, m].dropna().to_numpy(float)
-        y = per_fly.loc[per_fly[col] == b, m].dropna().to_numpy(float)
+        xa, yb = per_fly.loc[per_fly[col] == a, [m] + ([strata] if strata else [])].dropna(subset=[m]), \
+            per_fly.loc[per_fly[col] == b, [m] + ([strata] if strata else [])].dropna(subset=[m])
+        x, y = xa[m].to_numpy(float), yb[m].to_numpy(float)
         ok = len(x) >= max(2, min_n) and len(y) >= max(2, min_n)
         p_mw = float(mannwhitneyu(x, y, alternative="two-sided").pvalue) if ok else np.nan
         q = lambda v, k: float(np.percentile(v, k)) if len(v) else np.nan  # noqa: E731
@@ -311,7 +336,9 @@ def compare_groups(per_fly: pd.DataFrame, col: str, a, b, measures: Sequence[str
                          median_a=q(x, 50), q25_a=q(x, 25), q75_a=q(x, 75),
                          median_b=q(y, 50), q25_b=q(y, 25), q75_b=q(y, 75),
                          diff_median=q(x, 50) - q(y, 50), p_mw=p_mw,
-                         p_perm=perm_test(x, y, n_perm=n_perm, seed=seed) if ok else np.nan))
+                         p_perm=(np.nan if not ok else
+                                 perm_test_strata(x, y, xa[strata], yb[strata], n_perm=n_perm, seed=seed) if strata
+                                 else perm_test(x, y, n_perm=n_perm, seed=seed))))
     out = pd.DataFrame(rows)
     out["p_mw_holm"] = holm(out["p_mw"].to_numpy(float))
     out["p_perm_holm"] = holm(out["p_perm"].to_numpy(float))

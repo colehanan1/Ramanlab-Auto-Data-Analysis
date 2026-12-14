@@ -73,12 +73,16 @@ def onset_vs_reference(pt: pd.DataFrame, reference: str | None) -> pd.DataFrame 
 
 
 def group_diff_perm(d: pd.DataFrame, value: str, *, a: str = "Training", b: str = "Control",
-                    n_perm: int = 10000, seed: int = 0) -> dict:
+                    n_perm: int = 10000, seed: int = 0, strata: str | None = None) -> dict:
     """Pooled rate a minus pooled rate b (Σ events / Σ trials, in %), p from permuting the group
-    label across flies (each fly's trials move together; two-sided, +1 corrected)."""
-    pf = d.groupby(["fly_id", "group"])[value].agg(["sum", "size"]).reset_index()
+    label across flies (each fly's trials move together; two-sided, +1 corrected). With
+    ``strata`` (a column, e.g. the source pair) labels are permuted only within each stratum."""
+    keys = ["fly_id", "group"] + ([strata] if strata else [])
+    pf = d.groupby(keys)[value].agg(["sum", "size"]).reset_index()
     pf = pf[pf["group"].isin([a, b])]
     s, n, isa = pf["sum"].to_numpy(float), pf["size"].to_numpy(float), pf["group"].eq(a).to_numpy()
+    blocks = ([np.flatnonzero(pf[strata].to_numpy() == v) for v in pd.unique(pf[strata])] if strata
+              else [np.arange(len(pf))])
 
     def stat(m):
         return 100 * (s[m].sum() / n[m].sum() - s[~m].sum() / n[~m].sum())
@@ -87,12 +91,19 @@ def group_diff_perm(d: pd.DataFrame, value: str, *, a: str = "Training", b: str 
         return dict(diff_pp=np.nan, p=np.nan)
     obs = stat(isa)
     rng = np.random.default_rng(seed)
-    null = np.array([stat(rng.permutation(isa)) for _ in range(n_perm)])
+
+    def perm():
+        m = isa.copy()
+        for bl in blocks:
+            m[bl] = rng.permutation(isa[bl])
+        return m
+
+    null = np.array([stat(perm()) for _ in range(n_perm)])
     p = (np.sum(np.abs(null) >= abs(obs) - 1e-12) + 1) / (n_perm + 1)
     return dict(diff_pp=obs, p=float(p))
 
 
-def odor_group_tests(pt: pd.DataFrame, value: str = "tucked_odor", **kw) -> pd.DataFrame:
+def odor_group_tests(pt: pd.DataFrame, value: str = "tucked_odor", **kw) -> pd.DataFrame:  # kw -> group_diff_perm
     """Per odor: Training vs Control pooled tuck rate with a fly-label permutation p, Holm across
     odors (every odor gets a p)."""
     ok = pt[~pt["insufficient"].astype(bool)]
@@ -118,5 +129,5 @@ def coupling_groups(cohort: Cohort) -> dict[str, str]:
 
 
 def coupling_group_of(datasets: pd.Series, cohort: Cohort) -> np.ndarray:
-    return np.where(datasets.eq(cohort.training), f"{cohort.label} Trained",
-                    np.where(datasets.eq(cohort.control), f"{cohort.label} Control", "Unstarved"))
+    return np.where(datasets.isin(cohort.trainings), f"{cohort.label} Trained",
+                    np.where(datasets.isin(cohort.controls), f"{cohort.label} Control", "Unstarved"))

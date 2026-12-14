@@ -99,3 +99,31 @@ def test_trained_models_formula_uses_arm_and_rig(pra):
                       prep=pra._trained_frame)
     assert {"C(trained)[T.1]", "C(rig)[T.2]", "start_hour"} <= set(out["term"])
     assert set(out["view"]) == {"all", "first"}
+
+
+# ------------------------------------------------------------------ pooled starved ----
+def test_pooled_starved_labels_cover_every_pair(pra):
+    s = pra.starved_short(co.get_cohort("starved-pooled"))
+    assert s["3Oct-Odor30s10sP-Control-24-0.1"] == "3Oct Odor30s10sP\nControl"
+    assert s["IAA-Odor10sP-Training-24-1"] == "Odor10sP\nTrained" and len(s) == 6
+
+
+def test_compare_groups_stratified_permutation():
+    from per_analysis import activity as act
+    rng = np.random.default_rng(1)
+    pf = pd.DataFrame(dict(fly_id=[f"f{i}" for i in range(40)], grp=["a", "b"] * 20,
+                           pair=["P"] * 20 + ["Q"] * 20,
+                           x=np.r_[rng.normal(0, 1, 20), rng.normal(5, 1, 20)]))
+    plain = act.compare_groups(pf, "grp", "a", "b", ["x"], n_perm=300)
+    strat = act.compare_groups(pf, "grp", "a", "b", ["x"], n_perm=300, strata="pair")
+    assert plain["p_mw"].iloc[0] == strat["p_mw"].iloc[0]            # MW unchanged
+    assert 0 < strat["p_perm"].iloc[0] <= 1
+    # stratified test keeps each pair's a/b counts in every relabelling
+    assert act.perm_test_strata([1.0, 2.0], [3.0, 4.0], ["P", "P"], ["P", "P"], n_perm=50) > 0
+
+
+def test_pooled_overlay_has_the_same_curl_params(pra):
+    from per_analysis import activity as act
+    p = pra.OVERLAYS["starved-pooled"]
+    assert act.load_curl_params(p) == act.load_curl_params(pra.OVERLAYS["odor10sp"]) == \
+        act.load_curl_params(pra.OVERLAYS["3oct-july"])

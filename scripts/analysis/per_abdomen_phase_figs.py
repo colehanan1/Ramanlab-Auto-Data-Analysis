@@ -36,7 +36,8 @@ CAT = {  # coupling category -> (phase classes, colour)
     "PER alone (abdomen at rest)": (("no abdomen movement",), "#f2a600"),
 }
 CLS2CAT = {c: k for k, (cs, _) in CAT.items() for c in cs}
-ROWS = [(COHORT.training, f"{COHORT.label} trained"), (COHORT.control, f"{COHORT.label} control"),
+ROWS = [(d, f"{pr.label} {k}") for pr in COHORT.pairs
+        for d, k in ((pr.training, "trained"), (pr.control, "control"))] + [
         ("IAA-Sensitivity-1-1", "IAA Sensitivity"), ("Hex-Sensitivity-1-0.1", "Hex Sensitivity"),
         ("3Oct-Sensitivity-1-0.1", "3-Oct Sensitivity"), ("Paraffin-Sensitivity-1-100", "Paraffin Sensitivity")]
 SENS = [r for r in ROWS if "Sensitivity" in r[0]]
