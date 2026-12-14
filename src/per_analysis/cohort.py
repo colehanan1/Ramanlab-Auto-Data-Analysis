@@ -8,6 +8,8 @@ Chosen by the ``PER_COHORT`` environment variable, read once at import:
   ``PER-Retractions/3Oct-July/``. The fly list is an explicit roster CSV because most of these
   rows are ``frozen`` in the production wide tables.
 
+* ``3oct-odor30s10sp`` -- the December 3Oct-Odor30s10sP pair, results in ``PER-Retractions/3Oct-Odor30s10sP/``.
+
 Everything that differs between the cohorts lives here so the analysis scripts stay one code path.
 """
 from __future__ import annotations
@@ -63,6 +65,14 @@ COHORTS = {
                     ("ethylbutyrate", "ethylbutyrate-1"), ("hexanol", "hexanol-0.1"),
                     ("linalool", "linalool-1")),
         model_scores_csv=PER_RETRACTIONS / "3Oct-July" / "_data" / "model_predictions_3oct_july.csv"),
+    "3oct-odor30s10sp": Cohort(
+        # December 3-Octanol 0.1 on the IAA 10sP protocol: 30 s training odor, 10 s test odor, paraffin
+        # in the panel; 3-Octanol tested twice, once shuffled into slots 1-8 (0 = not fixed), always at 9.
+        # Rows are unfrozen and odor labels canonical, so the normal unflagged rules and production scores.
+        key="3oct-odor30s10sp", training="3Oct-Odor30s10sP-Training-24-0.1",
+        control="3Oct-Odor30s10sP-Control-24-0.1", label="3Oct Odor30s10sP",
+        results_root=PER_RETRACTIONS / "3Oct-Odor30s10sP", trained_odor="3-oct", repeat_trials=(0, 9),
+        odor_s=10.0, reference_odor="paraffinoil-100"),
 }
 
 

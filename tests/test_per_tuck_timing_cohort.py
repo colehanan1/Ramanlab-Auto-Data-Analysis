@@ -57,6 +57,22 @@ def test_repeat_mcnemar_picks_cohort_trials_and_odor():
     assert got.loc["Training", "n_flies"] == 1 and got.loc["Control", "n_flies"] == 2
 
 
+def test_repeat_mcnemar_shuffled_first_slot_uses_each_flys_earlier_presentation():
+    rows = [  # first 3-Oct test shuffled into slots 1-8 (a = 0), second always at 9
+        ("A", "Training", "3-octonol-0.1", 3, True), ("A", "Training", "3-octonol-0.1", 9, False),
+        ("B", "Control", "3-octonol-0.1", 6, False), ("B", "Control", "3-octonol-0.1", 9, True),
+        ("C", "Control", "3-octonol-0.1", 1, True), ("C", "Control", "3-octonol-0.1", 9, True),
+        ("D", "Training", "3-octonol-0.1", 9, True),                       # no first test -> dropped
+    ]
+    got = tt.repeat_odor_mcnemar(_pt(rows), "3-oct", (0, 9)).set_index("group")
+    assert list(got.columns) == ["n_flies", "tucked_trial0", "tucked_trial9", "only_trial0", "only_trial9",
+                                 "mcnemar_exact_p"]
+    assert got.loc["all", "n_flies"] == 3
+    assert (got.loc["all", "only_trial0"], got.loc["all", "only_trial9"]) == (1, 1)
+    assert tt.repeat_file_stem(__import__("per_analysis.cohort", fromlist=["x"]).get_cohort("3oct-odor30s10sp")) \
+        == "A9_3oct_first_vs_trial9"
+
+
 def test_insufficient_trials_leave_the_pair():
     pt = _pt([("A", "Training", "3-octonol", 1, True), ("A", "Training", "3-octonol", 8, False)])
     pt.loc[1, "insufficient"] = True

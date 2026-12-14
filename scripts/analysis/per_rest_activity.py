@@ -51,7 +51,8 @@ PARAMS_JSON = td.RESULTS_ROOT / "_validation" / "detector_params.json"   # the f
 _LOGS = Path("/home/ramanlab/Documents/cole/VSCode/Ramanlab-Auto-Data-Analysis/logs")
 #: abdomen overlay per cohort (only mounting.curl_rise_deg / curl_min_s are read: 10 deg / 0.3 s in both)
 OVERLAYS = {"odor10sp": _LOGS / "abdomen_odor10sp_2026-12-09" / "abdomen_odor10sp.yaml",
-            "3oct-july": _LOGS / "abdomen_3oct_july_2026-12-10" / "abdomen_3oct_july.yaml"}
+            "3oct-july": _LOGS / "abdomen_3oct_july_2026-12-10" / "abdomen_3oct_july.yaml",
+            "3oct-odor30s10sp": _LOGS / "abdomen_3oct_odor30s10sp_2026-12-14" / "abdomen.yaml"}
 OVERLAY = OVERLAYS[COHORT.key]
 #: starved cohorts that span a within-cohort date shift: (cut date, label before, label from).
 #: Odor10sP: Nov 24 vs Dec 4-8. 3Oct July (Jul 20-30) has none.

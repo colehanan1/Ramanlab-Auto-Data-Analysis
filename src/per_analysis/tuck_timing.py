@@ -25,7 +25,7 @@ def onset_hist_bins(odor_s: float, pre_s: float = 30.0, post_s: float = 30.0, st
 def repeat_file_stem(cohort: Cohort) -> str:
     a, b = cohort.repeat_trials
     tag = ODOR_SLUG.get(cohort.trained_odor, cohort.trained_odor.replace("-", ""))
-    return f"A9_{tag}_trial{a}_vs_trial{b}"
+    return f"A9_{tag}_first_vs_trial{b}" if a == 0 else f"A9_{tag}_trial{a}_vs_trial{b}"
 
 
 def repeat_odor_mcnemar(pt: pd.DataFrame, prefix: str, trials: tuple[int, int]) -> pd.DataFrame:
@@ -33,11 +33,14 @@ def repeat_odor_mcnemar(pt: pd.DataFrame, prefix: str, trials: tuple[int, int]) 
     same flies: tucked during the odor at a vs at b, exact McNemar (binomial on discordant flies),
     for all flies and per group. Flies missing either trial (or with it insufficient) are out.
     Columns: group, n_flies, tucked_trial{a}, tucked_trial{b}, only_trial{a}, only_trial{b},
-    mcnemar_exact_p."""
+    mcnemar_exact_p. ``a == 0`` = the first presentation is shuffled: each fly's presentation before
+    ``b`` stands in as "trial 0"."""
     from scipy.stats import binomtest
     a, b = (int(t) for t in trials)
-    sel = pt[pt["odor"].astype(str).str.lower().str.startswith(prefix.lower())
-             & pt["trial_pos"].astype(int).isin([a, b]) & ~pt["insufficient"].astype(bool)]
+    rep = pt[pt["odor"].astype(str).str.lower().str.startswith(prefix.lower())]
+    if a == 0:
+        rep = rep.assign(trial_pos=np.where(rep["trial_pos"].astype(int) < b, 0, rep["trial_pos"].astype(int)))
+    sel = rep[rep["trial_pos"].astype(int).isin([a, b]) & ~rep["insufficient"].astype(bool)]
     wide = sel.pivot_table(index=["fly_id", "group"], columns="trial_pos", values="tucked_odor",
                            aggfunc="max").reindex(columns=[a, b]).dropna()
     rows = []

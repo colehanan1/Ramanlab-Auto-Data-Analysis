@@ -237,6 +237,15 @@ def cmd_timing(a) -> None:
         res = st.fit_gee_logistic(po, f, group="fly_id")
         st.save_model(res, out / stem)
         lines += [f"## {stem}: `{f}` (fly-clustered GEE, log-odds)", "", _md(res[1].round(4)), ""]
+        if "C(odor)" in f and res[1]["estimate"].isna().all():
+            # an odor with no tuck at all separates the logistic model (every estimate NaN): refit on
+            # the odors with at least one tuck, which carry all the information about the group term
+            keep = po.groupby("odor")["y"].transform("sum") > 0
+            gone = sorted(set(po.loc[~keep, "odor"]))
+            res = st.fit_gee_logistic(po[keep], f, group="fly_id")
+            st.save_model(res, out / f"{stem}_tucked_odors_only")
+            lines += [f"## {stem}, refit without the odors that never got a tuck ({', '.join(gone)})", "",
+                      _md(res[1].round(4)), ""]
     no1 = po[~((po["rig"] == 1) & (po["group"] == "Training"))]
     res = st.fit_gee_logistic(no1, "y ~ C(group) + C(odor) + trial_pos + start_hour", group="fly_id")
     st.save_model(res, out / "gee_odor_period_without_rig1_training")
@@ -286,7 +295,7 @@ def cmd_timing(a) -> None:
     mc.to_csv(out / f"{tt.repeat_file_stem(COHORT)}.csv", index=False)
     rep_odor = ", ".join(sorted(set(pt.loc[pt["odor"].astype(str).str.lower().str.startswith(COHORT.trained_odor),
                                            "odor"].astype(str))))
-    lines += [f"## A9: {rep_odor} as trial {ta} vs as trial {tb} (same flies, tuck during odor; exact McNemar)", "",
+    lines += [f"## A9: {rep_odor} as " + (f"trial {ta}" if ta else "first test (shuffled into 1-8, called trial 0)") + f" vs as trial {tb} (same flies, tuck during odor; exact McNemar)", "",
               _md(mc.round(4)), ""]
 
     # 5. tuck size / duration by group (per-fly medians, Mann-Whitney)

@@ -1188,8 +1188,9 @@ def cmd_simple(a) -> None:
         f = _grid_fig(t, sig, x, rows, cols, plt, f"{LBL}: {ABD['name']} and PER around each odor, "
                       "Training vs Control",
                       base + f" Shaded = {STARVED_S:.0f} s odor. Each row has its own scales, shared by its two "
-                      f"panels. Each fly has 1 trial per odor ({nrep} for the trained odor, trials "
-                      f"{COHORT.repeat_trials[0]} and {COHORT.repeat_trials[1]}).")
+                      f"panels. Each fly has 1 trial per odor ({nrep} for the trained odor, " +
+                      (f"trials {COHORT.repeat_trials[0]} and {COHORT.repeat_trials[1]})." if COHORT.repeat_trials[0]
+                       else f"one shuffled into trials 1–8 and trial {COHORT.repeat_trials[1]})."))
         out = OUT11 / ("trained_vs_control_all_odors.png" if not IS_O10 else
                        "3_starved_trained_vs_control_all_odors.png")
         f.savefig(out, dpi=110)
