@@ -1246,6 +1246,76 @@ def cmd_simple(a) -> None:
     print(f"[simple] {n} figures -> {OUT11}")
 
 
+def cmd_dist_traces(_a) -> None:
+    """J1-style figure per starved dataset (each trial grey, mean + median on the right axis), for the
+    abdomen tip distance from its resting tip instead of abdomen speed (user 2026-12-14)."""
+    import warnings
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from per_abdomen_odor import BLUE, DS_LABEL, ODORS, ORANGE, _legend, _title, _trace_panel
+    from per_analysis.stats import holm, sign_flip_test
+    global ABD
+    ABD = ABD_MODES["dist"]
+    z = np.load(RAW)
+    raw = {k: z[k] for k in z.files}
+    t, sig, x = _all_rows(raw)
+    A = sig["abdomen"]
+    keep = (x >= -10) & (x <= 20)
+    before, during = (x >= -10) & (x < 0), (x >= 0) & (x < 10)
+    out = ABD["out"]
+    out.mkdir(parents=True, exist_ok=True)
+    for i, ds in enumerate(STARVED, 1):
+        g = t[t["dataset"].eq(ds) & t["phase"].eq("testing")]
+        odors = [(o, lab) for o, lab in ODORS if (g["odor"] == o).any()]
+        rows = []
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            for o, _ in odors:
+                gg = g[g["odor"].eq(o)]
+                b, d = np.nanmean(A[gg.index][:, before], 1), np.nanmean(A[gg.index][:, during], 1)
+                ok = np.isfinite(b) & np.isfinite(d)
+                pf = pd.Series((d - b)[ok]).groupby(gg["fly_id"].to_numpy()[ok]).mean()
+                rows.append(dict(odor=o, before=np.nanmean(b[ok]), during=np.nanmean(d[ok]),
+                                 p=sign_flip_test(pf.to_numpy(), seed=0)["p"]))
+        st = pd.DataFrame(rows)
+        st["p_holm"] = holm(st["p"].to_numpy(float))
+        st.to_csv(out / f"J1_{i}_{DS_LABEL[ds].replace(' ', '_')}_distance_before_vs_during.csv", index=False)
+        stacks = {o: A[g.index[g["odor"].eq(o)]][:, keep] for o, _ in odors}
+        allv = np.concatenate([v.ravel() for v in stacks.values()])
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            mx = max(float(np.nanmax(np.nanmean(v, 0))) for v in stacks.values())
+        dur = float(np.round(np.nanmedian(g["odor_dur_s"])))
+        fig, axes = plt.subplots(2, 4, figsize=(22, 9.5), sharex=True)
+        fig.subplots_adjust(top=0.83, bottom=0.08, left=0.05, right=0.95, hspace=0.32, wspace=0.12)
+        for j, ax in enumerate(axes.flat):
+            if j >= len(odors):
+                ax.axis("off")
+                continue
+            o, lab = odors[j]
+            gg, r = g[g["odor"].eq(o)], st[st["odor"].eq(o)].iloc[0]
+            note = (f"tip distance {r.before:.2f} → {r.during:.2f} eye widths (Holm p "
+                    f"{'< 0.001' if r.p_holm < 0.001 else f'{r.p_holm:.3f}' if r.p_holm < 0.1 else f'{r.p_holm:.2f}'})")
+            _trace_panel(ax, stacks[o], x[keep], dur, (0, float(np.nanpercentile(allv, 99.5))), (0, mx * 1.15),
+                         f"{lab}  ·  {len(gg)} trials, {gg['fly_id'].nunique()} flies", note, j % 4 == 0, j % 4 == 3)
+            if j >= 4:
+                ax.set_xlabel("time from odor onset (s)", color=TEXT2)
+        fig.text(0.012, 0.45, "abdomen tip distance, each trial (eye widths from its resting tip)", rotation=90,
+                 color=TEXT2, fontsize=10, va="center")
+        fig.text(0.985, 0.45, "abdomen tip distance, mean / median of all trials (eye widths)", rotation=90,
+                 color=BLUE, fontsize=10, va="center")
+        _title(fig, f"{DS_LABEL[ds]}: abdomen tip distance around each odor (testing trials)",
+               "Abdomen tip distance = how far the abdomen tip is from its resting position (eye widths; 0.1 s bins, "
+               "0.5 s running mean). The mean and median use their own (right) axis.\nBox: mean distance in the 10 s "
+               "before vs the first 10 s of odor (pooled trials); Holm p from a sign-flip test across flies.")
+        _legend(fig, 0.905)
+        f = out / f"J1_{i}_{DS_LABEL[ds].replace(' ', '_').replace('-', '')}_distance_traces_by_odor.png"
+        fig.savefig(f, dpi=130)
+        plt.close(fig)
+        print("wrote", f)
+
+
 def main(argv=None) -> None:
     ap_ = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap_.add_subparsers(dest="cmd", required=True)
@@ -1259,6 +1329,7 @@ def main(argv=None) -> None:
     sm.add_argument("--grid", action="store_true",
                     help="only the one-figure trained-vs-control grid, every odor (always on for non-default cohorts)")
     sm.set_defaults(fn=cmd_simple)
+    sub.add_parser("dist-traces").set_defaults(fn=cmd_dist_traces)
     a = ap_.parse_args(argv)
     a.fn(a)
 
