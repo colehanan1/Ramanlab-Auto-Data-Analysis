@@ -360,3 +360,49 @@ def test_the_light_conditioned_hex_test_keeps_its_conditioning_wording():
 def test_the_shared_phase_labels_keep_their_conditioning_text():
     """score_window_comparison imports these; the sensitivity wording is per figure."""
     assert (pvt.PRE_LABEL, pvt.POST_LABEL) == ("Pre-test (naive)", "Post-training")
+
+
+# ── when a figure is redrawn (user rule 2026-12-15) ───────────────────────
+# Only new flies/trials, changed traces (an unfrozen dataset rebuilt to new
+# numbers) or a new model's scores redraw a fly. A code edit that does not change
+# the picture (e.g. a new CLI flag, an edit in an imported module) must not; a
+# change to the LOOK is a FIGURE_VERSION bump, which redraws every fly once.
+
+
+def _redraw_run(tmp_path, pre, post, capsys, extra=()):
+    pre.to_parquet(tmp_path / "pre.parquet")
+    post.to_parquet(tmp_path / "post.parquet")
+    pvt.main(["--pretest-wide-csv", str(tmp_path / "pre.parquet"),
+              "--testing-wide-csv", str(tmp_path / "post.parquet"),
+              "--out-dir", str(tmp_path / "out"), *extra])
+    line = [l for l in capsys.readouterr().out.splitlines() if "] drew " in l][-1]
+    return int(line.split("drew ")[1].split()[0])
+
+
+def test_a_code_edit_alone_redraws_nothing(tmp_path, monkeypatch, capsys):
+    pre, post = _tables()
+    assert _redraw_run(tmp_path, pre, post, capsys) == 2
+    monkeypatch.setattr(pvt, "code_digest", lambda *a, **k: "edited-source", raising=False)
+    from fbpipe.utils import figure_cache
+    monkeypatch.setattr(figure_cache, "code_digest", lambda *a, **k: "edited-source")
+    assert _redraw_run(tmp_path, pre, post, capsys) == 0
+
+
+def test_a_figure_version_bump_redraws_every_fly(tmp_path, monkeypatch, capsys):
+    pre, post = _tables()
+    _redraw_run(tmp_path, pre, post, capsys)
+    monkeypatch.setattr(pvt, "FIGURE_VERSION", pvt.FIGURE_VERSION + 1)
+    assert _redraw_run(tmp_path, pre, post, capsys) == 2
+
+
+def test_new_data_or_new_scores_redraw_only_that_fly(tmp_path, capsys):
+    pre, post = _tables()
+    _redraw_run(tmp_path, pre, post, capsys)
+    post2 = post.copy()
+    post2.loc[post2["fly_number"] == 2, "dir_val_0"] = 5.0       # rebuilt numbers
+    assert _redraw_run(tmp_path, pre, post2, capsys) == 1
+    scores = tmp_path / "pred.csv"                               # a new model's scores
+    pd.DataFrame({"dataset": [DS], "fly": ["oct_1_batch_1"], "fly_number": [1],
+                  "trial_label": ["testing_1_hexanol-0.1"], "score": [3],
+                  "prediction": [1]}).to_csv(scores, index=False)
+    assert _redraw_run(tmp_path, pre, post2, capsys, ["--predictions-csv", str(scores)]) == 1

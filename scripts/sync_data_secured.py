@@ -53,6 +53,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Only copy the first N source files for verification.",
     )
     parser.add_argument(
+        "--full",
+        action="store_true",
+        help="Sync the whole tree even when the config's incremental sync is on.",
+    )
+    parser.add_argument(
         "--destination",
         action="append",
         choices=("file_server", "box"),
@@ -75,6 +80,7 @@ def main(argv: list[str] | None = None) -> int:
         dry_run=args.dry_run,
         sample_files=sample_files,
         destinations=args.destination,
+        full=args.full,
     )
     if not results:
         return 0

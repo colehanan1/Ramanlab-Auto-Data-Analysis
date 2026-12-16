@@ -139,7 +139,8 @@ def test_main_scores_each_pair_odor_as_its_own_row(tmp_path, monkeypatch):
     seen = {}
 
     def fake_run(cmd, check, env):
-        src = pd.read_csv(cmd[cmd.index("--data-csv") + 1])
+        data = cmd[cmd.index("--data-csv") + 1]  # the scorer reads either format
+        src = pd.read_parquet(data) if data.endswith(".parquet") else pd.read_csv(data)
         seen["labels"] = list(src["trial_label"])
         seen["on_off"] = src[["trial_odor_on_s", "trial_odor_off_s", "trial_duration_s"]].values.tolist()
         src.assign(prediction=1)[["dataset", "fly", "fly_number", "trial_label", "prediction"]].to_csv(

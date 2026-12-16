@@ -211,3 +211,25 @@ __all__ = [
     "resolve_existing",
     "read_schema_columns",
 ]
+
+
+def read_csv_prefer_fresh_parquet(path: str | Path) -> pd.DataFrame:
+    """``pd.read_csv(path)``, served from its ``.parquet`` sibling when that is current.
+
+    ``build_wide_csv`` writes ``<stem>.parquet`` as ``pd.read_csv(<stem>.csv)``
+    right after the CSV, so the sibling is the same frame at a fraction of the
+    parse cost (1.4 GB CSV vs 0.7 GB Parquet). It is used only when it is not
+    older than the CSV; a missing, older or unreadable sibling falls back to the
+    CSV. A ``.parquet`` path is read as Parquet. Same rule as
+    ``run_workflows._read_wide_for_cache``.
+    """
+    p = Path(path)
+    if p.suffix.lower() == ".parquet":
+        return pd.read_parquet(p, engine="pyarrow")
+    sibling = p.with_suffix(".parquet")
+    try:
+        if sibling.is_file() and sibling.stat().st_mtime_ns >= p.stat().st_mtime_ns:
+            return pd.read_parquet(sibling, engine="pyarrow")
+    except Exception as exc:  # unreadable sibling: the CSV is the source of truth
+        print(f"[tables] Parquet sibling of {p.name} unreadable ({exc}); reading the CSV.")
+    return pd.read_csv(p)

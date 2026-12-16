@@ -63,7 +63,7 @@ for _p in (REPO_ROOT, REPO_ROOT / "src"):
         sys.path.insert(0, str(_p))
 
 from fbpipe.odor_constants import ODOR_CANON  # noqa: E402
-from fbpipe.utils.figure_cache import FigureCache, code_digest  # noqa: E402
+from fbpipe.utils.figure_cache import FigureCache  # noqa: E402
 from fbpipe.utils.frozen_folders import drop_frozen  # noqa: E402
 from fbpipe.utils.tables import read_table  # noqa: E402
 from scripts.analysis import envelope_visuals as ev  # noqa: E402
@@ -612,6 +612,19 @@ def build_figure(pair: FlyPair, style: TraceStyle):
 
 CACHE_FILE = "_figure_cache.json"
 
+#: Bump when the LOOK of these figures changes (layout, colours, wording): every
+#: fly is redrawn once. Nothing else about the code is in a figure's fingerprint
+#: (user rule 2026-12-15): a fly is redrawn only when its rows change (new flies
+#: or trials, a thawed dataset rebuilt to new numbers) or its model scores do (a
+#: new scorer). Hashing the source used to redraw all ~800 flies after any edit to
+#: this script or a module it imports, even a new CLI flag.
+FIGURE_VERSION = 1
+
+
+def figure_code_token() -> str:
+    """The code part of every fingerprint: the figure version, not the source."""
+    return f"pre-vs-post-traces/v{FIGURE_VERSION}"
+
 
 def output_path(out_dir: Path, pair: FlyPair) -> Path:
     folder = ev.resolve_dataset_output_dir(Path(out_dir), [pair.dataset])
@@ -714,7 +727,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     testing = read_table(args.testing_wide_csv)
     flies = pair_flies(pretest, testing, cohorts=args.cohorts, scores=scores)
     print(f"[pre-vs-post-traces] {len(flies)} fly(ies) with both phases")
-    drawn, kept = render_changed(flies, args.out_dir, style, code_digest([Path(__file__)]))
+    drawn, kept = render_changed(flies, args.out_dir, style, figure_code_token())
     print(f"[pre-vs-post-traces] drew {drawn} new or changed figure(s), kept {kept} "
           f"unchanged, under {args.out_dir}")
     return 0

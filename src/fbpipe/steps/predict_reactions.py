@@ -14,7 +14,9 @@ import pandas as pd
 from ..config import Settings, get_main_directories, load_flagged_fly_exclusions
 from ..utils import odor_pairs
 from ..utils.smb_copy import copy_to_smb
-from ..utils.tables import read_table  # data_csv input may be Parquet or CSV
+# data_csv input may be Parquet or CSV; a current .parquet sibling of a CSV is
+# read instead (same frame, a fraction of the parse time).
+from ..utils.tables import read_csv_prefer_fresh_parquet as read_table
 
 logger = logging.getLogger(__name__)
 
@@ -289,6 +291,28 @@ def _split_odor_pairs(df: pd.DataFrame, cfg: Settings) -> pd.DataFrame:
     return out
 
 
+def _write_scorer_input(df: pd.DataFrame) -> Path:
+    """The filtered table for flybehavior-response, as a temp Parquet file.
+
+    flybehavior-response reads a ``.parquet`` --data-csv as Parquet. Writing the
+    same ~1 GB frame as CSV took ~6 minutes a run (and ~25 s to re-parse); a
+    frame Parquet cannot hold (a mixed-type object column) falls back to CSV.
+    """
+    fd, name = tempfile.mkstemp(suffix="_non_reactive_filtered.parquet")
+    os.close(fd)
+    path = Path(name)
+    try:
+        df.to_parquet(path, index=False, engine="pyarrow")
+        return path
+    except Exception as exc:
+        path.unlink(missing_ok=True)
+        print(f"[REACTION] Parquet hand-off failed ({exc}); writing CSV instead.")
+    fd, name = tempfile.mkstemp(suffix="_non_reactive_filtered.csv")
+    os.close(fd)
+    df.to_csv(name, index=False)
+    return Path(name)
+
+
 def main(cfg: Settings) -> None:
     settings = cfg.reaction_prediction
     if not settings.data_csv:
@@ -354,15 +378,8 @@ def main(cfg: Settings) -> None:
             print(
                 f"[REACTION] Skipping non-reactive flies before prediction: {flagged_labels}"
             )
-        tmp = tempfile.NamedTemporaryFile(
-            "w", suffix="_non_reactive_filtered.csv", delete=False
-        )
-        try:
-            filtered_df.to_csv(tmp.name, index=False)
-        finally:
-            tmp.close()
-        data_csv_for_cli = Path(tmp.name)
-        temp_path = data_csv_for_cli
+        temp_path = _write_scorer_input(filtered_df)
+        data_csv_for_cli = temp_path
 
     if settings.model_type == "ordinal":
         cmd = [

@@ -107,9 +107,12 @@ the user's desktop — not a Pi.
   rule** — it forces `skip_combined`, so the `frozen` column keeps its old values
   and the figures silently retain folders you just retired. Change a freeze or
   cohort key → full run.
-- **Figure reuse**: `Sensitiviy-Results(11-15)` cohorts and the per-fly `Pre-vs-Post-PER-Traces`
-  are redrawn only when their rows, the code they import or launch, the config or the
-  scorer model change (`fbpipe.utils.figure_cache`). Delete `_build_cache.json` /
+- **Figure reuse**: `Sensitiviy-Results(11-15)` cohorts are redrawn only when their rows,
+  the code they import or launch, the config or the scorer model change
+  (`fbpipe.utils.figure_cache`). The per-fly `Pre-vs-Post-PER-Traces` redraw only when a
+  fly's rows or model scores change (new flies, a thaw rebuilt to new numbers, a new
+  model) — **not** on code edits (user rule 2026-12-15). After changing how they look,
+  bump `FIGURE_VERSION` in `pretest_vs_test_traces.py`. Delete `_build_cache.json` /
   `_figure_cache.json` in that folder to force a redraw.
 - Retirement globs must be **date-bounded** (`{match: "*_rig_3", before: …}`) and
   identical across both arms of a trained/control pair. rig_3 is good again from

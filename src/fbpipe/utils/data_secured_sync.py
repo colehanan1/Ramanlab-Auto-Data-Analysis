@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import json
 import logging
+import os
 import subprocess
 import tempfile
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -13,6 +16,10 @@ DEFAULT_SECURED_SOURCE = Path("/securedstorage/DATAsec/cole/Data-secured")
 DEFAULT_FILE_SERVER_PATH = Path("/home/ramanlab/Fileserver/cole/Data-secured")
 DEFAULT_BOX_REMOTE = "Box-Folder"
 DEFAULT_BOX_FOLDER = "Data-Secured"
+DEFAULT_STATE_FILE = Path("~/Documents/cole/cache/data_secured_sync_state.json")
+DEFAULT_FULL_SYNC_EVERY_DAYS = 7.0
+#: Slack subtracted from the last good sync's start when listing new files.
+CTIME_MARGIN_S = 120.0
 
 
 @dataclass(frozen=True)
@@ -34,6 +41,10 @@ class DataSecuredSyncConfig:
     source: Path = DEFAULT_SECURED_SOURCE
     file_server: FileServerSyncConfig = field(default_factory=FileServerSyncConfig)
     box: BoxSyncConfig = field(default_factory=BoxSyncConfig)
+    #: Push only files that landed since each destination's last good sync.
+    incremental: bool = False
+    state_file: Path = DEFAULT_STATE_FILE
+    full_sync_every_days: float = DEFAULT_FULL_SYNC_EVERY_DAYS
 
 
 def _as_mapping(value: Any) -> Mapping[str, Any]:
@@ -59,7 +70,64 @@ def load_data_secured_sync_config(raw_cfg: Mapping[str, Any]) -> DataSecuredSync
             remote=str(box_cfg.get("remote", DEFAULT_BOX_REMOTE)),
             folder=folder,
         ),
+        incremental=bool(sync_cfg.get("incremental", False)),
+        state_file=Path(sync_cfg.get("state_file", DEFAULT_STATE_FILE)).expanduser(),
+        full_sync_every_days=float(
+            sync_cfg.get("full_sync_every_days", DEFAULT_FULL_SYNC_EVERY_DAYS)
+        ),
     )
+
+
+def changed_files_since(source: Path | str, since: float) -> list[str]:
+    """Relative paths of files under *source* whose ctime is at or after *since*.
+
+    ctime, not mtime: secure_copy_and_cleanup copies with shutil.copy2, which
+    keeps the ORIGINAL mtime, but the kernel sets ctime when the file lands here
+    (and on any later rename/chmod -- an extra file pushed, never one missed).
+    Killed-copy ``.*.partial`` leftovers are left out.
+    """
+    root = Path(source).expanduser().resolve()
+    found: list[str] = []
+    stack = [root]
+    while stack:
+        here = stack.pop()
+        try:
+            entries = list(os.scandir(here))
+        except OSError as exc:
+            logger.warning("Cannot list %s for the incremental sync: %s", here, exc)
+            continue
+        for entry in entries:
+            if entry.is_dir(follow_symlinks=False):
+                stack.append(Path(entry.path))
+                continue
+            name = entry.name
+            if name.startswith(".") and name.endswith(".partial"):
+                continue
+            try:
+                ctime = entry.stat(follow_symlinks=False).st_ctime
+            except OSError:
+                continue
+            if ctime >= since:
+                found.append(Path(entry.path).relative_to(root).as_posix())
+    return sorted(found)
+
+
+def _read_state(path: Path) -> dict[str, dict[str, float]]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except FileNotFoundError:
+        return {}
+    except Exception as exc:  # a broken state file means "sync everything once"
+        logger.warning("Unreadable sync state %s (%s); doing a full sync.", path, exc)
+        return {}
+
+
+def _write_state(path: Path, state: Mapping[str, Mapping[str, float]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(state, indent=2, sort_keys=True), encoding="utf-8")
+    os.replace(tmp, path)
 
 
 def collect_relative_file_sample(source: Path | str, limit: int) -> list[str]:
@@ -186,11 +254,18 @@ def sync_data_secured(
     dry_run: bool = False,
     sample_files: Sequence[str] | None = None,
     destinations: Sequence[str] | None = None,
+    full: bool = False,
 ) -> dict[str, bool]:
     """Incrementally copy Data-secured to the file server and Box.
 
     This intentionally uses copy semantics rather than sync semantics so files
     missing from the destinations are not deleted.
+
+    With ``incremental: true`` in the config, each destination is handed only the
+    files that landed since its last successful sync (``changed_files_since``);
+    the first run, ``full=True`` and every ``full_sync_every_days`` hand over the
+    whole tree instead. A failed destination keeps its old mark, so its files are
+    offered again next run. Dry runs and sample syncs never move the marks.
     """
 
     cfg = load_data_secured_sync_config(raw_cfg)
@@ -207,27 +282,81 @@ def sync_data_secured(
     if sample_files:
         logger.info("Running Data-secured verification sync with %d file(s).", len(sample_files))
 
+    incremental = cfg.incremental and not sample_files
+    track = incremental and not dry_run
+    state = _read_state(cfg.state_file) if incremental else {}
+    started = time.time()
+    listed: dict[float, list[str]] = {}
+
+    def plan(dest: str) -> tuple[bool, Path | None, list[str] | None]:
+        """(is_full, files_from, file list) for one destination."""
+        if not incremental:
+            return False, files_from, None
+        mark = state.get(dest) or {}
+        last_ok, last_full = mark.get("last_ok"), mark.get("last_full")
+        stale = (
+            last_full is None
+            or started - float(last_full) > cfg.full_sync_every_days * 86400
+        )
+        if full or last_ok is None or stale:
+            why = "requested" if full else "no previous sync" if last_ok is None else (
+                f"last full sync over {cfg.full_sync_every_days:g} days ago")
+            logger.info("%s: full sync (%s).", dest, why)
+            return True, None, None
+        since = float(last_ok) - CTIME_MARGIN_S
+        if since not in listed:
+            t0 = time.time()
+            listed[since] = changed_files_since(cfg.source, since)
+            logger.info("Incremental sync: %d file(s) landed since %s (listed in %.1f s).",
+                        len(listed[since]), time.strftime("%Y-%m-%d %H:%M:%S",
+                                                          time.localtime(since)),
+                        time.time() - t0)
+        return False, None, listed[since]
+
+    def record(dest: str, ok: bool, was_full: bool) -> None:
+        if not (track and ok):
+            return
+        mark = dict(state.get(dest) or {})
+        mark["last_ok"] = started
+        if was_full:
+            mark["last_full"] = started
+        state[dest] = mark
+        _write_state(cfg.state_file, state)
+
+    def run(dest: str, label: str, build) -> None:
+        was_full, ff, files = plan(dest)
+        if files is not None and not files:
+            logger.info("%s sync: nothing new since the last sync; skipped.", label)
+            results[dest] = True
+            record(dest, True, False)
+            return
+        own_dir = _write_files_from(files) if files else None
+        try:
+            if own_dir is not None:
+                ff = Path(own_dir.name) / "files_from.txt"
+            ok = _run_command(label, build(ff, bool(files)))
+        finally:
+            if own_dir is not None:
+                own_dir.cleanup()
+        results[dest] = ok
+        record(dest, ok, was_full)
+
     results: dict[str, bool] = {}
     try:
         if "file_server" in selected and cfg.file_server.enabled:
             cfg.file_server.path.mkdir(parents=True, exist_ok=True)
-            command = build_file_server_sync_command(
-                cfg.source,
-                cfg.file_server.path,
-                dry_run=dry_run,
-                files_from=files_from,
-            )
-            results["file_server"] = _run_command("File server", command)
+            run("file_server", "File server", lambda ff, _inc: build_file_server_sync_command(
+                cfg.source, cfg.file_server.path, dry_run=dry_run, files_from=ff))
 
         if "box" in selected and cfg.box.enabled:
-            command = build_box_sync_command(
-                cfg.source,
-                remote=cfg.box.remote,
-                folder=cfg.box.folder,
-                dry_run=dry_run,
-                files_from=files_from,
-            )
-            results["box"] = _run_command("Box", command)
+            def box_cmd(ff, inc):
+                cmd = build_box_sync_command(cfg.source, remote=cfg.box.remote,
+                                             folder=cfg.box.folder, dry_run=dry_run,
+                                             files_from=ff)
+                # A short list: look each file up on Box instead of listing the
+                # whole 277k-file remote tree first.
+                return cmd + ["--no-traverse"] if inc else cmd
+            run("box", "Box", box_cmd)
     finally:
         if tmpdir is not None:
             tmpdir.cleanup()
