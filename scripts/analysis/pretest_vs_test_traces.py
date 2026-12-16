@@ -292,12 +292,16 @@ def pair_flies(
     testing: pd.DataFrame,
     *,
     cohorts: Sequence[str] | None = None,
+    exclude_cohorts: Sequence[str] | None = None,
     scores: dict[ScoreKey, int] | None = None,
 ) -> list[FlyPair]:
     """Every fly with BOTH a pre-test and a post-training panel.
 
     ``scores`` (from :func:`load_scores`) attaches each trial's model score;
-    without it no score is drawn.
+    without it no score is drawn. ``exclude_cohorts`` drops cohorts outright:
+    a protocol that presents each odor more than once per phase keeps only its
+    FIRST presentation here (:func:`_dedupe`), so it belongs in
+    ``prepost_repeats_traces`` instead of being half-drawn here.
     """
     scores = scores or {}
     pre, pre_cols = _prepare(pretest, "pretest")
@@ -306,6 +310,12 @@ def pair_flies(
         wanted = {ev._canon_dataset(c) for c in cohorts}
         pre = pre.loc[pre["dataset_canon"].isin(wanted)]
         post = post.loc[post["dataset_canon"].isin(wanted)]
+    for name in sorted({ev._canon_dataset(c) for c in (exclude_cohorts or [])}):
+        if (pre["dataset_canon"] == name).any() or (post["dataset_canon"] == name).any():
+            print(f"[pre-vs-post-traces] {name}: excluded (repeated presentations; "
+                  "see prepost_repeats_traces).")
+        pre = pre.loc[pre["dataset_canon"] != name]
+        post = post.loc[post["dataset_canon"] != name]
 
     pre, post = pre.copy(), post.copy()
     _fold_bare_concentrations(pre, post)
@@ -702,6 +712,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Pipeline config, for per-dataset odor_remap display names.")
     p.add_argument("--cohorts", nargs="*", default=None,
                    help="Only these datasets (default: every fly with both phases).")
+    p.add_argument("--exclude-cohorts", nargs="*", default=[],
+                   help="Datasets never drawn here. For protocols that present "
+                        "each odor more than once per phase: this figure keeps "
+                        "only the first presentation.")
     p.add_argument("--fps-default", type=float, default=TraceStyle.fps_default)
     p.add_argument("--odor-on-s", type=float, default=TraceStyle.odor_on_s)
     p.add_argument("--odor-off-s", type=float, default=TraceStyle.odor_off_s)
@@ -725,7 +739,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                   "scores omitted")
     pretest = read_table(args.pretest_wide_csv)
     testing = read_table(args.testing_wide_csv)
-    flies = pair_flies(pretest, testing, cohorts=args.cohorts, scores=scores)
+    flies = pair_flies(pretest, testing, cohorts=args.cohorts,
+                       exclude_cohorts=args.exclude_cohorts, scores=scores)
     print(f"[pre-vs-post-traces] {len(flies)} fly(ies) with both phases")
     drawn, kept = render_changed(flies, args.out_dir, style, figure_code_token())
     print(f"[pre-vs-post-traces] drew {drawn} new or changed figure(s), kept {kept} "

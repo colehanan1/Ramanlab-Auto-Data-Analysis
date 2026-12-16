@@ -215,3 +215,38 @@ def test_the_cache_key_changes_when_the_flagged_table_changes():
         _cfg(flagged_flies_csv="/x/other.csv"), _SettingsFlagged(), config_path=None
     )
     assert a["command"] != b["command"]
+
+
+# ── cohorts with repeated presentations go to their own step ─────────────
+
+
+def test_exclude_cohorts_are_forwarded():
+    cmd = _pretest_vs_test_command(
+        _cfg(exclude_cohorts=["IAA-PrePost10sP-Training-24-1"]), _Settings(),
+        python_exec="python3", config_path=None,
+    )
+    i = cmd.index("--exclude-cohorts")
+    assert cmd[i + 1] == "IAA-PrePost10sP-Training-24-1"
+
+
+def test_no_exclude_flag_when_none_listed():
+    cmd = _pretest_vs_test_command(_cfg(), _Settings(), python_exec="python3",
+                                   config_path=None)
+    assert "--exclude-cohorts" not in cmd
+
+
+def test_config_excludes_the_repeat_cohort(analysis_cfg):
+    """IAA-PrePost10sP shows every odor twice; this step keeps only the first
+    presentation (drop_duplicates), so it must leave the cohort to prepost_repeats."""
+    excl = analysis_cfg["pretest_vs_test"].get("exclude_cohorts") or []
+    assert "IAA-PrePost10sP-Training-24-1" in excl
+    assert "IAA-PrePost10sP-Training-24-1" in analysis_cfg["prepost_repeats"]["datasets"]
+
+
+def test_the_script_skips_excluded_cohorts():
+    from scripts.analysis import pretest_vs_test_comparison as pvt
+    args = pvt._parse_args(["--predictions-csv", "x", "--out-root", "y",
+                            "--exclude-cohorts", "A", "B"])
+    assert pvt._select_cohorts(["A", "B", "C"], args) == ["C"]
+    args = pvt._parse_args(["--predictions-csv", "x", "--out-root", "y"])
+    assert pvt._select_cohorts(["A", "C"], args) == ["A", "C"]

@@ -836,6 +836,11 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--cohorts", nargs="*", default=None,
         help="Cohorts to render. Default: every cohort with paired pre/post trials.",
     )
+    parser.add_argument(
+        "--exclude-cohorts", nargs="*", default=[],
+        help="Cohorts never to render here. For protocols that show each odor more "
+             "than once per phase: this script keeps only the first presentation.",
+    )
     parser.add_argument("--binary-threshold", type=int, default=BINARY_THRESHOLD)
     parser.add_argument("--flagged-flies-csv", default="")
     parser.add_argument("--threshold", type=float, default=None)
@@ -854,6 +859,14 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Added to every title, e.g. 'scored on odor + 5 s after'.",
     )
     return parser.parse_args(argv)
+
+
+def _select_cohorts(available: Sequence[str], args: argparse.Namespace) -> list[str]:
+    """--cohorts (or every available cohort), minus --exclude-cohorts."""
+    excluded = set(args.exclude_cohorts or [])
+    for name in sorted(excluded & set(available)):
+        print(f"[pre-vs-post] {name}: excluded (repeated presentations; see prepost_repeats).")
+    return [c for c in (args.cohorts or sorted(available)) if c not in excluded]
 
 
 def main(argv: Sequence[str] | None = None) -> None:
@@ -875,7 +888,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         )
         return
 
-    cohorts = args.cohorts or sorted(paired["dataset_canon"].unique())
+    cohorts = _select_cohorts(sorted(paired["dataset_canon"].unique()), args)
     total = 0
     for cohort in cohorts:
         sub = paired[paired["dataset_canon"] == cohort]

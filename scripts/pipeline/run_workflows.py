@@ -4913,6 +4913,10 @@ def _pretest_vs_test_command(
     if cohorts:
         cmd.append("--cohorts")
         cmd.extend(cohorts)
+    excluded = [str(n) for n in (cfg.get("exclude_cohorts") or []) if str(n).strip()]
+    if excluded:
+        cmd.append("--exclude-cohorts")
+        cmd.extend(excluded)
     if cfg.get("binary_threshold") is not None:
         cmd.extend(["--binary-threshold", str(int(cfg["binary_threshold"]))])
     # Falls back to the pipeline-wide table, like every other figure step: a
@@ -5219,6 +5223,14 @@ def _pretest_vs_test_traces_command(
     if cohorts:
         cmd.append("--cohorts")
         cmd.extend(cohorts)
+    # Cohorts that present each odor twice per phase: this figure keeps only the
+    # first presentation, so they are drawn by prepost_repeats_traces instead.
+    excluded = [
+        str(name) for name in (cfg.get("exclude_cohorts") or []) if str(name).strip()
+    ]
+    if excluded:
+        cmd.append("--exclude-cohorts")
+        cmd.extend(excluded)
     return cmd
 
 
@@ -5350,6 +5362,13 @@ def _pretest_vs_test_plus_after_commands(
         "--binary-threshold", str(threshold),
         "--window-note", f"scored on odor + {after_s:g} s after",
     ]
+    # Same cohorts as the main pre-vs-post step leaves out (repeated
+    # presentations): this render also keeps only the first of each odor.
+    main_block = (analysis_cfg or {}).get("pretest_vs_test") or {}
+    excluded = [str(c) for c in (block.get("exclude_cohorts")
+                                 or main_block.get("exclude_cohorts") or []) if str(c).strip()]
+    if excluded:
+        render.extend(["--exclude-cohorts", *excluded])
     flagged = str(block.get("flagged_flies_csv") or getattr(settings, "flagged_flies_csv", "") or "")
     if flagged:
         render.extend(["--flagged-flies-csv", flagged])

@@ -95,6 +95,18 @@ def test_no_config_path_builds_nothing():
         _plus(), _Settings(), python_exec="py", config_path=None) is None
 
 
+def test_render_inherits_the_main_steps_excluded_cohorts():
+    """A repeated-presentation cohort must stay out of the +N s set too: the
+    render keeps only the first presentation of each odor."""
+    cfg = dict(_plus(), pretest_vs_test={"exclude_cohorts": ["IAA-PrePost10sP-Training-24-1"]})
+    _, render = _pretest_vs_test_plus_after_commands(
+        cfg, _Settings(), python_exec="py", config_path=CFGP)
+    assert _arg(render, "--exclude-cohorts") == "IAA-PrePost10sP-Training-24-1"
+    _, render = _pretest_vs_test_plus_after_commands(
+        _plus(), _Settings(), python_exec="py", config_path=CFGP)
+    assert "--exclude-cohorts" not in render
+
+
 # ── first N s of the odor (user 2026-11-17) ───────────────────────────────
 
 
