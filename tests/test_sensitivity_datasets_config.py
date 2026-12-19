@@ -78,6 +78,23 @@ OTHER_LIVE = [
     # testing_10_LightOnly. First batches landed 2026-11-24.
     "IAA-Odor10sP-Training-24-1",
     "IAA-Odor10sP-Control-24-1",
+    # 3-Octanol, 30 s train / 10 s test (config_v2_O_10s.yaml via
+    # oct_10s_next.py). Added 2026-12-09; first batches december_09_batch_1.
+    "3Oct-Odor30s10sP-Training-24-0.1",
+    "3Oct-Odor30s10sP-Control-24-0.1",
+    # 3-Octanol normal protocol + paraffin (config_v2_O_P.yaml via
+    # oct_p_next.py). Added 2026-12-14.
+    "3Oct-Odor30sP-Training-24-0.1",
+    "3Oct-Odor30sP-Control-24-0.1",
+    # IAA pre/post 10 s, training only (config_v2_A_prepost10s.yaml). 2026-12-14.
+    "IAA-PrePost10sP-Training-24-1",
+    # Hexanol 0.1 pre/post, 10 s training odor + 5 s light, 10 min train->test
+    # (config_v2_H_prepost10train.yaml). First batches 2026-12-16.
+    "Hex-PrePost10sTrain10sP-Training-24-0.1",
+    # Benzaldehyde 0.1, 1 pre rep / 2 post reps, 9 min train->test
+    # (config_v2_B_pre1post2.yaml). First batches 2026-12-18; still collecting,
+    # so it stays thawed under the auto-freeze policy.
+    "Benz-Pre1Post2Train10sP-Training-24-0.1",
 ]
 
 # Every per-cohort figure list a sensitivity cohort must appear in. The

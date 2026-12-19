@@ -183,3 +183,15 @@ def test_datasets_outside_the_six_keep_their_rig_3_folders(cfg):
     frozen = frozen_folders_for_root(cfg, root)
     on_disk = {p.name for p in root.iterdir() if p.is_dir()}
     assert frozen == set(), f"unexpectedly frozen: {sorted(frozen)} of {sorted(on_disk)}"
+
+
+def test_dec08_pi3_zero_video_batch_is_frozen(cfg):
+    """2026-12-08 flybehavior3 camera stall: december_08_batch_2_rig_3 recorded
+    header-only frame logs and no video (user: freeze it). Same-day siblings stay live."""
+    root = DATA_ROOT / "IAA-Odor10sP-Control-24-1"
+    if not root.is_dir():
+        pytest.skip("dataset not present")
+    frozen = frozen_folders_for_root(cfg, root)
+    assert "december_08_batch_2_rig_3" in frozen
+    for live in ("december_08_batch_1_rig_3", "december_08_batch_1_rig_2"):
+        assert live not in frozen, f"{live} must stay live"
