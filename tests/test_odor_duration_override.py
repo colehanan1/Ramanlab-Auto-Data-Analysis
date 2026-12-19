@@ -109,7 +109,20 @@ needs_picode = pytest.mark.skipif(not (PICODE / "config_v2_A_pretest.yaml").exis
 
 
 # Configs that deliberately shorten the odor; every other one keeps 30 s.
-SHORT_ODOR_CONFIGS = {"config_v2_A_pretest.yaml", "config_v2_A_10s.yaml"}
+SHORT_ODOR_CONFIGS = {"config_v2_A_pretest.yaml", "config_v2_A_10s.yaml",
+                      "config_v2_O_10s.yaml",
+                      "config_v2_A_prepost10s.yaml",
+                      # Pre- and post-test run a 10 s odor; its TRAINING odor is
+                      # the full 30 s, set separately by training_odor_duration.
+                      "config_v2_A_prepost30train.yaml",
+                      # Hexanol pre/post: the panels AND the training run 10 s
+                      # (training_odor_duration: 10), user 2026-12-16.
+                      "config_v2_H_prepost10train.yaml",
+                      "config_v2_H_train10_post.yaml",
+                      # 3-Oct / Benz pre1-post2: panels AND training run 10 s,
+                      # same as the hexanol pair above (user 2026-12-18).
+                      "config_v2_O_pre1post2.yaml",
+                      "config_v2_B_pre1post2.yaml"}
 
 
 @needs_picode
