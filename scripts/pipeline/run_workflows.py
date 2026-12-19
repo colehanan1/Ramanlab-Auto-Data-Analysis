@@ -3226,6 +3226,11 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     settings = load_settings(config_path)
     set_protocol(settings.protocol)
+    # light_only_by_label (config_caleb): only a "lightonly" label marks the
+    # light probe, never the trial number. Env var so subprocesses inherit it.
+    if data.get("light_only_by_label"):
+        from scripts.analysis.envelope_visuals import LIGHT_ONLY_BY_LABEL_ENV
+        os.environ[LIGHT_ONLY_BY_LABEL_ENV] = "1"
 
     # Fail fast on a typo'd --thaw name before any YOLO/pipeline work runs.
     _validate_thaw(args.thaw, datasets=getattr(settings, "datasets", ()))
@@ -3953,6 +3958,19 @@ def _main_locked(args: argparse.Namespace, config_path: Path, data: dict, settin
             scores_csv,
         )
 
+    # -- repeated-presentation pre/post (IAA-PrePost10sP); same predictions CSV --
+    if scores_csv.exists():
+        ppr_expected = _prepost_repeats_expected(analysis_cfg, settings)
+        if _should_skip(
+            settings, "prepost_repeats", "analysis", ppr_expected,
+            force_flag=getattr(settings.force, "prepost_repeats", False),
+        ):
+            print("[analysis] prepost_repeats cached → skipping. "
+                  "Set force.prepost_repeats=true to recompute.")
+        elif _run_prepost_repeats(analysis_cfg, settings):
+            _write_state(settings, "prepost_repeats", "analysis",
+                         dict(ppr_expected, version=STATE_VERSION))
+
     # -- per-fly pre-test vs post-training trace overlays; wide tables only --
     pvtt_expected = _pretest_vs_test_traces_expected(
         analysis_cfg, settings, config_path=config_path
@@ -3970,6 +3988,24 @@ def _main_locked(args: argparse.Namespace, config_path: Path, data: dict, settin
         elif _run_pretest_vs_test_traces(analysis_cfg, settings, config_path=config_path):
             payload = dict(pvtt_expected, version=STATE_VERSION)
             _write_state(settings, "pretest_vs_test_traces", "analysis", payload)
+
+    # -- the same flies with EVERY presentation drawn (repeated-presentation
+    #    cohorts, which the figure above reduces to the first of each odor) --
+    pprt_expected = _prepost_repeats_traces_expected(
+        analysis_cfg, settings, config_path=config_path
+    )
+    if pprt_expected["command"]:
+        if _should_skip(
+            settings, "prepost_repeats_traces", "analysis", pprt_expected,
+            force_flag=getattr(settings.force, "prepost_repeats_traces", False),
+        ):
+            print(
+                "[analysis] prepost_repeats_traces cached → skipping. "
+                "Set force.prepost_repeats_traces=true to recompute."
+            )
+        elif _run_prepost_repeats_traces(analysis_cfg, settings, config_path=config_path):
+            _write_state(settings, "prepost_repeats_traces", "analysis",
+                         dict(pprt_expected, version=STATE_VERSION))
 
     # -- window-rescored scores: +N s pre-vs-post set, odor-vs-after comparison --
     if scores_csv.exists():
@@ -4984,6 +5020,113 @@ def _run_pretest_vs_test(
         LOGGER.info("[analysis] pretest_vs_test complete.")
 
 
+_PREPOST_REPEATS_SCRIPT = REPO_ROOT / "scripts" / "analysis" / "prepost_repeats_comparison.py"
+_PREPOST_REPEATS_TRACES_SCRIPT = (
+    REPO_ROOT / "scripts" / "analysis" / "prepost_repeats_traces.py"
+)
+
+
+def _presentations_flag(cfg: Mapping[str, Any], known: Sequence[str],
+                        where: str) -> list[str]:
+    """``presentations: {Cohort: {pre: 1, post: 2}}`` -> ``["--presentations", "Cohort=1,2"]``.
+
+    Only for a cohort whose pre- and post-test panels differ in length
+    (Benz-Pre1Post2*, 1 pre rep / 2 post reps). The symmetric 2+2 cohorts need
+    no entry, and an entry naming a cohort the step does not draw is refused:
+    left to default it would render that cohort at n=0, which reads as "no
+    data yet" rather than as a configuration mistake.
+    """
+    mapping = cfg.get("presentations") or {}
+    if not mapping:
+        return []
+    tokens = []
+    for name, spec in mapping.items():
+        name = str(name).strip()
+        if name not in set(known):
+            raise ValueError(f"presentations[{name!r}] is not in {where}")
+        pair = ((spec.get("pre"), spec.get("post")) if isinstance(spec, Mapping)
+                else tuple(spec))
+        if len(pair) != 2 or any(int(v) < 1 for v in pair):
+            raise ValueError(f"presentations[{name!r}] wants pre and post counts >= 1")
+        tokens.append(f"{name}={int(pair[0])},{int(pair[1])}")
+    return ["--presentations", *tokens]
+
+
+def _prepost_repeats_command(
+    analysis_cfg: Mapping[str, Any] | None,
+    settings: Any,
+    *,
+    python_exec: str,
+) -> list[str] | None:
+    """``prepost_repeats_comparison.py`` command, or None when unconfigured.
+
+    For protocols that show every odor twice per phase (IAA-PrePost10sP):
+    per-presentation bars plus a within-fly pre vs post test. ``datasets`` is
+    required: a single-presentation cohort has no second presentation to show.
+    """
+    cfg = (analysis_cfg or {}).get("prepost_repeats") or {}
+    if not cfg or not bool(cfg.get("enabled", True)):
+        return None
+    out_dir = str(cfg.get("out_dir", "") or "")
+    datasets = [str(d) for d in (cfg.get("datasets") or []) if str(d).strip()]
+    predictions_csv = str(
+        cfg.get("predictions_csv")
+        or getattr(getattr(settings, "reaction_prediction", None), "output_csv", "")
+        or ""
+    )
+    if not (out_dir and datasets and predictions_csv):
+        print("[analysis] prepost_repeats skipped; out_dir, datasets and a "
+              "predictions CSV are required.")
+        return None
+    cmd = [
+        str(Path(python_exec).expanduser()),
+        str(_PREPOST_REPEATS_SCRIPT),
+        "--predictions-csv", predictions_csv,
+        "--out-root", out_dir,
+        "--datasets", *datasets,
+    ]
+    if cfg.get("binary_threshold") is not None:
+        cmd.extend(["--binary-threshold", str(int(cfg["binary_threshold"]))])
+    flagged = str(cfg.get("flagged_flies_csv") or getattr(settings, "flagged_flies_csv", "") or "")
+    if flagged:
+        cmd.extend(["--flagged-flies-csv", flagged])
+    cmd.extend(_presentations_flag(cfg, datasets, "prepost_repeats.datasets"))
+    return cmd
+
+
+def _prepost_repeats_expected(analysis_cfg: Mapping[str, Any] | None, settings: Any) -> dict[str, Any]:
+    """Cache key: predictions mtime, the script's mtime and the exact command."""
+    cmd = _prepost_repeats_command(analysis_cfg, settings, python_exec=sys.executable)
+    predictions = _resolve_path(cmd[cmd.index("--predictions-csv") + 1]) if cmd else None
+    return {
+        "predictions_mtime": _file_mtime_key(predictions),
+        "script_mtime": _file_mtime_key(_PREPOST_REPEATS_SCRIPT),
+        "command": " ".join(cmd) if cmd else "",
+    }
+
+
+def _run_prepost_repeats(analysis_cfg: Mapping[str, Any] | None, settings: Any) -> bool:
+    """Run the step; False (logged, never fatal) when unconfigured or it fails."""
+    python_exec = getattr(
+        getattr(settings, "reaction_prediction", None), "python", ""
+    ) or sys.executable
+    cmd = _prepost_repeats_command(analysis_cfg, settings, python_exec=python_exec)
+    if cmd is None:
+        return False
+    env = os.environ.copy()
+    env["MPLBACKEND"] = "Agg"
+    env["PYTHONPATH"] = os.pathsep.join(
+        filter(None, [str(REPO_ROOT / "src"), str(REPO_ROOT), env.get("PYTHONPATH")])
+    )
+    LOGGER.info("[analysis] prepost_repeats → %s", " ".join(cmd))
+    result = subprocess.run(cmd, env=env, capture_output=False)
+    if result.returncode != 0:
+        LOGGER.warning("[analysis] prepost_repeats exited with code %d", result.returncode)
+        return False
+    LOGGER.info("[analysis] prepost_repeats complete.")
+    return True
+
+
 def _sensitivity_window_command(
     analysis_cfg: Mapping[str, Any] | None,
     settings: Any,
@@ -5232,6 +5375,126 @@ def _pretest_vs_test_traces_command(
         cmd.append("--exclude-cohorts")
         cmd.extend(excluded)
     return cmd
+
+
+def _prepost_repeats_traces_command(
+    analysis_cfg: Mapping[str, Any] | None,
+    settings: Any,
+    *,
+    python_exec: str,
+    config_path: Path | None = None,
+) -> list[str] | None:
+    """The ``prepost_repeats_traces.py`` command, or None when unconfigured.
+
+    Per-fly PER traces for a protocol that presents each odor TWICE per panel:
+    all four presentations drawn individually per odor (pre 1 red, pre 2 orange,
+    post 1 blue, post 2 green). ``cohorts`` is required — on a single-
+    presentation cohort three of the four colours would be empty. Pure.
+    """
+    cfg = (analysis_cfg or {}).get("prepost_repeats_traces") or {}
+    if not cfg or not bool(cfg.get("enabled", True)):
+        return None
+    paths = {
+        key: str(cfg.get(key, "") or "")
+        for key in ("out_dir", "pretest_wide_csv", "testing_wide_csv")
+    }
+    missing = [key for key, value in paths.items() if not value]
+    cohorts = [str(name) for name in (cfg.get("cohorts") or []) if str(name).strip()]
+    if not cohorts:
+        missing.append("cohorts")
+    if missing:
+        print(f"[analysis] prepost_repeats_traces skipped; {', '.join(missing)} required.")
+        return None
+
+    cmd = [
+        str(Path(python_exec).expanduser()),
+        str(_PREPOST_REPEATS_TRACES_SCRIPT),
+        "--pretest-wide-csv", paths["pretest_wide_csv"],
+        "--testing-wide-csv", paths["testing_wide_csv"],
+        "--out-dir", paths["out_dir"],
+    ]
+    for key in ("fps_default", "odor_on_s", "odor_off_s"):
+        if cfg.get(key) is not None:
+            cmd.extend([f"--{key.replace('_', '-')}", str(float(cfg[key]))])
+    if cfg.get("n_presentations") is not None:
+        cmd.extend(["--n-presentations", str(int(cfg["n_presentations"]))])
+    predictions_csv = str(
+        cfg.get("predictions_csv")
+        or getattr(getattr(settings, "reaction_prediction", None), "output_csv", "")
+        or ""
+    )
+    if predictions_csv:
+        cmd.extend(["--predictions-csv", predictions_csv])
+    if config_path is not None:
+        cmd.extend(["--config", str(config_path)])
+    cmd.extend(_presentations_flag(cfg, cohorts, "prepost_repeats_traces.cohorts"))
+    cmd.append("--cohorts")
+    cmd.extend(cohorts)
+    return cmd
+
+
+def _prepost_repeats_traces_expected(
+    analysis_cfg: Mapping[str, Any] | None,
+    settings: Any,
+    *,
+    config_path: Path | None = None,
+) -> dict[str, Any]:
+    """Cache key: both wide tables' and the predictions' mtimes, the command, and
+    digests of the figure code and the config."""
+    from fbpipe.utils import figure_cache
+
+    cmd = _prepost_repeats_traces_command(
+        analysis_cfg, settings, python_exec=sys.executable, config_path=config_path
+    )
+
+    def _mtime(flag: str):
+        if not cmd or flag not in cmd:
+            return None
+        return _file_mtime_key(_resolve_path(cmd[cmd.index(flag) + 1]))
+
+    return {
+        "pretest_mtime": _mtime("--pretest-wide-csv"),
+        "testing_mtime": _mtime("--testing-wide-csv"),
+        "predictions_mtime": _mtime("--predictions-csv"),
+        "command": " ".join(cmd) if cmd else "",
+        # The shared trace helpers live in pretest_vs_test_traces: a change
+        # there changes these figures too.
+        "code_digest": figure_cache.code_digest([
+            _PREPOST_REPEATS_TRACES_SCRIPT,
+            REPO_ROOT / "scripts" / "analysis" / "pretest_vs_test_traces.py",
+        ]),
+        "config_digest": figure_cache.file_digest(config_path) if config_path else "",
+    }
+
+
+def _run_prepost_repeats_traces(
+    analysis_cfg: Mapping[str, Any] | None,
+    settings: Any,
+    *,
+    config_path: Path | None = None,
+) -> bool:
+    """Every-presentation per-fly trace figures; True when the script succeeded."""
+    cmd = _prepost_repeats_traces_command(
+        analysis_cfg, settings, python_exec=sys.executable, config_path=config_path
+    )
+    if cmd is None:
+        LOGGER.info("[analysis] prepost_repeats_traces not configured; skipping.")
+        return False
+    env = os.environ.copy()
+    env["MPLBACKEND"] = "Agg"
+    env["PYTHONPATH"] = os.pathsep.join(
+        filter(None, [str(REPO_ROOT / "src"), str(REPO_ROOT), env.get("PYTHONPATH")])
+    )
+    LOGGER.info("[analysis] prepost_repeats_traces → %s", " ".join(cmd))
+    result = subprocess.run(cmd, env=env, capture_output=False)
+    if result.returncode != 0:
+        # Figures only; never abort the run over them.
+        LOGGER.warning(
+            "[analysis] prepost_repeats_traces exited with code %d", result.returncode
+        )
+        return False
+    LOGGER.info("[analysis] prepost_repeats_traces complete.")
+    return True
 
 
 def _pretest_vs_test_traces_expected(
