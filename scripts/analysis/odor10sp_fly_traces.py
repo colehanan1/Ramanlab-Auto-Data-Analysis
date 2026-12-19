@@ -33,6 +33,13 @@ from fbpipe.config import canon_fly_number, load_flagged_fly_exclusions  # noqa:
 DATA = Path("/home/ramanlab/Documents/cole/Data/CSVs-New-Opto-Flys")
 DATASETS = ("IAA-Odor10sP-Training-24-1", "IAA-Odor10sP-Control-24-1")
 TRAINED_KEY = "isoamylacetate"
+# Trained odor's rig label by dataset prefix; main() sets TRAINED_KEY per dataset
+# (first panels + bold title). 3-Oct is spelled "3-octonol" on the rigs.
+TRAINED_KEYS = {"IAA": "isoamylacetate", "3Oct": "3-octonol"}
+
+
+def trained_key(dataset: str) -> str:
+    return TRAINED_KEYS.get(str(dataset).split("-", 1)[0], "isoamylacetate")
 # Centre line: "mean" or "median" over the panel's trials (set by --stat).
 STAT = "mean"
 
@@ -131,7 +138,7 @@ def legend_handles(flies: list[str], fly_color: dict) -> list:
 
 def plot_per_odor(dataset: str, df: pd.DataFrame, out_dir: Path, pre_s: float,
                   post_s: float, bin_s: float) -> list[Path]:
-    """One figure per odor panel (IAA 1st / 2nd separate)."""
+    """One figure per odor panel (trained odor 1st / 2nd separate)."""
     dv = [c for c in df.columns if c.startswith("dir_val_")]
     t = np.arange(-pre_s, post_s, bin_s) + bin_s / 2
     flies = sorted(df["fly_id"].unique())
@@ -230,11 +237,12 @@ def main(argv=None) -> None:
     ap.add_argument("--stat", choices=("mean", "median"), default="mean",
                     help="Bold centre line; median writes into <out-dir>/Median/.")
     a = ap.parse_args(argv)
-    global STAT
+    global STAT, TRAINED_KEY
     STAT = a.stat
     if STAT == "median":
         a.out_dir = a.out_dir / "Median"
     for ds in a.dataset or DATASETS:
+        TRAINED_KEY = trained_key(ds)
         df = load(ds, a.wide, a.flagged_csv)
         print(f"[{ds}] {df['fly_id'].nunique()} flies, {len(df)} test trials")
         print("  saved", plot(ds, df, a.out_dir, a.pre_s, a.post_s, a.bin_s))

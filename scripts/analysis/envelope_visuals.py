@@ -27,6 +27,7 @@ import argparse
 import json
 import logging
 import math
+import os
 import re
 import sys
 from dataclasses import dataclass, field
@@ -622,8 +623,12 @@ def _is_discriminate_odor_trial(*, trial_label: str, trial_type: str) -> bool:
 
 def _odor_key(name: object) -> str:
     """Case-, space- and punctuation-free odor key: ``"Isoamyl Acetate"`` and
-    the pins-file label ``"isoamylacetate-1"`` both start with ``isoamylacetate``."""
-    return re.sub(r"[^a-z0-9]", "", str(name).casefold())
+    the pins-file label ``"isoamylacetate-1"`` both start with ``isoamylacetate``.
+
+    The rigs spell 3-Octanol ``"3-octonol"``; folded to ``octanol`` here, or a
+    3Oct cohort's trained odor (``"3-Octanol"``) never matches its own trials
+    and its two post-test exposures pool into one bar/column."""
+    return re.sub(r"[^a-z0-9]", "", str(name).casefold()).replace("octonol", "octanol")
 
 
 def is_trained_odor(odor: object, trained: str) -> bool:
@@ -652,6 +657,27 @@ def presentation_tick_label(odor: object, is_trained: bool) -> str:
     return f"{m.group(1)} ({_ORDINALS.get(n, f'{n}th')})"
 
 
+def number_repeated_trained_panels(names: Sequence[str], trained: Sequence[bool]) -> list[str]:
+    """Per-fly panel titles, in trial order: a trained odor presented more than
+    once reads ``"<odor> (1st)"``, ``"<odor> (2nd)"``... so the exposures can be
+    told apart (3Oct Odor30s10sP: the 1st is shuffled in, the 2nd is last).
+    Everything else keeps its name."""
+    names = [str(n) for n in names]
+    totals: dict[str, int] = {}
+    for n, t in zip(names, trained):
+        if t:
+            totals[n] = totals.get(n, 0) + 1
+    seen: dict[str, int] = {}
+    out = []
+    for n, t in zip(names, trained):
+        if t and totals.get(n, 0) > 1:
+            seen[n] = seen.get(n, 0) + 1
+            out.append(presentation_tick_label(f"{n} {seen[n]}", True))
+        else:
+            out.append(n)
+    return out
+
+
 def _trained_label(dataset_canon: str) -> str:
     dataset_key = _odor_dataset_key(dataset_canon)
     result = PRIMARY_ODOR_LABEL.get(dataset_key)
@@ -665,8 +691,10 @@ def _trained_label(dataset_canon: str) -> str:
     # The optional middle token is the rig's ``experiment.cohort`` infix
     # ("IAA-Odor10s-Training-24-1", "Hex-HexTest-Training-32-1"); without it
     # those cohorts fell through to the dataset name the same way.
+    # "CalebManual" is the arm token of Caleb's manual-odor cohorts
+    # ("3Oct-CalebManual"); without it the 3-Oct cohort's two post-tests pooled.
     m = re.match(
-        r"^([A-Za-z0-9]+)[-_](?:[A-Za-z0-9]+[-_])?(?:Training|Control|Sensitivity)",
+        r"^([A-Za-z0-9]+)[-_](?:[A-Za-z0-9]+[-_])?(?:Training|Control|Sensitivity|CalebManual)",
         dataset_canon,
         re.IGNORECASE,
     )
@@ -1709,6 +1737,13 @@ def _is_testing_9_label(label: object) -> bool:
 # 2026-10-06. Only real odor deliveries carry one; every v2 light-only probe is
 # labelled ``lightonly`` (or bare ``testing_9`` before that).
 _ODOR_CONC_SUFFIX = re.compile(r"^testing_\d+_[a-z0-9-]*[a-z][a-z0-9]*-\d+(?:\.\d+)?$")
+LIGHT_ONLY_BY_LABEL_ENV = "FBPIPE_LIGHT_ONLY_BY_LABEL"
+
+
+def light_only_by_label() -> bool:
+    """True when run_workflows saw ``light_only_by_label: true`` in the config
+    (exported as an env var so the figure subprocesses inherit it)."""
+    return os.environ.get(LIGHT_ONLY_BY_LABEL_ENV) == "1"
 
 
 def _is_light_only_label(label: object) -> bool:
@@ -1728,6 +1763,11 @@ def _is_light_only_label(label: object) -> bool:
     # IAA-Odor10sP protocol (2026-11-24) delivers IAA again as testing_9 and
     # runs its probe as testing_10_lightonly.
     if _ODOR_CONC_SUFFIX.match(text.strip()):
+        return False
+    # Config key light_only_by_label (config_caleb): only a "lightonly" label
+    # is the probe. Caleb's manual rig labels odors without a concentration and
+    # gives his 2nd trained-odor test as testing_9 ("testing_9_3-Octonol").
+    if light_only_by_label():
         return False
     if _ACTIVE_PROTOCOL == "v2":
         return _is_testing_9_label(label)
@@ -2779,6 +2819,12 @@ def generate_envelope_plots(cfg: EnvelopePlotConfig) -> None:
 
         if not trial_curves:
             continue
+        # A trained odor given twice (3Oct Odor30s10sP: one shuffled in, one
+        # last) gets "(1st)" / "(2nd)" panel titles instead of two identical ones.
+        panel_titles = number_repeated_trained_panels(
+            [c[0] for c in trial_curves],
+            [is_trained_odor(c[0], _trained_label(c[13])) for c in trial_curves],
+        )
 
         plt.rcParams.update(
             {
@@ -2834,7 +2880,7 @@ def generate_envelope_plots(cfg: EnvelopePlotConfig) -> None:
             ds_light_window,
             trial_label,
             dataset_canon,
-        ) in zip(axes, trial_curves):
+        ), panel_title in zip(axes, trial_curves, panel_titles):
             ax.plot(t, env, linewidth=trace_lw, color="black")
             if ds_light_window is not None:
                 # Light-only dataset: suppress odor annotations and draw a
@@ -2928,7 +2974,7 @@ def generate_envelope_plots(cfg: EnvelopePlotConfig) -> None:
             )
             panel_title_y = float(cfg.panel_title_y)
             panel_title_va = str(cfg.panel_title_va)
-            panel_odor = _panel_odor_label(dataset_canon, odor_name, trained=is_trained)
+            panel_odor = _panel_odor_label(dataset_canon, panel_title, trained=is_trained)
 
             if is_trained:
                 ax.text(
