@@ -622,3 +622,51 @@ def test_odor10sp_second_iaa_exposure_is_its_own_bar(tmp_path, source):
     assert first.n_train == second.n_train == 2
     if source is pub.rows_from_score_summary:
         assert (first.mean_train, second.mean_train) == (4.0, 2.0)
+
+
+@pytest.mark.parametrize(
+    "source", [pub.rows_from_score_summary, pub.rows_from_percent_responding],
+    ids=["mean-score", "percent-responding"],
+)
+def test_pool_repeats_merges_both_iaa_exposures_into_one_bar(tmp_path, source):
+    """--pool-repeats: IAA 1 + IAA 2 become one bar; the fly stays the unit."""
+    rows = source(_odor10sp_predictions(tmp_path), ODOR10SP_TRAIN, config=None, pool_repeats=True)
+    by_odor = _by_odor(rows)
+    assert sorted(by_odor) == ["Hexanol (0.1%)", "Isoamyl Acetate (1%)"]
+    iaa = by_odor["Isoamyl Acetate (1%)"]
+    assert iaa.is_trained
+    assert iaa.n_train == iaa.n_ctrl == 2, "a fly must not count twice"
+    if source is pub.rows_from_score_summary:
+        assert (iaa.mean_train, iaa.mean_ctrl) == (3.0, 0.0)  # (4 + 2) / 2 per fly
+    else:
+        assert (iaa.mean_train, iaa.mean_ctrl) == (100.0, 0.0)
+
+
+def test_pool_repeats_cli_flag_reaches_the_figure(tmp_path):
+    csv = _odor10sp_predictions(tmp_path)
+    pub.main(["dataset", "--train-dataset", ODOR10SP_TRAIN, "--predictions-csv", str(csv),
+              "--figures-dir", str(tmp_path), "--config", "", "--pool-repeats", "--out-stem", "pooled"])
+    out = pd.read_csv(tmp_path / "pooled.csv")
+    assert sorted(out["odor"]) == ["Hexanol (0.1%)", "Isoamyl Acetate (1%)"]
+
+
+def test_pool_repeats_percent_pools_trials_not_fly_means(tmp_path):
+    """0 on IAA 1 and 3 on IAA 2 is one response in two trials (50 %), not a
+    non-responder (fly mean 1.5 < 2). n in the legend stays flies."""
+    rows = []
+    for dataset in (ODOR10SP_TRAIN, ODOR10SP_CTRL):
+        for n in (1, 2, 3):
+            for trial, s in (("testing_1_isoamylacetate-1", 0.0), ("testing_9_isoamylacetate-1", 3.0),
+                             ("testing_2_hexanol-0.1", 0.0)):
+                rows.append({"dataset": dataset, "fly": "december_04_batch_1", "fly_number": n,
+                             "trial_label": trial, "score": s if dataset == ODOR10SP_TRAIN else 0.0,
+                             "trial_type": "testing", "fly_type": "GR5a-Old"})
+    csv = tmp_path / "p.csv"
+    pd.DataFrame(rows).to_csv(csv, index=False)
+    out = pub.rows_from_percent_responding(csv, ODOR10SP_TRAIN, config=None, pool_repeats=True)
+    iaa = _by_odor(out)["Isoamyl Acetate (1%)"]
+    assert (iaa.mean_train, iaa.mean_ctrl) == (50.0, 0.0)
+    assert iaa.n_train == iaa.n_ctrl == 3
+    assert 0.0 < iaa.p_value <= 1.0
+    # single-exposure odors are untouched: still Fisher on flies
+    assert _by_odor(out)["Hexanol (0.1%)"].p_value == 1.0

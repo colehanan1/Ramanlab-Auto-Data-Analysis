@@ -478,7 +478,7 @@ def _draw_significant_brackets(
 def rows_from_score_summary(
     predictions_csv: Path, train_dataset: str, *, config: Path | None = None,
     genotype: str = GENOTYPE, fly_months=None, flagged_flies_csv: str = "",
-    odor_remap=None, flies=None,
+    odor_remap=None, flies=None, pool_repeats: bool = False,
 ) -> pd.DataFrame:
     """Per-dataset rows, recomputed with ``score_summary``'s own pipeline.
 
@@ -491,7 +491,7 @@ def rows_from_score_summary(
     df = _prepare_scores(
         predictions_csv, train_dataset, config=config, genotype=genotype,
         fly_months=fly_months, flagged_flies_csv=flagged_flies_csv,
-        odor_remap=odor_remap, flies=flies,
+        odor_remap=odor_remap, flies=flies, pool_repeats=pool_repeats,
     )
     summary = ss._compute_training_vs_control_summary(df)
     sub = summary[summary["training_dataset"] == train_dataset].copy()
@@ -562,7 +562,7 @@ def _install_cohort_odor_remap(train_dataset: str, overrides: dict[str, str]) ->
 def _prepare_scores(
     predictions_csv: Path, train_dataset: str, *, config: Path | None = None,
     genotype: str = GENOTYPE, fly_months=None, flagged_flies_csv: str = "",
-    odor_remap=None, flies=None,
+    odor_remap=None, flies=None, pool_repeats: bool = False,
 ) -> pd.DataFrame:
     """Load the predictions CSV and apply every cohort filter, in order.
 
@@ -610,13 +610,18 @@ def _prepare_scores(
                   f" -> {', '.join(kept)}")
     if flies:
         df = select_flies(df, flies)
+    if pool_repeats and "odor_display" in df.columns:
+        # One bar per odor: drop the exposure number ("... 1" / "... 2") so a
+        # fly's repeat trials of one odor average into a single fly value
+        # downstream -- the fly stays the unit and is never counted twice.
+        df = df.assign(odor_col=df["odor_display"])
     return df
 
 
 def rows_from_percent_responding(
     predictions_csv: Path, train_dataset: str, *, config: Path | None = None,
     genotype: str = GENOTYPE, fly_months=None, flagged_flies_csv: str = "",
-    odor_remap=None, flies=None,
+    odor_remap=None, flies=None, pool_repeats: bool = False,
 ) -> pd.DataFrame:
     """Per-odor share of flies that extended, training vs control.
 
@@ -635,7 +640,7 @@ def rows_from_percent_responding(
     df = _prepare_scores(
         predictions_csv, train_dataset, config=config, genotype=genotype,
         fly_months=fly_months, flagged_flies_csv=flagged_flies_csv,
-        odor_remap=odor_remap, flies=flies,
+        odor_remap=odor_remap, flies=flies, pool_repeats=pool_repeats,
     )
     train_canon = _canon_dataset(train_dataset)
     ctrl_canon = ss._auto_pairs(sorted(set(df["dataset_canon"]))).get(train_canon)
@@ -668,13 +673,52 @@ def rows_from_percent_responding(
         p = k / n
         return 100.0 * p, 100.0 * float(np.sqrt(p * (1.0 - p) / n))
 
+    # --pool-repeats: an odor a fly saw more than once is reported as the share
+    # of all its trials with a PER (pooled trials, never a mean of fly means),
+    # with a cluster SE and a permutation p that shuffles whole flies, so the
+    # two trials of one fly are never treated as independent.
+    trial_level = df[df["dataset_canon"].isin((train_canon, ctrl_canon))].assign(
+        responded=lambda d: d["score"].map(responded)
+    )
+    per_fly = (
+        trial_level.groupby(["odor_col", "dataset_canon", "fly", "fly_number"])["responded"]
+        .agg(k="sum", n="size").reset_index()
+    )
+    repeated = set(per_fly.loc[per_fly["n"] > 1, "odor_col"]) if pool_repeats else set()
+
+    def pooled_pct_se(sub: pd.DataFrame) -> tuple[float, float]:
+        k, n = sub["k"].to_numpy(float), sub["n"].to_numpy(float)
+        if not n.sum():
+            return float("nan"), 0.0
+        p = k.sum() / n.sum()
+        m = len(n)
+        se = float(np.sqrt(((k - p * n) ** 2).sum() / (m * (m - 1))) / n.mean()) if m > 1 else 0.0
+        return 100.0 * p, 100.0 * se
+
+    def fly_permutation_p(sub: pd.DataFrame, n_perm: int = 20000) -> float:
+        k, n = sub["k"].to_numpy(float), sub["n"].to_numpy(float)
+        is_t = (sub["dataset_canon"] == train_canon).to_numpy()
+
+        def diff(mask):
+            return k[mask].sum() / n[mask].sum() - k[~mask].sum() / n[~mask].sum()
+
+        obs = abs(diff(is_t))
+        rng = np.random.default_rng(0)
+        hits = sum(abs(diff(rng.permutation(is_t))) >= obs - 1e-12 for _ in range(n_perm))
+        return (1 + hits) / (1 + n_perm)
+
     records = []
     for odor in columns:
         k_t, n_t = train_counts.get(odor, (0, 0))
         k_c, n_c = ctrl_counts.get(odor, (0, 0))
         pct_t, se_t = pct_and_se(k_t, n_t)
         pct_c, se_c = pct_and_se(k_c, n_c)
-        if n_t and n_c:
+        if odor in repeated and n_t and n_c:
+            sub = per_fly[per_fly["odor_col"] == odor]
+            pct_t, se_t = pooled_pct_se(sub[sub["dataset_canon"] == train_canon])
+            pct_c, se_c = pooled_pct_se(sub[sub["dataset_canon"] == ctrl_canon])
+            p_value = fly_permutation_p(sub)
+        elif n_t and n_c:
             p_value = float(
                 fisher_exact([[k_t, n_t - k_t], [k_c, n_c - k_c]])[1]
             )
@@ -770,7 +814,7 @@ def _apply_config(config: Path | None, *, protocol: str = "v2") -> None:
 
 def save(
     rows: pd.DataFrame, *, title: str, out_stem: str, figures_dir: Path,
-    metric: Metric = SCORE_METRIC, sem_up: bool = False,
+    metric: Metric = SCORE_METRIC, sem_up: bool = False, footnote: str = "",
 ) -> None:
     rc = {
         "figure.dpi": 300, "savefig.dpi": 300,
@@ -783,6 +827,8 @@ def save(
         fig, ax = plt.subplots(figsize=(max(7.5, 1.05 * len(rows) + 3.0), 5.5))
         plot_train_vs_control(ax, rows, title=title, metric=metric, sem_up=sem_up)
         fig.tight_layout()
+        if footnote:
+            fig.text(0.01, -0.01, footnote, ha="left", va="top", fontsize=8, color="0.3")
         for suffix in ("png", "svg"):
             out = figures_dir / f"{out_stem}.{suffix}"
             fig.savefig(out, dpi=300, bbox_inches="tight")
@@ -818,6 +864,12 @@ def main(argv: list[str] | None = None) -> None:
              "so one label titles both. Ignored when --title is given.",
     )
 
+    common.add_argument(
+        "--pool-repeats", action="store_true",
+        help="one bar per odor: an odor given more than once (IAA-Odor10sP's "
+             "IAA 1 and IAA 2) is pooled into one bar. Each fly's repeat "
+             "trials are averaged first, so n still counts flies.",
+    )
     common.add_argument(
         "--sem-up", action="store_true",
         help="draw each SEM upward only (bar top to mean + SEM), as the "
@@ -864,6 +916,7 @@ def main(argv: list[str] | None = None) -> None:
             config=args.config, genotype=args.genotype, fly_months=months or None,
             flagged_flies_csv=args.flagged_flies_csv,
             odor_remap=parse_odor_remap(args.odor_remap), flies=args.fly or None,
+            pool_repeats=args.pool_repeats,
         )
         default_stem = (
             f"pubfig_pct_responding_train_vs_ctrl_{args.train_dataset}" if percent
@@ -882,8 +935,18 @@ def main(argv: list[str] | None = None) -> None:
         stem = args.out_stem or f"pubfig_mean_score_{args.tag}_{args.train_dataset}"
         title = args.title or f"Mean PER Score – {args.train_dataset} ({suffix})"
 
+    footnote = ""
+    if getattr(args, "pool_repeats", False):
+        footnote = (
+            "Odor given twice (IAA 1st + 2nd test) pooled into one bar: % of all its trials "
+            "with PER (2 per fly), SE clustered by fly;\np from a permutation test that "
+            "shuffles whole flies (20,000). Other odors: % of flies, Fisher's exact. n = flies."
+            if percent else
+            "Odor given twice (IAA 1st + 2nd test) pooled into one bar: each fly's two "
+            "trials averaged, so n = flies and the fly is the unit of the Mann-Whitney U test."
+        )
     save(rows, title=title, out_stem=stem, figures_dir=args.figures_dir,
-         metric=metric, sem_up=args.sem_up)
+         metric=metric, sem_up=args.sem_up, footnote=footnote)
     for row in rows.itertuples(index=False):
         if percent:
             summary = (
