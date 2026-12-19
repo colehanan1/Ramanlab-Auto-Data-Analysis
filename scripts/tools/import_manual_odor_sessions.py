@@ -66,6 +66,8 @@ ODOR_LABELS = {
     "Citral": "Citral",
     "Hexanol": "Hexanol",
     "Linalool": "Linalool",
+    # v3 (Odor10sP): the paraffin click -- master valve alone, as the rigs' OFM_P.
+    "Paraffin oil": "ParaffinOil",
 }
 # v2's end-of-test light probe (no odor). The pipeline recognises the label and
 # reads the stimulus window from the trial's sensors log (written below).
@@ -74,6 +76,9 @@ LIGHT_ONLY = "LightOnly"
 OFM_CHANNEL = {
     "IsoamylAcetate": "OFM_A", "3-Octonol": "OFM_O", "EthylButyrate": "OFM_E",
     "Benzaldehyde": "OFM_B", "Citral": "OFM_C", "Hexanol": "OFM_H", "Linalool": "OFM_L",
+    # The frame log holds OFM_P over the whole paraffin window, so
+    # parse_active_ofm reads it as the window (first -> last OFM_P frame).
+    "ParaffinOil": "OFM_P",
 }
 # Trained odor -> dataset prefix used across the repo (IAA-, Hex-, 3Oct-, ...).
 DATASET_PREFIX = {
@@ -82,7 +87,8 @@ DATASET_PREFIX = {
 }
 DATASET_SUFFIX = "CalebManual"
 HOST = "CalebManualPi"
-FPS = 20.0  # manual_odor_pi.py records at --framerate 20
+FPS = 20.0  # v1/v2 record at --framerate 20; v3 logs its rate (camera_settings fps=40)
+_FPS_RE = re.compile(r"\bfps=([0-9.]+)")
 
 _TRIAL_RE = re.compile(r"trial_(\d+)_camera_0\.mp4")
 _SESSION_RE = re.compile(r"_(\d{4}-\d{2}-\d{2})_(\d{2}-\d{2}-\d{2}[AP]M)$")
@@ -98,6 +104,10 @@ class Trial:
     odor_on: float
     odor_off: Optional[float]
     stop_request: Optional[float]
+    # v3 training trials: conditioning light inside the odor window
+    # (events training_light_on / training_light_off).
+    light_on: Optional[float] = None
+    light_off: Optional[float] = None
 
 
 @dataclass
@@ -107,6 +117,11 @@ class SessionInfo:
     complete: bool
     trained_odor: Optional[str]
     trials: list
+    # v3: the protocol the script ran ("Odor10sP-Training"); None for v1/v2.
+    protocol: Optional[str] = None
+    fps: float = FPS
+    # session_end / testing_complete logged: the Pi app is done with it.
+    finished: bool = True
 
 
 def _odor_label(raw: str) -> str:
@@ -139,7 +154,8 @@ def parse_events(events_csv: Path) -> list[Trial]:
             stop = cur.get("post_end", cur.get("odor_off"))
             trials.append(Trial(cur["number"], cur["odor"], phase, counts[phase],
                                 cur["rec_start"], cur["odor_on"], cur.get("odor_off"),
-                                stop if stop is not None else cur.get("stop")))
+                                stop if stop is not None else cur.get("stop"),
+                                cur.get("light_on"), cur.get("light_off")))
         cur = None
 
     for r in rows:
@@ -161,9 +177,13 @@ def parse_events(events_csv: Path) -> list[Trial]:
             cur["odor"], cur["odor_on"] = _odor_label(detail), t
         elif ev == "light_on" and cur["odor_on"] is None:
             cur["odor"], cur["odor_on"] = LIGHT_ONLY, t
+        elif ev == "training_light_on" and cur.get("light_on") is None:
+            cur["light_on"] = t
+        elif ev == "training_light_off" and cur.get("light_off") is None:
+            cur["light_off"] = t
         elif ev in ("odor_off", "light_off") and cur.get("odor_off") is None:
             cur["odor_off"] = t
-        elif ev in ("testing_post_end", "manual_post_end"):
+        elif ev in ("testing_post_end", "manual_post_end", "training_post_end"):
             cur["post_end"] = t  # v2 training trials record a post-odor tail too
         elif ev == "recording_stop" and "camera_0" in detail:
             cur["stop"] = t
@@ -187,7 +207,29 @@ def summarize_session(session_dir: Path) -> SessionInfo:
                 and any(t.phase == "testing" for t in trials))
     training = Counter(t.odor for t in trials if t.phase == "training")
     trained = training.most_common(1)[0][0] if training else None
-    return SessionInfo(session_dir, _session_start(session_dir, rows), complete, trained, trials)
+    protocol = next(((r.get("detail") or "").split(";")[0].strip() or None
+                     for r in rows if r["event"] == "protocol"), None)
+    fps = FPS
+    for r in rows:
+        m = _FPS_RE.search(r.get("detail") or "") if r["event"] == "camera_settings" else None
+        if m:
+            fps = float(m.group(1))
+            break
+    finished = "session_end" in events or "testing_complete" in events
+    return SessionInfo(session_dir, _session_start(session_dir, rows), complete, trained,
+                       trials, protocol, fps, finished)
+
+
+def dataset_name(info: SessionInfo) -> str:
+    """``<Odor>-CalebManual``; a v3 protocol session gets its own cohort,
+    ``<Odor>-<protocol>-CalebManual`` (e.g. IAA-Odor10sP-Training-CalebManual),
+    so it never pools with the 30 s manual sessions. ``-Pilot`` if incomplete."""
+    prefix = DATASET_PREFIX.get(info.trained_odor or "", "Mixed")
+    middle = f"-{info.protocol}" if info.protocol else ""
+    return f"{prefix}{middle}-{DATASET_SUFFIX}" + ("" if info.complete else "-Pilot")
+
+
+RUNNING_GRACE_S = 6 * 3600   # > the longest wait the setup popup allows (240 min)
 
 
 def session_ready(info: SessionInfo) -> bool:
@@ -199,6 +241,18 @@ def session_ready(info: SessionInfo) -> bool:
     """
     if (info.path / ".rsync-partial").exists():
         return False
+    # manual_odor_pi v4.2 pushes after every trial, so mid-session every logged
+    # trial is already here. Unfinished + events.csv written within
+    # RUNNING_GRACE_S (rsync keeps the Pi's mtime) = still running. Older
+    # unfinished sessions (a crash) import as before.
+    if not info.finished:
+        import time
+        try:
+            age = time.time() - (info.path / "events.csv").stat().st_mtime
+        except OSError:
+            return False
+        if age < RUNNING_GRACE_S:
+            return False
     return all((info.path / f"trial_{t.number:03d}_camera_0.mp4").is_file() for t in info.trials)
 
 
@@ -255,6 +309,17 @@ def write_sidecars(batch_dir: Path, stem: str, t: Trial, *, n_frames: int, fps: 
     )
     light = t.odor == LIGHT_ONLY
     chan = OFM_CHANNEL.get(t.odor, "off")
+    if not light and t.light_on is not None:
+        # Training trial: odor window from ActiveOFM, conditioning light from
+        # the sensors log (as the rigs write it).
+        light_off = t.light_off if t.light_off is not None else t.odor_off
+        with (batch_dir / f"sensors_{stem}.csv").open("w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["MonoNs", "OFM_Event"])
+            w.writerow([int(round(first * 1e9)), "RECORDING_START"])
+            w.writerow([int(round(t.light_on * 1e9)), "LIGHT_SOLID_ON"])
+            if light_off is not None:
+                w.writerow([int(round(light_off * 1e9)), "LIGHT_OFF"])
     with (batch_dir / f"{stem}.csv").open("w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["FrameNumber", "ActiveOFM"])
@@ -298,7 +363,7 @@ def import_session(info: SessionInfo, batch: str, dataset_dir: Path, *, dry_run:
             print(f"[warn] missing {src}")
             continue
         n_frames, width, height = _probe(src)
-        on_f, off_f, first = odor_frames(t, n_frames, FPS)
+        on_f, off_f, first = odor_frames(t, n_frames, info.fps)
         start_local = zero_wall + timedelta(seconds=first - first_elapsed)
         stamp = start_local.strftime("%Y%m%d_%H%M%S")
         stem = output_stem(batch, t, stamp)
@@ -314,7 +379,7 @@ def import_session(info: SessionInfo, batch: str, dataset_dir: Path, *, dry_run:
             continue
         shutil.copy2(src, batch_dir / f"{stem}.mp4")
         start_utc = start_local.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
-        write_sidecars(batch_dir, stem, t, n_frames=n_frames, fps=FPS, width=width,
+        write_sidecars(batch_dir, stem, t, n_frames=n_frames, fps=info.fps, width=width,
                        height=height, start_utc=start_utc, fly_id=info.path.name,
                        source_video=str(src))
     if dry_run:
@@ -325,6 +390,7 @@ def import_session(info: SessionInfo, batch: str, dataset_dir: Path, *, dry_run:
         f"Fly ID: {info.path.name}\n"
         f"Source session: {info.path}\n"
         f"Trained odor: {info.trained_odor}\n"
+        f"Protocol: {info.protocol or 'manual (v1/v2)'}\n"
         f"Protocol complete: {info.complete}\n"
         f"Host: {HOST}\n"
         "Camera: camera_0 (side view) imported; camera_1 (top view) left in the source folder\n",
@@ -360,8 +426,7 @@ def main(argv=None) -> int:
         if not info.complete and not args.include_pilot:
             print(f"[pilot, not imported] {d.name}: {len(info.trials)} odor trial(s)")
             continue
-        prefix = DATASET_PREFIX.get(info.trained_odor or "", "Mixed")
-        dataset = f"{prefix}-{DATASET_SUFFIX}" + ("" if info.complete else "-Pilot")
+        dataset = dataset_name(info)
         print(f"{info.path.name} -> {dataset}/{batch} (trained: {info.trained_odor})")
         import_session(info, batch, args.dest / dataset, dry_run=args.dry_run)
     return 0

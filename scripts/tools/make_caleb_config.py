@@ -2,7 +2,7 @@
 """Derive ``config/config_caleb.yaml`` from the operative ``config/config_new.yaml``.
 
 Caleb's manual-odor rig (``manual_odor_pi.py``) films ONE fly per camera at
-~3.75x the rig's zoom, at 20 fps, 1280x960. The pipeline code is the same; the
+~3.75x the rig's zoom (v1/v2: 20 fps 1280x960; v3: 40 fps 1080x1080). The pipeline code is the same; the
 config differs in four ways:
 
 1. Isolation. Its own data root (``flys_Caleb``), CSV root, figure root and
@@ -12,7 +12,7 @@ config differs in four ways:
 2. Geometry. Every pixel threshold is scaled by ``ZOOM`` (resting eye->proboscis
    distance: rig ~48 px, Caleb ~180 px in YOLO's 1080x1080 space). The 160 px
    gate would discard every frame.
-3. One fly per video (``yolo.max_flies: 1``), 20 fps defaults.
+3. One fly per video (``yolo.max_flies: 1``), 40 fps defaults (v3).
 4. Only the generic steps: per-trial pipeline, combined wide tables, the raw
    PER-trace envelopes and model scoring. The cohort-specific figure blocks of
    config_new (Sensitivity, b2b, pretest, naive-vs-trained, ...) are dropped.
@@ -42,7 +42,28 @@ RAW_SESSIONS = "/securedstorage/DATAsec/Caleb/Caleb/Experiment 2 Manual Odor Tes
 # One dataset per trained odor (import_manual_odor_sessions.DATASET_PREFIX);
 # datasets not on disk yet are skipped by the config loader.
 DATASETS = [f"{p}-CalebManual" for p in ("IAA", "Hex", "Benz", "Cit", "Lin", "3Oct", "EB")]
-FPS = 20.0
+# manual_odor_pi v3 runs the rigs' IAA-Odor10sP training protocol (10 s odor,
+# light 3-10 s, paraffin click, light probe): its own cohort, never pooled with
+# the 30 s manual sessions (import_manual_odor_sessions.dataset_name).
+DATASETS.append("IAA-Odor10sP-Training-CalebManual")
+
+
+def dataset_names(data_root=DATA_ROOT) -> list:
+    """DATASETS plus every ``*-CalebManual`` cohort already imported under
+    ``data_root`` (the v3 setup popup can name new ones, e.g. Odor30sP)."""
+    out = list(DATASETS)
+    root = Path(data_root)
+    if root.is_dir():
+        for d in sorted(root.iterdir()):
+            if d.is_dir() and d.name.endswith("-CalebManual") and d.name not in out:
+                out.append(d.name)
+    return out
+
+
+# v3 (deployed 2026-12-08) records at the rigs' 40 fps. v1/v2 recorded 20 fps
+# (only the Nov 18 IAA pilot); the per-trial wide table reads each trial's own
+# rate, but the envelope's RMS window is window_sec x this default.
+FPS = 40.0
 
 PATH_SUBS = [
     ("/home/ramanlab/Documents/cole/Data/CSVs-New-Opto-Flys", CSV_ROOT),
@@ -57,7 +78,7 @@ HEADER = """\
 # Edit the generator, not this file, then re-run it.
 #
 # Caleb's manual-odor experiments (manual_odor_pi.py, single fly, side camera,
-# 20 fps, ~3.75x the rig's zoom). Import sessions first:
+# 40 fps since v3, ~3.75x the rig's zoom). Import sessions first:
 #   python3 scripts/tools/import_manual_odor_sessions.py \\
 #       --src "{raw}" \\
 #       --dest {data}
@@ -103,15 +124,21 @@ def _set_fps(node):
 def build(cfg: dict) -> dict:
     cfg = {k: v for k, v in cfg.items() if k not in DROP_TOP}
     cfg["dataset_bases"] = {"data": DATA_ROOT, "secured": SECURED}
-    cfg["datasets"] = list(DATASETS)
+    cfg["datasets"] = dataset_names()
     cfg["dataset_overrides"] = {}
-    cfg["main_directories"] = [f"{DATA_ROOT}/{d}/" for d in DATASETS]
+    # Every cohort, discovered ones included: main_directories feeds the
+    # analysis roots and the secured mirror (2026-12-17: a NoLight cohort was
+    # tracked but missing from every figure when this used DATASETS).
+    cfg["main_directories"] = [f"{DATA_ROOT}/{d}/" for d in cfg["datasets"]]
     cfg["cache_dir"] = CACHE
     cfg["delete_source_after_render"] = False
     cfg["flagged_flies_csv"] = ""
     cfg["flagged_root"] = ""
     cfg["auto_discover_flagged"] = False
     cfg["rig_gate_overrides"] = []
+    # His labels carry no concentration and his 2nd trained-odor test can be
+    # testing_9 (the v2 rigs' probe slot): only a "LightOnly" label is the probe.
+    cfg["light_only_by_label"] = True
     # The QC step merges every run into one table; keep Caleb's out of production's.
     cfg["trial_timing_qc"] = {"report_dir": f"{FIG_ROOT}/Trial-Timing-QC"}
 
@@ -164,7 +191,8 @@ def build(cfg: dict) -> dict:
     cfg["yolo"]["max_flies"] = 1
     cfg["yolo"]["max_proboscis_tracks"] = 1
     cfg["yolo"]["num_workers"] = 1
-    cfg["distance_limits"]["exclude_light_frames_from_minmax"] = False  # no light stimulus
+    # exclude_light_frames_from_minmax keeps the production value: v3 training
+    # trials carry the conditioning light (was forced False while none had light).
 
     _set_fps(cfg)
     return _sub_paths(cfg)

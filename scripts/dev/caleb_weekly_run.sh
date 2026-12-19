@@ -30,6 +30,9 @@ if [ ! -d "${RAW}" ]; then
     exit 1
 fi
 python3 scripts/tools/import_manual_odor_sessions.py --src "${RAW}" --dest "${DEST}"
+# Regenerate config_caleb.yaml so cohorts imported since the last run (e.g. a
+# new manual_odor_pi v3 protocol variant) are in its dataset list.
+python3 scripts/tools/make_caleb_config.py
 # config_caleb keeps its own cache (and so its own run lock); also hold the
 # config_new lock so the two pipelines never share the GPU: wait (up to 12 h)
 # for a config_new run to finish, and make a hand-started one wait for us.
