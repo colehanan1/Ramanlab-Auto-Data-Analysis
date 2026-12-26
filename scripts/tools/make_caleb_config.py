@@ -190,7 +190,8 @@ def build(cfg: dict) -> dict:
     cfg["non_reactive_span_px"] = float(cfg["non_reactive_span_px"])
     cfg["yolo"]["max_flies"] = 1
     cfg["yolo"]["max_proboscis_tracks"] = 1
-    cfg["yolo"]["num_workers"] = 1
+    # yolo.num_workers keeps the production value (3 parallel videos); it was
+    # forced to 1 until 2026-12-22, which ran Caleb's YOLO one video at a time.
     # exclude_light_frames_from_minmax keeps the production value: v3 training
     # trials carry the conditioning light (was forced False while none had light).
 

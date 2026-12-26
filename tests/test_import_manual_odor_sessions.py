@@ -426,6 +426,17 @@ def test_caleb_config_keeps_light_frame_exclusion():
             == prod["distance_limits"].get("exclude_light_frames_from_minmax"))
 
 
+def test_caleb_config_uses_the_production_yolo_workers():
+    # User 2026-12-22: Caleb's YOLO ran one video at a time; it must run as
+    # many parallel workers as the production pipeline (config_new: 3).
+    import yaml
+    import make_caleb_config
+    prod = yaml.safe_load(make_caleb_config.SRC.read_text())
+    prod["yolo"]["num_workers"] = 5          # whatever production says, Caleb follows
+    cfg = make_caleb_config.build(prod)
+    assert cfg["yolo"]["num_workers"] == 5
+    assert cfg["model_path"] == yaml.safe_load(make_caleb_config.SRC.read_text())["model_path"]
+
 def test_caleb_config_analyses_discovered_cohorts(monkeypatch):
     # 2026-12-17: a popup cohort (Hex-...-NoLight-CalebManual) reached
     # `datasets:` but not main_directories / the analysis roots, so it was
