@@ -95,6 +95,17 @@ OTHER_LIVE = [
     # (config_v2_B_pre1post2.yaml). First batches 2026-12-18; still collecting,
     # so it stays thawed under the auto-freeze policy.
     "Benz-Pre1Post2Train10sP-Training-24-0.1",
+    # Hexanol 0.1 control-only, fast ITI: 60 s between training trials and only
+    # 8 min of rest before a back-to-back post-test panel
+    # (config_v2_H_ctrl30sP.yaml via hex_ctrl30_next.py). First batches
+    # 2026-12-21; still collecting, so it stays thawed.
+    "Hex-Odor30sFastP-Control-24-0.1",
+    # The same protocol file run as a TRAINED/CONTROL pair with a 10 s
+    # post-test odor (hex_ctrl30_next.py --arm, control-only until
+    # 2026-12-21). First batches 2026-12-21; still collecting, so both
+    # arms stay thawed.
+    "Hex-Train30sTest10sFastP-Training-24-0.1",
+    "Hex-Train30sTest10sFastP-Control-24-0.1",
 ]
 
 # Every per-cohort figure list a sensitivity cohort must appear in. The
