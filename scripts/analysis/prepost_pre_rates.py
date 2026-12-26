@@ -51,9 +51,22 @@ DEFAULT_DATASETS = (
     "Hex-PrePost10sTrain10sP-Training-24-0.1",
     "IAA-PrePost10sTrain30sP-Training-24-1",
     "IAA-PrePost10sP-Training-24-1",
+    "Benz-Pre1Post2Train10sP-Training-24-0.1",   # user 2026-12-21
 )
+
+# Pre/post repetitions per cohort; anything unlisted runs the symmetric 2+2
+# panels. Benz-Pre1Post2 shows each odor ONCE before training and twice after,
+# so under the 2+2 default complete_flies() drops all 13 of its flies and the
+# cohort silently contributes nothing.
+REPS = {"Benz-Pre1Post2Train10sP-Training-24-0.1": (1, 2)}
+
 OUT_FOLDER = "Pre-vs-Post-Repeats-Pre-Rates"
 STEM = "pre_by_presentation_all_cohorts"
+
+
+def reps_for(dataset: str) -> tuple[int, int]:
+    """This cohort's (n_pre, n_post); the symmetric panels need no entry."""
+    return REPS.get(dataset, (2, 2))
 
 
 @dataclass(frozen=True)
@@ -115,7 +128,9 @@ def build_table(datasets: Sequence[str], paths: dict, root: Path) -> pd.DataFram
             trials = prc.load_trials(_predictions(w, ds, paths, root), datasets=[ds],
                                      flagged_flies_csv=paths["flagged_flies_csv"],
                                      binary_threshold=paths["binary_threshold"])
-            sub, _ = prc.complete_flies(trials[trials["dataset_canon"] == ds])
+            n_pre, n_post = reps_for(ds)
+            sub, _ = prc.complete_flies(trials[trials["dataset_canon"] == ds],
+                                        n_pre=n_pre, n_post=n_post)
             parts.append(sub)
         r = pre_by_presentation(pd.concat(parts, ignore_index=True))
         r.insert(0, "window", w.label)
@@ -148,16 +163,25 @@ def plot(table: pd.DataFrame, datasets: Sequence[str], on: float, off: float, mo
         ax.set_ylim(0, 100)
         ax.yaxis.grid(True, color=prc.GRID, linewidth=0.6)
         ax.set_axisbelow(True)
-        n_flies = int(r["n_flies"].max())
+        # The 1st- and 2nd-presentation bars can rest on different flies: a
+        # cohort with one pre-test repetition (Benz-Pre1Post2) only has a 1st.
+        n1 = int(r.loc[r["presentation"] == 1, "n_flies"].max())
+        n2 = int(r.loc[r["presentation"] == 2, "n_flies"].max())
+        n_txt = f"n={n1} flies" if n1 == n2 else f"n={n1} flies (1st) / {n2} (2nd)"
         desc = pwv.describe(w.variant, on=on, off=off, model_delay_s=model_delay_s)
-        ax.set_title(f"{w.label} window: {desc}  ·  n={n_flies} flies", loc="left", fontsize=9)
+        ax.set_title(f"{w.label} window: {desc}  ·  {n_txt}", loc="left", fontsize=9)
     axes[0, 0].set_ylabel("% of pre-test trials responding\n(score ≥ 2; 1 trial per fly per bar)")
     axes[0, 0].legend(loc="upper right")
-    fig.suptitle("Pre-test response per odor, all three pre/post cohorts pooled — "
+    asym = [d for d in datasets if reps_for(d)[0] == 1]
+    note = ("" if not asym else
+            " " + ", ".join(asym) + " shows each odor ONCE before training, so it enters the "
+            "1st-presentation bars only: the 1st vs 2nd gap is partly a difference of flies, "
+            "not of repeat exposure.")
+    fig.suptitle(f"Pre-test response per odor, all {len(datasets)} pre/post cohorts pooled — "
                  "highest first", x=0.01, ha="left", fontsize=11, fontweight="bold")
-    fig.text(0.01, -0.02, "Cohorts: " + ", ".join(datasets) + ". Odor order: both pre-test "
-             "presentations pooled. Whiskers: fly-clustered 95 % CI. Flagged flies excluded. "
-             "Combined = the existing model on a window it was not trained on.",
+    fig.text(0.01, -0.02, "Cohorts: " + ", ".join(datasets) + "." + note + " Odor order: both "
+             "pre-test presentations pooled. Whiskers: fly-clustered 95 % CI. Flagged flies "
+             "excluded. Combined = the existing model on a window it was not trained on.",
              fontsize=7, style="italic", color=prc.INK_MUTED, ha="left", va="top", wrap=True)
     fig.tight_layout()
     fig.savefig(path, dpi=300, bbox_inches="tight")

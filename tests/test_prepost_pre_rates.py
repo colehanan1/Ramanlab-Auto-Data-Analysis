@@ -46,3 +46,39 @@ def test_by_presentation_pools_every_dataset_and_keeps_pre_1_and_2_apart():
 
 def test_windows_are_normal_then_combined():
     assert [w.label for w in ppr.WINDOWS] == ["Normal", "Combined"]
+
+
+# ── the asymmetric benz cohort (user 2026-12-21) ───────────────────────────
+BENZ = "Benz-Pre1Post2Train10sP-Training-24-0.1"
+
+
+def test_benz_is_one_of_the_default_cohorts():
+    assert BENZ in ppr.DEFAULT_DATASETS
+    assert len(ppr.DEFAULT_DATASETS) == 4
+
+
+def test_benz_declares_one_pre_and_two_post_reps():
+    """Under the 2+2 default complete_flies() drops all 13 of its flies."""
+    assert ppr.REPS[BENZ] == (1, 2)
+
+
+def test_every_other_cohort_keeps_the_symmetric_default():
+    for ds in ppr.DEFAULT_DATASETS:
+        if ds != BENZ:
+            assert ppr.reps_for(ds) == (2, 2), ds
+
+
+def test_a_one_pre_cohort_lands_in_pre_1_only():
+    """Pooling benz lifts pre-1's n without touching pre-2 (user's choice)."""
+    two = _trials([
+        ("a", "A", "pre", 1, True), ("a", "A", "pre", 2, False),
+        ("b", "A", "pre", 1, False), ("b", "A", "pre", 2, False),
+    ])
+    one = _trials([("c", "A", "pre", 1, True), ("d", "A", "pre", 1, True)])
+    one["dataset_canon"] = BENZ
+    r = ppr.pre_by_presentation(pd.concat([two, one], ignore_index=True))
+    first = r[(r["odor"] == "A") & (r["presentation"] == 1)].iloc[0]
+    second = r[(r["odor"] == "A") & (r["presentation"] == 2)].iloc[0]
+    assert (first["k"], first["n"]) == (3, 4)   # 1 of 2 symmetric + both benz
+    assert (second["k"], second["n"]) == (0, 2)  # benz contributes nothing here
+    assert first["n_flies"] == 4 and second["n_flies"] == 2
