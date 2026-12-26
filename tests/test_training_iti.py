@@ -107,16 +107,33 @@ def test_training_iti_is_honoured_verbatim(gap):
 
 
 def test_override_cannot_leak_into_the_testing_gap():
-    """The two gaps are separate keys, and only the training one is reachable.
+    """The two gaps are separate keys and each reads only its own.
 
-    ``testing_inter_trial_baseline`` is read straight from ``_DEFAULTS`` -- no
-    config path -- so the testing spacing is 240 s whatever the config says. The
-    two keys are given different values here so a single shared lookup would show
-    up as a failure rather than passing by coincidence.
+    The values differ here so a single shared lookup shows up as a failure
+    rather than passing by coincidence: a leak would make the testing gap 0.
+
+    Until 2026-12-21 this branch hardcoded the 240 s default instead of reading
+    ``testing_inter_trial_baseline``, so the key parsed and did nothing -- the
+    0 s post-test panel of config_v2_H_ctrl30sP.yaml would have run 240 s apart.
+    Both keys are now honoured; see the two tests below for the unset case.
     """
     cycles = _cycles(_cfg(inter_trial_baseline=0, testing_inter_trial_baseline=99))
     assert _training_gap(cycles[1]) == 0
-    assert set(_testing_gaps(cycles[2])) == {240}
+    assert set(_testing_gaps(cycles[2])) == {99}
+
+
+def test_the_testing_gap_is_honoured_verbatim_too():
+    """Not a 0-or-default branch either -- including 0, which drops the step."""
+    for gap in (30, 120, 600):
+        cycles = _cycles(_cfg(testing_inter_trial_baseline=gap))
+        assert set(_testing_gaps(cycles[2])) == {gap}, gap
+    cycles = _cycles(_cfg(testing_inter_trial_baseline=0))
+    assert _testing_gaps(cycles[2]) == [], "0 must drop the gap step, not emit 0 s"
+
+
+def test_an_unset_testing_gap_still_defaults_to_240():
+    """The fix must read the key, not assume the new protocol's 0."""
+    assert set(_testing_gaps(_cycles(_cfg())[2])) == {240}
 
 
 # ── pre-test ("sensitivity") protocol ─────────────────────────────────

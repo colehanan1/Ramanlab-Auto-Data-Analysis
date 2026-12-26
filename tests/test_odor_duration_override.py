@@ -122,7 +122,14 @@ SHORT_ODOR_CONFIGS = {"config_v2_A_pretest.yaml", "config_v2_A_10s.yaml",
                       # 3-Oct / Benz pre1-post2: panels AND training run 10 s,
                       # same as the hexanol pair above (user 2026-12-18).
                       "config_v2_O_pre1post2.yaml",
-                      "config_v2_B_pre1post2.yaml"}
+                      "config_v2_B_pre1post2.yaml",
+                      # Hexanol fast-ITI pair: the POST-TEST panel runs a
+                      # 10 s odor (user 2026-12-21) while conditioning keeps
+                      # the full 30 s via training_odor_duration -- the two
+                      # keys are read in different places, so only the panel
+                      # shortens. The asymmetry itself is pinned in
+                      # test_hex_fast_training_arm.py, not by this allowlist.
+                      "config_v2_H_ctrl30sP.yaml"}
 
 
 @needs_picode
