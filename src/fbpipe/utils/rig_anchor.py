@@ -33,7 +33,13 @@ MIRRORED_RIGS = frozenset({"rig_3"})
 
 # Flybehavior2 was rearranged to match Flybehavior3/rig_3's mirrored geometry
 # after 2026-07-25 (same cutoff as its rig_gate_overrides entry).
-MIRRORED_HOSTS_AFTER: dict[str, _dt.date] = {"flybehavior2": _dt.date(2026, 7, 25)}
+# "CalebManualPi" is the Host the manual-odor importer writes for Caleb's app,
+# which records on that same Pi 2 camera (user, 2026-12-22: the eye->anchor
+# line pointed away from the proboscis on every Caleb fly).
+MIRRORED_HOSTS_AFTER: dict[str, _dt.date] = {
+    "flybehavior2": _dt.date(2026, 7, 25),
+    "calebmanualpi": _dt.date(2026, 7, 25),
+}
 
 # Matches "rig_3" but deliberately NOT "rig3" (no underscore). The underscore
 # is required as a defensive measure: rig_token scans every ancestor path

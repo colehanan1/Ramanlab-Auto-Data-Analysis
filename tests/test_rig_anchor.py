@@ -195,3 +195,44 @@ def test_explicit_rig_token_beats_host_rule(tmp_path):
     # but the explicit token is the more specific signal and must win.
     batch = _host_batch(tmp_path, name="july_26_batch_1_rig_2")
     assert resolve_anchor(batch) == DEFAULT_ANCHOR
+
+
+# Caleb's manual odor app records on Pi 2's mirrored camera, but its imported
+# batches say "Host: CalebManualPi" (scripts/tools/import_manual_odor_sessions.py),
+# so the flybehavior2 rule never matched and every Caleb fly was measured against
+# the right-edge anchor: the eye->anchor line pointed away from the proboscis
+# (user, 2026-12-22). Same rig, same cutoff as flybehavior2.
+
+def test_caleb_manual_batch_is_mirrored(tmp_path):
+    batch = _host_batch(tmp_path, host="CalebManualPi", stamp="20261221_171434",
+                        name="december_21_batch_4")
+    assert resolve_anchor(batch) == MIRRORED_ANCHOR
+    video = batch / "output_december_21_batch_4_testing_4_EthylButyrate_20261221_171434.mp4"
+    assert resolve_anchor(video) == MIRRORED_ANCHOR
+
+
+def test_caleb_manual_importer_metadata_line_is_read(tmp_path):
+    # The importer writes a bare "Host: CalebManualPi" line, not the rig scripts'
+    # "Host: X | OS: Y" form.
+    batch = tmp_path / "december_21_batch_2"
+    batch.mkdir()
+    (batch / "session_metadata.txt").write_text(
+        "Session Metadata\n===============\n\nFly ID: 2_2026-12-21_03-14-18PM\n"
+        "Host: CalebManualPi\nCamera: camera_0 (side view) imported\n",
+        encoding="utf-8",
+    )
+    (batch / "output_december_21_batch_2_testing_1_Hexanol_20261221_152701.csv").write_text(
+        "frame\n", encoding="utf-8"
+    )
+    assert resolve_anchor(batch) == MIRRORED_ANCHOR
+
+
+_CALEB_ROOT = Path("/home/ramanlab/Documents/cole/Data/flys_Caleb")
+
+
+@pytest.mark.skipif(not _CALEB_ROOT.is_dir(), reason="flys_Caleb not on this machine")
+def test_every_real_caleb_batch_resolves_mirrored():
+    batches = sorted(p for p in _CALEB_ROOT.glob("*/*_batch_*") if p.is_dir())
+    assert batches, "no Caleb batches found"
+    wrong = [str(b) for b in batches if resolve_anchor(b) != MIRRORED_ANCHOR]
+    assert not wrong, wrong
